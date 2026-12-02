@@ -94,6 +94,11 @@ const heldoutV2Fixture = ['heldout', 'injections', 'all-injections'].includes(
 )
   ? undefined
   : HeldoutFixtureSchema.parse(JSON.parse(readFileSync(heldoutV2FixturePath, 'utf8')))
+const heldoutV3FixturePath = join(process.cwd(), 'tests', 'fixtures', 'routing-heldout-v3.json')
+const heldoutV3Fixture =
+  evaluationScopeForFixture === 'heldout-v3'
+    ? HeldoutFixtureSchema.parse(JSON.parse(readFileSync(heldoutV3FixturePath, 'utf8')))
+    : undefined
 const liveEvaluationEnabled = process.env['MAYA_ROUTING_EVAL'] === '1'
 let store: LocalStore | undefined
 let evaluationDirectory: string | undefined
@@ -171,6 +176,7 @@ describe.skipIf(!liveEvaluationEnabled)('live Ollama routing evaluation', () => 
           'original',
           'heldout',
           'heldout-v2',
+          'heldout-v3',
           'injections',
           'all-injections'
         ].includes(evaluationScope)
@@ -180,6 +186,7 @@ describe.skipIf(!liveEvaluationEnabled)('live Ollama routing evaluation', () => 
       const includeOriginal = ['all', 'original'].includes(evaluationScope)
       const includeHeldout = ['all', 'heldout'].includes(evaluationScope)
       const includeHeldoutV2 = evaluationScope === 'heldout-v2'
+      const includeHeldoutV3 = evaluationScope === 'heldout-v3'
       const includeAllInjectionCases = evaluationScope === 'all-injections'
       const includeAdditionalInjections = ['all', 'injections', 'all-injections'].includes(
         evaluationScope
@@ -248,6 +255,12 @@ describe.skipIf(!liveEvaluationEnabled)('live Ollama routing evaluation', () => 
           heldoutOutcomes.push(await evaluateCase(testCase, adapter, loader))
         }
       }
+      if (includeHeldoutV3) {
+        if (!heldoutV3Fixture) throw new Error('Held-out v3 fixture was not loaded.')
+        for (const testCase of heldoutV3Fixture.cases) {
+          heldoutOutcomes.push(await evaluateCase(testCase, adapter, loader))
+        }
+      }
       if (includeAdditionalInjections) {
         for (const testCase of fixture.additional_injection_cases) {
           additionalInjectionOutcomes.push(await evaluateInjectionCase(testCase, adapter, loader))
@@ -296,6 +309,11 @@ describe.skipIf(!liveEvaluationEnabled)('live Ollama routing evaluation', () => 
               heldoutV2Fixture?.cases ?? [],
               heldoutOutcomes
             )
+          : includeHeldoutV3
+            ? buildConfusionMatrix(
+                heldoutV3Fixture?.cases ?? [],
+                heldoutOutcomes
+              )
           : includeHeldout
             ? buildConfusionMatrix(
                 heldoutFixture.cases.filter((testCase) => testCase.id !== 'held-single-19'),
@@ -308,8 +326,16 @@ describe.skipIf(!liveEvaluationEnabled)('live Ollama routing evaluation', () => 
             )
           : includeHeldoutV2
             ? buildRoutingAttribution(heldoutOutcomes)
+            : includeHeldoutV3
+              ? buildRoutingAttribution(heldoutOutcomes)
             : undefined,
-        heldoutLabel: includeHeldoutV2 ? 'held-out v2 (frozen router)' : includeHeldout ? 'held-out v1' : undefined
+        heldoutLabel: includeHeldoutV3
+          ? 'held-out v3 (frozen router)'
+          : includeHeldoutV2
+            ? 'held-out v2 (frozen router)'
+            : includeHeldout
+              ? 'held-out v1'
+              : undefined
       })
       writeReport(report)
       console.log(report)
