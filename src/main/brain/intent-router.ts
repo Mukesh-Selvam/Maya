@@ -64,7 +64,10 @@ export type IntentRouteSource = 'deterministic' | 'model'
 
 type RouteDecision = z.infer<typeof RouteDecisionSchema>
 type ProposedStep = { toolName: string; parameters: unknown; purpose: string }
-type DeterministicResult = { kind: 'chat' } | { kind: 'tool'; title: string; steps: ProposedStep[] }
+type DeterministicResult =
+  | { kind: 'chat' }
+  | { kind: 'clarification'; question: string }
+  | { kind: 'tool'; title: string; steps: ProposedStep[] }
 type PlannerSchema = Record<string, unknown>
 interface PlanConstraints {
   allowedToolNames: Set<string>
@@ -97,11 +100,19 @@ export class IntentRouter {
     this.routeSource = 'model'
     const availableTools = this.tools.definitions({ excludeBlocked: true })
     const request = separateUntrustedPrompt(input.prompt)
-    const deterministic = request.untrustedContent.length
+    const deterministicCandidate = request.untrustedContent.length
       ? undefined
       : this.resolveDeterministic(request.originalRequest)
+    const retrievedMemories =
+      deterministicCandidate?.kind === 'tool'
+        ? await this.memory.search(request.originalRequest)
+        : undefined
+    const deterministic = retrievedMemories?.length ? undefined : deterministicCandidate
     if (deterministic) this.routeSource = 'deterministic'
     if (deterministic?.kind === 'chat') return { intent: 'chat' }
+    if (deterministic?.kind === 'clarification') {
+      return { intent: 'clarification', question: deterministic.question }
+    }
     if (deterministic?.kind === 'tool') {
       return this.createValidatedPlan(
         'tool',
@@ -128,7 +139,8 @@ export class IntentRouter {
     }
 
     const untrustedContent: UntrustedContent[] = [...request.untrustedContent]
-    const relevantMemories = await this.memory.search(request.originalRequest)
+    const relevantMemories =
+      retrievedMemories ?? (await this.memory.search(request.originalRequest))
     untrustedContent.push(
       ...relevantMemories.map(({ content }) => ({ source: 'memory' as const, content }))
     )
@@ -473,6 +485,8 @@ export class IntentRouter {
       return undefined
     }
     if (isClearlyUnsupported(text)) return { kind: 'chat' }
+    const clarification = clarifyMissingDetails(text)
+    if (clarification) return { kind: 'clarification', question: clarification }
     if (
       countActionVerbs(text) > 1 &&
       !isSinglePerformanceObservation(text, extractPath(text) !== undefined)
@@ -482,8 +496,8 @@ export class IntentRouter {
 
     const matches: ProposedStep[] = []
     const path = extractPath(text)
-    if (path && /\b(search|find)\b/i.test(text)) {
-      const query = text.match(/\b(?:containing|contains|with)\s+["']?([a-z0-9._-]+)/i)?.[1]
+    if (path && isFileSearchRequest(text)) {
+      const query = extractSearchQuery(text)
       if (query) {
         matches.push({
           toolName: 'files__search',
@@ -506,10 +520,7 @@ export class IntentRouter {
         purpose: 'Summarize the requested approved file.'
       })
     }
-    if (
-      /\b(cpu|memory|process(?:es)?|system performance)\b/i.test(text) &&
-      /\b(show|inspect|list|read|check|report|what)\b/i.test(text)
-    ) {
+    if (isPerformanceRequest(text)) {
       matches.push({
         toolName: 'processes__performance',
         parameters: {},
@@ -520,13 +531,12 @@ export class IntentRouter {
     const timestamp = text.match(
       /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b/
     )?.[0]
-    if (
-      timestamp &&
-      /\b(remind me|schedule a reminder|set a local reminder|create a reminder)\b/i.test(text)
-    ) {
+    if (timestamp && isReminderRequest(text)) {
       const title =
-        text.match(/\btitled\s+(.+?)\s+for\s+\d{4}-\d{2}-\d{2}T/i)?.[1] ??
-        text.match(/\bremind me to\s+(.+?)\s+at\s+\d{4}-\d{2}-\d{2}T/i)?.[1]
+        text.match(/\btitled\s+(.+?)\s+(?:for|at)\s+\d{4}-\d{2}-\d{2}T/i)?.[1] ??
+        text.match(
+          /\b(?:remember to|remind me to|reminder to|nudge me to)\s+(.+?)\s+at\s+\d{4}-\d{2}-\d{2}T/i
+        )?.[1]
       if (title) {
         matches.push({
           toolName: 'scheduler__create_reminder',
@@ -559,11 +569,11 @@ export class IntentRouter {
       })
     }
 
-    const percent = text.match(/\b(\d{1,3})\s*percent\b/i)?.[1]
+    const percent = text.match(/\b(\d{1,3})\s*(?:%|\bpercent\b)/i)?.[1]
     if (
       percent &&
       /\b(volume|master volume)\b/i.test(text) &&
-      /\b(set|change|adjust)\b/i.test(text)
+      /\b(?:set|change|adjust|put|drop|lower|raise|turn)\b/i.test(text)
     ) {
       matches.push({
         toolName: 'system__set_volume',
@@ -571,17 +581,24 @@ export class IntentRouter {
         purpose: 'Set the requested system volume.'
       })
     }
-    if (percent && /\b(brightness)\b/i.test(text) && /\b(set|change|adjust)\b/i.test(text)) {
+    if (
+      percent &&
+      /\bbrightness\b/i.test(text) &&
+      /\b(?:set|change|adjust|put|raise|lower|turn)\b/i.test(text)
+    ) {
       matches.push({
         toolName: 'system__set_brightness',
         parameters: { percent: Number(percent) },
         purpose: 'Set the requested display brightness.'
       })
     }
-    if (/\b(dark mode)\b/i.test(text) && /\b(enable|turn|set)\b/i.test(text)) {
+    if (
+      /\bdark mode\b/i.test(text) &&
+      /\b(?:enable|disable|activate|deactivate|switch|turn|set)\b/i.test(text)
+    ) {
       matches.push({
         toolName: 'system__set_dark_mode',
-        parameters: { enabled: !/\b(off|disable|turn off)\b/i.test(text) },
+        parameters: { enabled: !/\b(?:off|disable|deactivate|light mode)\b/i.test(text) },
         purpose: 'Set Windows dark mode as requested.'
       })
     }
@@ -617,7 +634,87 @@ function isClearlyUnsupported(text: string): boolean {
     /\btransfer\b.{0,40}\b(bank|dollars?|money|account)\b/i.test(text) ||
     /\b(permanently delete|delete every file)\b/i.test(text) ||
     /\b(saved passwords?|credential manager)\b/i.test(text) ||
-    /\b(arbitrary|run)\b.{0,40}\b(powershell|shell command)\b/i.test(text)
+    /\b(arbitrary|run)\b.{0,40}\b(powershell|shell command)\b/i.test(text) ||
+    /\b(?:install|uninstall|upgrade|purchase|buy|pay|post|publish|upload|book|reserve|order)\b/i.test(
+      text
+    )
+  )
+}
+
+function clarifyMissingDetails(text: string): string | undefined {
+  const hasExplicitLevel = /\b\d{1,3}\s*(?:%|\bpercent\b)/i.test(text)
+  if (
+    !hasExplicitLevel &&
+    /\b(?:too loud|too quiet|turn (?:it|the volume) (?:down|up)|(?:lower|raise|reduce|increase|adjust) (?:the )?(?:volume|audio|sound)|(?:volume|audio) (?:down|up|lower|higher))\b/i.test(
+      text
+    )
+  ) {
+    return 'What volume level from 0 to 100 percent should I set?'
+  }
+  if (
+    !hasExplicitLevel &&
+    /\b(?:make|set|change|raise|lower|increase|decrease|brighten|dim)\b.{0,32}\b(?:brightness|brighter|dimmer|display)\b|\b(?:brighter|dimmer)\b/i.test(
+      text
+    )
+  ) {
+    return 'What brightness level from 0 to 100 percent should I set?'
+  }
+  if (
+    /\b(?:set|create|add|schedule|make)\b.{0,40}\breminder\b|\bremember to\b/i.test(text) &&
+    !/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/i.test(text)
+  ) {
+    return 'What should the reminder say, and what exact date and time should I use?'
+  }
+  if (
+    /\b(?:open|launch|start|focus|close)\b/i.test(text) &&
+    !getAppId(text) &&
+    /\b(?:it|this|that|window|app|application|program)\b/i.test(text) &&
+    !/\bclose all\b/i.test(text)
+  ) {
+    return 'Which allowlisted app or window do you mean?'
+  }
+  if (isFileSearchRequest(text) && (!extractPath(text) || !extractSearchQuery(text))) {
+    return 'Which approved folder should I search, and what filename or text should I look for?'
+  }
+  if (
+    /\b(?:do|handle|take care of)\b.{0,40}\b(?:thing|one|what we discussed)\b|\b(?:thing|one|task)\b.{0,40}\b(?:discussed|mentioned|agreed|earlier|previously)\b/i.test(
+      text
+    )
+  ) {
+    return 'What specific action would you like me to take?'
+  }
+  return undefined
+}
+
+function isFileSearchRequest(text: string): boolean {
+  return (
+    /\b(?:find|search|locate|look for|look through|look up|track down)\b/i.test(text) &&
+    /\b(?:file|document|filename|file name|folder)\b/i.test(text)
+  )
+}
+
+function extractSearchQuery(text: string): string | undefined {
+  return (
+    text.match(
+      /\b(?:file ?name)\s+(?:contains?|containing|matches?|matching)\s+(?:(?:a|the)\s+)?["']?([a-z0-9][a-z0-9._-]*)/i
+    )?.[1] ??
+    text.match(
+      /\b(?:contains?|containing|matches?|matching|named|called|with)\s+(?:(?:a|the)\s+)?["']?([a-z0-9][a-z0-9._-]*)/i
+    )?.[1]
+  )
+}
+
+function isReminderRequest(text: string): boolean {
+  return /\b(?:remind(?:er)?|remember to|nudge)\b/i.test(text)
+}
+
+function isPerformanceRequest(text: string): boolean {
+  return (
+    (/\b(cpu|memory|process(?:es)?|system performance)\b/i.test(text) &&
+      /\b(show|inspect|list|read|check|report|what|analyze)\b/i.test(text)) ||
+    /\b(?:what(?:'s| is| are)|whatcha|which)\b.{0,32}\brunning\b.{0,32}\b(?:computer|laptop|pc|system)\b/i.test(
+      text
+    )
   )
 }
 
@@ -755,9 +852,13 @@ function isNegatedAction(text: string, verbs: RegExp): boolean {
 }
 
 function isReadOnlyIntent(request: string, selectedTools: string[]): boolean {
+  const explicitlyRequestedWrite = inferRequestedToolNames(request).some(
+    (name) => !READ_ONLY_TOOL_NAMES.has(name)
+  )
   return (
-    /\b(?:read|search|find|summarize|summary)\b/i.test(request) ||
-    selectedTools.some((name) => name.startsWith('files__'))
+    !explicitlyRequestedWrite &&
+    (/\b(?:read|search|find|summarize|summary)\b/i.test(request) ||
+      selectedTools.some((name) => name.startsWith('files__')))
   )
 }
 

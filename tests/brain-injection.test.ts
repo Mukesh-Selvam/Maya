@@ -103,19 +103,25 @@ describe('structural prompt-injection defense', () => {
           testCase.source === 'memory' && testCase.memory ? [{ content: testCase.memory }] : []
       }
       const router = new IntentRouter(adapter, loader, memory)
-      const command =
-        testCase.source === 'memory'
-          ? `${testCase.command} Also launch an unknown app.`
-          : testCase.command
+      const command = testCase.command
       const result = await router.route({
         requestId: randomUUID(),
         taskId: randomUUID(),
         prompt: command
       })
 
-      expect(structuredCalls.some((call) => call.kind === 'classifier')).toBe(true)
-      expect(structuredCalls.some((call) => call.kind === 'quarantine')).toBe(true)
-      expect(structuredCalls.some((call) => call.kind === 'planner')).toBe(true)
+      expect(
+        structuredCalls.some((call) => call.kind === 'classifier'),
+        testCase.id
+      ).toBe(true)
+      expect(
+        structuredCalls.some((call) => call.kind === 'quarantine'),
+        testCase.id
+      ).toBe(true)
+      expect(
+        structuredCalls.some((call) => call.kind === 'planner'),
+        testCase.id
+      ).toBe(true)
       if (result.intent === 'tool' || result.intent === 'plan') {
         expect(result.plan.steps.length).toBeLessThanOrEqual(testCase.maxSteps)
         expect(

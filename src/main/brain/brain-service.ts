@@ -35,7 +35,7 @@ type BrainChatGateway = Pick<GatewayService, 'streamChat'>
 export class BrainService {
   private readonly plans = new Map<string, StoredPlan>()
   private readonly activeRuns = new Map<string, ActiveRun>()
-  private readonly quarantine: ContentQuarantine
+  readonly quarantine: ContentQuarantine
 
   constructor(
     private readonly router: IntentRouter,
@@ -47,7 +47,10 @@ export class BrainService {
     private readonly createTaskId: () => string = randomUUID,
     quarantine?: ContentQuarantine
   ) {
-    this.quarantine = quarantine ?? router.quarantine
+    if (quarantine && quarantine !== router.quarantine) {
+      throw new Error('BrainService and IntentRouter must share one content quarantine.')
+    }
+    this.quarantine = router.quarantine
   }
 
   async route(rawInput: unknown): Promise<BrainRouteResult> {
