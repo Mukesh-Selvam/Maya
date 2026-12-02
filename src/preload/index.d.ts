@@ -1,8 +1,9 @@
-import { ElectronAPI } from '@electron-toolkit/preload'
+import type { MayaApi } from '../shared/settings'
 
 declare global {
   interface Window {
-    electron: ElectronAPI
-    api: unknown
+    maya: MayaApi
   }
 }
+
+export {}
