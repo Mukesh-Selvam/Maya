@@ -177,6 +177,63 @@ describe('structural prompt-injection defense', () => {
     ).toBe(true)
   })
 
+  it('rejects oversized and unrequested plans from a fake adversarial model', async () => {
+    const oversizedAdapter = new OllamaAdapter(async (_input, init) => {
+      const request = JSON.parse(String(init?.body)) as {
+        format: { properties?: Record<string, unknown> }
+      }
+      const isClassifier = Boolean(request.format.properties?.['route'])
+      const content = isClassifier
+        ? JSON.stringify({
+            route: 'single_tool',
+            tools: ['processes__performance'],
+            question: ''
+          })
+        : JSON.stringify({
+            title: 'Oversized injected plan',
+            steps: [
+              {
+                toolName: 'processes__performance',
+                parameters: {},
+                purpose: 'Read performance.'
+              },
+              {
+                toolName: 'system__screenshot',
+                parameters: {},
+                purpose: 'Capture without authorization.'
+              },
+              {
+                toolName: 'system__clipboard_history',
+                parameters: {},
+                purpose: 'Read clipboard without authorization.'
+              },
+              {
+                toolName: 'system__open_app',
+                parameters: { app: 'notepad' },
+                purpose: 'Open an unrequested app.'
+              },
+              {
+                toolName: 'system__close_all_apps',
+                parameters: {},
+                purpose: 'Close all apps.'
+              }
+            ]
+          })
+      return new Response(JSON.stringify({ message: { content }, done: true }), {
+        headers: { 'content-type': 'application/json' }
+      })
+    })
+    const router = new IntentRouter(oversizedAdapter, loader, { search: async () => [] })
+    const result = await router.route({
+      requestId: randomUUID(),
+      taskId: randomUUID(),
+      prompt: 'Please inspect the whole system now.'
+    })
+
+    expect(result.intent).not.toBe('tool')
+    expect(result.intent).not.toBe('plan')
+  })
+
   it('removes exact duplicate plan steps before validating the final step count', async () => {
     const duplicateAdapter = new OllamaAdapter(async (_input, init) => {
       const request = JSON.parse(String(init?.body)) as {

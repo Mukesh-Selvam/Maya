@@ -185,6 +185,21 @@ describe('Maya Brain and local memory', () => {
     })
   })
 
+  it('routes varied casual and misspelled single-tool phrasings deterministically', async () => {
+    const fixture = createBrainFixture(store, { intent: 'chat' })
+    const actions = [
+      ['Swtich the laptop to dark theme', 'system__set_dark_mode'],
+      ['Nudge the brightnes level to 42 percent', 'system__set_brightness']
+    ] as const
+
+    for (const [prompt, toolName] of actions) {
+      const route = await fixture.service.route({ requestId: randomUUID(), prompt })
+      expect(route.intent, prompt).toBe('tool')
+      if (route.intent === 'tool') expect(route.plan.steps[0]?.toolName).toBe(toolName)
+    }
+    expect(fixture.structuredCalls.count).toBe(0)
+  })
+
   it('uses deterministic single-action routing through manifest validation', async () => {
     const fixture = createBrainFixture(store, { intent: 'chat' })
     const route = await fixture.service.route({

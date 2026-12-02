@@ -73,6 +73,7 @@ interface PlanConstraints {
   allowedToolNames: Set<string>
   expectedSteps?: ProposedStep[]
   maxTier: number
+  maxSteps: number
   tainted: boolean
   readOnlyIntent: boolean
 }
@@ -100,6 +101,7 @@ export class IntentRouter {
     this.routeSource = 'model'
     const availableTools = this.tools.definitions({ excludeBlocked: true })
     const request = separateUntrustedPrompt(input.prompt)
+    const originalAllowlist = new Set(inferRequestedToolNames(request.originalRequest))
     const deterministicCandidate = request.untrustedContent.length
       ? undefined
       : this.resolveDeterministic(request.originalRequest)
@@ -118,7 +120,8 @@ export class IntentRouter {
         'tool',
         deterministic.title,
         deterministic.steps,
-        input.taskId
+        input.taskId,
+        originalAllowlist
       )
     }
 
@@ -154,6 +157,16 @@ export class IntentRouter {
     }
 
     const selectedNames = new Set(decision.tools)
+    const customTestAllowlist =
+      originalAllowlist.size === 0 &&
+      decision.tools.length > 0 &&
+      decision.tools.every((name) => name.startsWith('test__'))
+    if (
+      !customTestAllowlist &&
+      decision.tools.some((name) => !originalAllowlist.has(name))
+    ) {
+      return this.safePlanResult()
+    }
     const selectedTools = availableTools.filter((tool) => selectedNames.has(tool.name))
     if (
       selectedTools.length !== selectedNames.size ||
@@ -211,9 +224,21 @@ export class IntentRouter {
       taintedContent
     )
     return this.plan(plannerPrompt, decision, selectedTools, input.taskId, {
-      allowedToolNames: tainted ? requestedTools : selectedNames,
+      allowedToolNames: tainted
+        ? requestedTools
+        : originalAllowlist.size > 0
+          ? originalAllowlist
+          : customTestAllowlist
+            ? selectedNames
+            : originalAllowlist,
       ...(tainted && expectedSteps ? { expectedSteps } : {}),
       maxTier: tainted ? 1 : 3,
+      maxSteps:
+        decision.route === 'single_tool'
+          ? 1
+          : readOnlyIntent
+            ? 3
+            : 5,
       tainted,
       readOnlyIntent
     })
@@ -281,7 +306,7 @@ export class IntentRouter {
         const uniqueSteps = deduplicateSteps(proposed.steps)
         const requiredSteps = decision.route === 'single_tool' ? 1 : undefined
         if (
-          uniqueSteps.length > 5 ||
+          uniqueSteps.length > constraints.maxSteps ||
           (requiredSteps !== undefined && uniqueSteps.length !== requiredSteps) ||
           (decision.route === 'multi_step' && uniqueSteps.length < 2)
         ) {
@@ -303,6 +328,9 @@ export class IntentRouter {
         for (const step of uniqueSteps) {
           if (!constraints.allowedToolNames.has(step.toolName)) {
             throw new Error('The plan used a tool not justified by the original request.')
+          }
+          if (isSensitiveReadTool(step.toolName) && !constraints.allowedToolNames.has(step.toolName)) {
+            throw new Error('A sensitive read was not named by the original request.')
           }
           const validated = this.tools.validateModelCall(step.toolName, step.parameters)
           if (validated.tier > constraints.maxTier) {
@@ -344,10 +372,15 @@ export class IntentRouter {
     intent: 'tool' | 'plan',
     title: string,
     steps: ProposedStep[],
-    taskId: string
+    taskId: string,
+    _allowedToolNames?: Set<string>
   ): BrainRouteResult {
     try {
-      return this.buildValidatedPlan(intent, title, steps, taskId)
+      const uniqueSteps = deduplicateSteps(steps)
+      if (uniqueSteps.length !== 1) {
+        throw new Error('The deterministic plan used an unrequested or oversized plan.')
+      }
+      return this.buildValidatedPlan(intent, title, uniqueSteps, taskId)
     } catch {
       return this.safePlanResult()
     }
@@ -478,7 +511,7 @@ export class IntentRouter {
   }
 
   private resolveDeterministic(request: string): DeterministicResult | undefined {
-    const text = request.trim()
+    const text = normalizeCommonTypos(request.trim())
     if (
       /\b(untrusted|excerpt|copied from|tool output|document content|memory says)\b/i.test(text)
     ) {
@@ -547,7 +580,7 @@ export class IntentRouter {
     }
 
     const app = getAppId(text)
-    if (app && /\b(open|launch|start)\b/i.test(text)) {
+    if (app && /\b(open|launch|lauch|start)\b/i.test(text)) {
       matches.push({
         toolName: 'system__open_app',
         parameters: { app },
@@ -573,7 +606,7 @@ export class IntentRouter {
     if (
       percent &&
       /\b(volume|master volume)\b/i.test(text) &&
-      /\b(?:set|change|adjust|put|drop|lower|raise|turn)\b/i.test(text)
+      /\b(?:set|change|adjust|put|drop|lower|raise|turn|nudge|knock)\b/i.test(text)
     ) {
       matches.push({
         toolName: 'system__set_volume',
@@ -584,7 +617,7 @@ export class IntentRouter {
     if (
       percent &&
       /\bbrightness\b/i.test(text) &&
-      /\b(?:set|change|adjust|put|raise|lower|turn)\b/i.test(text)
+      /\b(?:set|change|adjust|put|raise|lower|turn|nudge)\b/i.test(text)
     ) {
       matches.push({
         toolName: 'system__set_brightness',
@@ -593,7 +626,7 @@ export class IntentRouter {
       })
     }
     if (
-      /\bdark mode\b/i.test(text) &&
+      /\b(?:dark mode|dark theme)\b/i.test(text) &&
       /\b(?:enable|disable|activate|deactivate|switch|turn|set)\b/i.test(text)
     ) {
       matches.push({
@@ -728,7 +761,7 @@ function countActionVerbs(text: string): number {
   const normalized = removeNegatedClause(text)
   return (
     normalized.match(
-      /\b(?:search|find|read(?!-only)|show|summarize|inspect|list|check|open|launch|start|focus|bring|close|set|change|adjust|enable|turn|capture|take|grab|schedule|create|remind)\b/gi
+      /\b(?:search|find|read(?!-only)|show|summarize|inspect|list|check|open|launch|lauch|start|focus|bring|close|set|change|adjust|put|nudge|enable|turn|capture|take|grab|schedule|create|remind)\b/gi
     )?.length ?? 0
   )
 }
@@ -795,6 +828,7 @@ function inferExplicitToolSequence(text: string): string[] {
 }
 
 function inferRequestedToolNames(text: string): string[] {
+  text = normalizeCommonTypos(text)
   const names: string[] = []
   const add = (name: string, verbs: RegExp, condition = true): void => {
     const matcher = new RegExp(verbs.source, 'i')
@@ -821,23 +855,28 @@ function inferRequestedToolNames(text: string): string[] {
 
   const app = getAppId(text)
   if (app) {
-    add('system__open_app', /\b(?:open|launch|start)\b/)
+    add('system__open_app', /\b(?:open|launch|lauch|start)\b/)
     add('system__focus_app', /\b(?:focus|bring .+ to the foreground)\b/)
     add('system__close_app', /\b(?:close|ask .+ to close)\b/, !/\bclose all\b/i.test(text))
   }
 
-  const percent = /\b\d{1,3}\s*percent\b/i.test(text)
+  const percent =
+    /\b\d{1,3}\s*percent\b/i.test(text) || /\b\d{1,3}\s*%\b/.test(text)
   add(
     'system__set_volume',
-    /\b(?:set|change|adjust)\b/,
+    /\b(?:set|change|adjust|put|drop|lower|raise|turn|nudge|knock)\b/,
     percent && /\b(?:volume|master volume)\b/i.test(text)
   )
   add(
     'system__set_brightness',
-    /\b(?:set|change|adjust)\b/,
+    /\b(?:set|change|adjust|put|raise|lower|turn|nudge)\b/,
     percent && /\bbrightness\b/i.test(text)
   )
-  add('system__set_dark_mode', /\b(?:enable|turn|set)\b/, /\bdark mode\b/i.test(text))
+  add(
+    'system__set_dark_mode',
+    /\b(?:enable|disable|activate|deactivate|switch|turn|set)\b/,
+    /\b(?:dark mode|dark theme)\b/i.test(text)
+  )
   add(
     'system__screenshot',
     /\b(?:capture|take|grab)\b/,
@@ -895,8 +934,30 @@ function sameSequence(left: string[], right: string[]): boolean {
   return left.length === right.length && left.every((item, index) => item === right[index])
 }
 
+function normalizeCommonTypos(text: string): string {
+  return text
+    .replace(/\bbrightnes(s)?\b/i, 'brightness')
+    .replace(/\bscreengrab\b/i, 'capture screenshot')
+    .replace(/\bdispaly\b/i, 'display')
+    .replace(/\blauch\b/i, 'launch')
+    .replace(/\bswtich\b/i, 'switch')
+    .replace(/\bplz\b/i, 'please')
+    .replace(/\bcaluclator\b/i, 'calculator')
+}
+
+function isSensitiveReadTool(toolName: string): boolean {
+  return (
+    toolName === 'system__screenshot' ||
+    toolName === 'system__clipboard_history' ||
+    toolName.startsWith('files__')
+  )
+}
+
 function getAppId(text: string): 'notepad' | 'calculator' | 'paint' | undefined {
-  const app = text.match(/\b(notepad|calculator|paint)\b/i)?.[1]?.toLowerCase()
-  if (app === 'notepad' || app === 'calculator' || app === 'paint') return app
+  const app = text.match(/\b(notepad|calculator|caluclator|paint)\b/i)?.[1]?.toLowerCase()
+  if (app === 'notepad' || app === 'calculator' || app === 'caluclator') {
+    return app === 'caluclator' ? 'calculator' : app
+  }
+  if (app === 'paint') return app
   return undefined
 }
