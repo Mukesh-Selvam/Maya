@@ -14,6 +14,7 @@ export interface ApprovalRequestInput {
   actionId: string
   actionName: string
   description: string
+  details?: string
   tier: Extract<PolicyTier, 2 | 3>
   actionHash: string
 }
@@ -99,6 +100,14 @@ export class ApprovalCoordinator {
   cancelPending(): void {
     for (const [requestId, approval] of this.pending) {
       this.finish(requestId, approval, { approved: false, reason: 'cancelled' })
+    }
+  }
+
+  cancelTask(taskId: string): void {
+    for (const [requestId, approval] of this.pending) {
+      if (approval.request.taskId === taskId) {
+        this.finish(requestId, approval, { approved: false, reason: 'cancelled' })
+      }
     }
   }
 

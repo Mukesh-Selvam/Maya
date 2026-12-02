@@ -57,4 +57,34 @@ describe('LocalStore', () => {
     })
     reopenedStore.close()
   })
+
+  it('lists recent audit records with validated structured payloads', () => {
+    const store = new LocalStore(databasePath)
+    store.initializeSettings({ startWithWindows: false })
+    store.appendAuditEntry('policy.action', {
+      toolId: 'system',
+      actionId: 'open-app',
+      taskId: 'task-1',
+      tier: 1,
+      outcome: 'succeeded',
+      actionName: 'Open an app',
+      denialReason: null,
+      actionHash: 'abc123'
+    })
+
+    expect(store.listAuditEntries(1)).toMatchObject([
+      {
+        id: '1',
+        action: 'policy.action',
+        payload: {
+          toolId: 'system',
+          actionId: 'open-app',
+          outcome: 'succeeded',
+          actionHash: 'abc123'
+        }
+      }
+    ])
+    expect(store.verifyAuditLog().valid).toBe(true)
+    store.close()
+  })
 })

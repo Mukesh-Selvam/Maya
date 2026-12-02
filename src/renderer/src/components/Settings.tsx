@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { PolicyState } from '../../../shared/policy'
 import type { Settings as SettingsData } from '../../../shared/settings'
+import type { SystemDiagnostics } from '../../../shared/system'
 import ApprovalCard from './ApprovalCard'
 
 function errorMessage(error: unknown): string {
@@ -11,8 +12,11 @@ function Settings(): React.JSX.Element {
   const [settings, setSettings] = useState<SettingsData | null>(null)
   const [isSaving, setIsSaving] = useState(false)
   const [isVerifying, setIsVerifying] = useState(false)
+  const [isRunningDiagnostics, setIsRunningDiagnostics] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [auditMessage, setAuditMessage] = useState('Log has not been verified yet.')
+  const [diagnostics, setDiagnostics] = useState<SystemDiagnostics | null>(null)
+  const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null)
   const [policyState, setPolicyState] = useState<PolicyState | null>(null)
   const [policyError, setPolicyError] = useState<string | null>(null)
   const [policyMessage, setPolicyMessage] = useState('')
@@ -91,6 +95,18 @@ function Settings(): React.JSX.Element {
       setError(errorMessage(verificationError))
     } finally {
       setIsVerifying(false)
+    }
+  }
+
+  const runDiagnostics = async (): Promise<void> => {
+    setIsRunningDiagnostics(true)
+    setDiagnosticsError(null)
+    try {
+      setDiagnostics(await window.maya.system.runDiagnostics())
+    } catch (diagnosticError: unknown) {
+      setDiagnosticsError(errorMessage(diagnosticError))
+    } finally {
+      setIsRunningDiagnostics(false)
     }
   }
 
@@ -202,21 +218,80 @@ function Settings(): React.JSX.Element {
         >
           {isDemoRunning ? 'Waiting for approval…' : 'Request fake “delete files” action'}
         </button>
-        {policyState?.pendingApprovals.map((request) => (
-          <ApprovalCard
-            key={request.id}
-            request={request}
-            busy={busyApprovalId === request.id}
-            onDecision={(requestId, actionHash, approved) => {
-              void respondToApproval(requestId, actionHash, approved)
-            }}
-          />
-        ))}
+        {policyState?.pendingApprovals.some(
+          (request) => request.actionId === 'gateway.gemini-chat'
+        ) && (
+          <p className="setting-description policy-status">
+            A provider approval is waiting. Open Gateway to review the exact prompt before deciding.
+          </p>
+        )}
+        {policyState?.pendingApprovals
+          .filter((request) => request.actionId !== 'gateway.gemini-chat')
+          .map((request) => (
+            <ApprovalCard
+              key={request.id}
+              request={request}
+              busy={busyApprovalId === request.id}
+              onDecision={(requestId, actionHash, approved) => {
+                void respondToApproval(requestId, actionHash, approved)
+              }}
+            />
+          ))}
         <p className="audit-status" aria-live="polite">
           {policyMessage}
         </p>
         <p className="error-message" role="alert">
           {policyError ?? ''}
+        </p>
+      </section>
+
+      <section className="settings-section" aria-labelledby="diagnostics-heading">
+        <div className="section-heading">
+          <div>
+            <p className="eyebrow">SYSTEM</p>
+            <h2 id="diagnostics-heading">System diagnostics</h2>
+          </div>
+          <button
+            className="primary-button"
+            type="button"
+            disabled={isRunningDiagnostics}
+            onClick={() => {
+              void runDiagnostics()
+            }}
+          >
+            {isRunningDiagnostics ? 'Checking…' : 'Run diagnostics'}
+          </button>
+        </div>
+        <p className="setting-description">
+          Checks control availability without changing settings, launching apps, or reading
+          clipboard contents.
+        </p>
+        {diagnostics && (
+          <ul className="tool-list">
+            {[
+              { label: 'Audio', result: diagnostics.audio },
+              { label: 'Brightness', result: diagnostics.brightness },
+              { label: 'Clipboard history', result: diagnostics.clipboard },
+              { label: 'App control', result: diagnostics.appControl }
+            ].map(({ label, result }) => {
+              return (
+                <li className="tool-list-row" key={label}>
+                  <strong>{label}</strong>
+                  <span>
+                    {result.status === 'available' ? 'Available' : 'Unavailable'} — {result.message}
+                  </span>
+                </li>
+              )
+            })}
+          </ul>
+        )}
+        {diagnostics && (
+          <p className="audit-status" aria-live="polite">
+            Checked {new Date(diagnostics.checkedAt).toLocaleString()}.
+          </p>
+        )}
+        <p className="error-message" role="alert">
+          {diagnosticsError ?? ''}
         </p>
       </section>
 

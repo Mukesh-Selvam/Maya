@@ -14,6 +14,7 @@ export const PolicyDenialReasonSchema = z.enum([
   'manifest_missing',
   'invalid_request',
   'invalid_params',
+  'permission_denied',
   'tier_invalid',
   'tier_blocked',
   'kill_switch',
@@ -40,6 +41,7 @@ export const ApprovalRequestSchema = z
     actionId: z.string().min(1).max(128),
     actionName: z.string().min(1).max(128),
     description: z.string().min(1).max(500),
+    details: z.string().max(100_000).optional(),
     tier: z.union([z.literal(2), z.literal(3)]),
     actionHash: z.string().regex(/^[a-f0-9]{64}$/),
     requestedAt: z.string().datetime()

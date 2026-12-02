@@ -10,7 +10,7 @@ import type { ApprovalRequestInput, ApprovalResult } from './approval-coordinato
 import { createActionHash } from './action-hash'
 import { KillSwitch } from './kill-switch'
 import type { UndoJournal } from './undo-journal'
-import type { ToolActionManifest, ToolManifestProvider } from './tool-manifest'
+import type { ToolActionManifest, ToolManifestProvider, ToolPermission } from './tool-manifest'
 
 const PolicyInvocationSchema = z
   .object({
@@ -19,6 +19,7 @@ const PolicyInvocationSchema = z
     taskId: z.string().min(1).max(128),
     params: z.unknown(),
     execute: z.custom<(params: unknown) => unknown>((value) => typeof value === 'function'),
+    approvalDetails: z.string().max(100_000).optional(),
     undo: z
       .custom<(params: unknown) => void | Promise<void>>((value) => typeof value === 'function')
       .optional()
@@ -42,6 +43,7 @@ export interface PolicyInvocation<T = unknown> {
   params: unknown
   execute: (params: unknown) => T | Promise<T>
   undo?: (params: unknown) => void | Promise<void>
+  approvalDetails?: string
 }
 
 export interface ApprovalRequester {
@@ -73,6 +75,7 @@ export interface PolicyEngineDependencies {
   undoJournal: UndoJournal
   killSwitch: KillSwitch
   manifests: ToolManifestProvider
+  authorizePermission?: (permission: ToolPermission, params: unknown) => boolean | Promise<boolean>
   createId: () => string
 }
 
@@ -90,6 +93,8 @@ interface AuditContext {
   tier: PolicyTier | null
   actionName?: string
   actionHash?: string
+  approvalDetails?: string
+  auditEnabled: boolean
 }
 
 export class PolicyEngine {
@@ -112,7 +117,13 @@ export class PolicyEngine {
       }
     } catch {
       return this.deny(
-        { toolId: 'unknown', actionId: 'unknown', taskId: 'unknown', tier: null },
+        {
+          toolId: 'unknown',
+          actionId: 'unknown',
+          taskId: 'unknown',
+          tier: null,
+          auditEnabled: true
+        },
         'invalid_request'
       )
     }
@@ -126,18 +137,25 @@ export class PolicyEngine {
 
     if (!manifest) return this.deny(this.auditContext(invocation, null), 'manifest_missing')
 
+    const auditEnabled = manifest.audit !== false
     let tier: PolicyTier
     try {
       const tierResult = PolicyTierSchema.safeParse(manifest.tier)
       if (!tierResult.success) {
-        return this.deny(this.auditContext(invocation, null, manifest.name), 'tier_invalid')
+        return this.deny(
+          this.auditContext(invocation, null, manifest.name, auditEnabled),
+          'tier_invalid'
+        )
       }
       tier = tierResult.data
     } catch {
-      return this.deny(this.auditContext(invocation, null, manifest.name), 'policy_error')
+      return this.deny(
+        this.auditContext(invocation, null, manifest.name, auditEnabled),
+        'policy_error'
+      )
     }
 
-    const context: AuditContext = this.auditContext(invocation, tier, manifest.name)
+    const context: AuditContext = this.auditContext(invocation, tier, manifest.name, auditEnabled)
     let params: unknown
     try {
       const paramsResult = manifest.inputSchema.safeParse(invocation.params)
@@ -157,6 +175,18 @@ export class PolicyEngine {
     if (this.dependencies.killSwitch.isEnabled) return this.deny(context, 'kill_switch')
     if (tier === 4) return this.deny(context, 'tier_blocked')
     if (tier === 1 && !undo) return this.deny(context, 'undo_missing')
+    if (manifest.permission) {
+      try {
+        if (
+          !this.dependencies.authorizePermission ||
+          !(await this.dependencies.authorizePermission(manifest.permission, params))
+        ) {
+          return this.deny(context, 'permission_denied')
+        }
+      } catch {
+        return this.deny(context, 'policy_error')
+      }
+    }
 
     if (tier === 2 || tier === 3) {
       // Tier 2 is currently per-action; per-task approval can be a future setting.
@@ -207,22 +237,29 @@ export class PolicyEngine {
       actionId: `${context.toolId}.${context.actionId}`,
       actionName: manifest.name,
       description: manifest.description,
+      ...(context.approvalDetails ? { details: context.approvalDetails } : {}),
       tier,
       actionHash: context.actionHash
     })
   }
 
   private auditContext(
-    invocation: Pick<z.infer<typeof PolicyInvocationSchema>, 'toolId' | 'actionId' | 'taskId'>,
+    invocation: Pick<
+      z.infer<typeof PolicyInvocationSchema>,
+      'toolId' | 'actionId' | 'taskId' | 'approvalDetails'
+    >,
     tier: PolicyTier | null,
-    actionName?: string
+    actionName?: string,
+    auditEnabled = true
   ): AuditContext {
     return {
       toolId: invocation.toolId,
       actionId: invocation.actionId,
       taskId: invocation.taskId,
       tier,
-      ...(actionName ? { actionName } : {})
+      auditEnabled,
+      ...(actionName ? { actionName } : {}),
+      ...(invocation.approvalDetails ? { approvalDetails: invocation.approvalDetails } : {})
     }
   }
 
@@ -237,8 +274,14 @@ export class PolicyEngine {
     outcome: PolicyAuditOutcome,
     denialReason?: PolicyDenialReason
   ): Promise<void> {
+    if (!context.auditEnabled) return
     await this.dependencies.audit.record({
-      ...context,
+      toolId: context.toolId,
+      actionId: context.actionId,
+      taskId: context.taskId,
+      tier: context.tier,
+      ...(context.actionName ? { actionName: context.actionName } : {}),
+      ...(context.actionHash ? { actionHash: context.actionHash } : {}),
       outcome,
       ...(denialReason ? { denialReason } : {})
     })

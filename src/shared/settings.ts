@@ -1,5 +1,9 @@
 import { z } from 'zod'
+import type { GatewayApi } from './gateway'
 import type { PolicyApi } from './policy'
+import type { ToolApi } from './tools'
+import type { SystemApi } from './system'
+import type { BrainApi } from './brain'
 
 export const SettingsSchema = z
   .object({
@@ -28,4 +32,8 @@ export interface MayaApi {
     verify(): Promise<AuditVerification>
   }
   policy: PolicyApi
+  gateway: GatewayApi
+  tools: ToolApi
+  system: SystemApi
+  brain: BrainApi
 }

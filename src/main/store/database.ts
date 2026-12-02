@@ -6,6 +6,7 @@ import {
   type AuditVerification,
   type Settings
 } from '../../shared/settings'
+import { z } from 'zod'
 
 const GENESIS_HASH = '0'.repeat(64)
 
@@ -68,6 +69,116 @@ const migrations = [
           SELECT RAISE(ABORT, 'audit_log is append-only');
         END;
     `
+  },
+  {
+    version: 2,
+    sql: `
+      CREATE TABLE gateway_keys (
+        id TEXT PRIMARY KEY NOT NULL,
+        provider TEXT NOT NULL CHECK (provider IN ('gemini')),
+        label TEXT NOT NULL,
+        encrypted_secret BLOB,
+        masked_key TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('disabled', 'enabled', 'revoked')),
+        health TEXT NOT NULL CHECK (health IN ('unknown', 'healthy', 'invalid', 'unavailable')),
+        monthly_budget_nano_usd INTEGER NOT NULL DEFAULT 0 CHECK (monthly_budget_nano_usd >= 0),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        last_validated_at TEXT,
+        revoked_at TEXT
+      );
+
+      CREATE TABLE gateway_requests (
+        id TEXT PRIMARY KEY NOT NULL,
+        created_at TEXT NOT NULL,
+        provider TEXT NOT NULL CHECK (provider IN ('gemini', 'ollama')),
+        model TEXT NOT NULL,
+        key_id TEXT REFERENCES gateway_keys(id) ON DELETE SET NULL,
+        tool TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
+        output_tokens INTEGER NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+        cost_nano_usd INTEGER NOT NULL DEFAULT 0 CHECK (cost_nano_usd >= 0),
+        latency_ms INTEGER NOT NULL DEFAULT 0 CHECK (latency_ms >= 0),
+        status TEXT NOT NULL CHECK (status IN ('success', 'failed', 'blocked', 'cached')),
+        error_code TEXT
+      );
+
+      CREATE INDEX gateway_requests_created_at
+        ON gateway_requests(created_at DESC);
+      CREATE INDEX gateway_requests_key_created_at
+        ON gateway_requests(key_id, created_at);
+    `
+  },
+  {
+    version: 3,
+    sql: `
+      CREATE TABLE approved_folders (
+        id TEXT PRIMARY KEY NOT NULL,
+        label TEXT NOT NULL,
+        path TEXT NOT NULL UNIQUE,
+        added_at TEXT NOT NULL
+      );
+
+      CREATE TABLE tool_jobs (
+        id TEXT PRIMARY KEY NOT NULL,
+        task_id TEXT NOT NULL,
+        tool_id TEXT NOT NULL,
+        action_id TEXT NOT NULL,
+        params_json TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'succeeded', 'failed', 'cancelled')),
+        attempt INTEGER NOT NULL DEFAULT 0 CHECK (attempt >= 0),
+        max_attempts INTEGER NOT NULL CHECK (max_attempts > 0),
+        timeout_ms INTEGER NOT NULL CHECK (timeout_ms > 0),
+        result_json TEXT,
+        error_code TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX tool_jobs_status_created_at ON tool_jobs(status, created_at);
+
+      CREATE TABLE reminders (
+        id TEXT PRIMARY KEY NOT NULL,
+        task_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        remind_at TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('scheduled', 'delivered', 'cancelled')),
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX reminders_status_remind_at ON reminders(status, remind_at);
+    `
+  },
+  {
+    version: 4,
+    sql: `
+      CREATE TABLE brain_memories (
+        id TEXT PRIMARY KEY NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('short-term', 'long-term', 'episodic')),
+        content TEXT NOT NULL,
+        embedding BLOB NOT NULL,
+        embedding_dimension INTEGER NOT NULL CHECK (embedding_dimension > 0),
+        source_task_id TEXT,
+        session_id TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX brain_memories_kind_created_at
+        ON brain_memories(kind, created_at DESC);
+      CREATE INDEX brain_memories_session_created_at
+        ON brain_memories(session_id, created_at DESC);
+    `
+  },
+  {
+    version: 5,
+    sql: `
+      ALTER TABLE brain_memories
+        ADD COLUMN embedding_model TEXT NOT NULL DEFAULT 'nomic-embed-text'
+        CHECK (length(embedding_model) BETWEEN 1 AND 128);
+
+      CREATE INDEX brain_memories_embedding_model_created_at
+        ON brain_memories(embedding_model, created_at DESC);
+    `
   }
 ] as const
 
@@ -89,7 +200,182 @@ interface AuditRow {
   entry_hash: string
 }
 
+export interface StoredGatewayKey {
+  id: string
+  provider: 'gemini'
+  label: string
+  encryptedSecret: Buffer | null
+  maskedKey: string
+  status: 'disabled' | 'enabled' | 'revoked'
+  health: 'unknown' | 'healthy' | 'invalid' | 'unavailable'
+  monthlyBudgetNanoUsd: number
+  createdAt: string
+  lastValidatedAt: string | null
+}
+
+export interface GatewayRequestRecord {
+  id: string
+  createdAt: string
+  provider: 'gemini' | 'ollama'
+  model: string
+  keyId: string | null
+  tool: string
+  inputTokens: number
+  outputTokens: number
+  costNanoUsd: number
+  latencyMs: number
+  status: 'success' | 'failed' | 'blocked' | 'cached'
+  errorCode: string | null
+}
+
+export interface StoredApprovedFolder {
+  id: string
+  label: string
+  path: string
+  addedAt: string
+}
+
+export type ToolJobStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+
+export interface StoredToolJob {
+  id: string
+  taskId: string
+  toolId: string
+  actionId: string
+  paramsJson: string
+  status: ToolJobStatus
+  attempt: number
+  maxAttempts: number
+  timeoutMs: number
+  resultJson: string | null
+  errorCode: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface StoredReminder {
+  id: string
+  taskId: string
+  title: string
+  remindAt: string
+  status: 'scheduled' | 'delivered' | 'cancelled'
+  createdAt: string
+}
+
+export interface StoredBrainMemory {
+  id: string
+  kind: 'short-term' | 'long-term' | 'episodic'
+  content: string
+  embedding: Buffer
+  embeddingDimension: number
+  embeddingModel: string
+  sourceTaskId: string | null
+  sessionId: string | null
+  createdAt: string
+}
+
+interface GatewayKeyRow {
+  id: string
+  provider: 'gemini'
+  label: string
+  encrypted_secret: Buffer | null
+  masked_key: string
+  status: StoredGatewayKey['status']
+  health: StoredGatewayKey['health']
+  monthly_budget_nano_usd: number
+  created_at: string
+  last_validated_at: string | null
+}
+
+interface GatewayRequestRow {
+  id: string
+  created_at: string
+  provider: GatewayRequestRecord['provider']
+  model: string
+  key_id: string | null
+  tool: string
+  input_tokens: number
+  output_tokens: number
+  cost_nano_usd: number
+  latency_ms: number
+  status: GatewayRequestRecord['status']
+  error_code: string | null
+}
+
+interface GatewayDailyCostRow {
+  date: string
+  cost_nano_usd: number
+}
+
+interface GatewayCostGroupRow {
+  id: string
+  label: string
+  cost_nano_usd: number
+}
+
+interface ApprovedFolderRow {
+  id: string
+  label: string
+  path: string
+  added_at: string
+}
+
+interface ToolJobRow {
+  id: string
+  task_id: string
+  tool_id: string
+  action_id: string
+  params_json: string
+  status: ToolJobStatus
+  attempt: number
+  max_attempts: number
+  timeout_ms: number
+  result_json: string | null
+  error_code: string | null
+  created_at: string
+  updated_at: string
+}
+
+interface ReminderRow {
+  id: string
+  task_id: string
+  title: string
+  remind_at: string
+  status: StoredReminder['status']
+  created_at: string
+}
+
+interface BrainMemoryRow {
+  id: string
+  kind: StoredBrainMemory['kind']
+  content: string
+  embedding: Buffer
+  embedding_dimension: number
+  embedding_model: string
+  source_task_id: string | null
+  session_id: string | null
+  created_at: string
+}
+
+export interface GatewayCostGroups {
+  byProvider: Array<{ id: string; label: string; costNanoUsd: number }>
+  byTool: Array<{ id: string; label: string; costNanoUsd: number }>
+  byKey: Array<{ id: string; label: string; costNanoUsd: number }>
+}
+
 export type AuditPayload = Record<string, string | number | boolean | null>
+
+export interface StoredAuditEntry {
+  id: string
+  createdAt: string
+  action: string
+  payload: AuditPayload
+}
+
+const AuditPayloadSchema = z.record(
+  z.string(),
+  z.union([z.string(), z.number(), z.boolean(), z.null()])
+)
 
 function hashEntry(entry: Omit<AuditRow, 'entry_hash'>): string {
   return createHash('sha256')
@@ -257,7 +543,516 @@ export class LocalStore {
     appendAuditEntry(this.database, action, payload)
   }
 
+  listAuditEntries(limit = 100): StoredAuditEntry[] {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+      throw new Error('Audit history limit must be between 1 and 500.')
+    }
+
+    const rows = this.database
+      .prepare(
+        `SELECT sequence, created_at, action, payload_json
+         FROM audit_log ORDER BY sequence DESC LIMIT ?`
+      )
+      .all(limit) as Array<{
+      sequence: number
+      created_at: string
+      action: string
+      payload_json: string
+    }>
+
+    return rows.map((row) => ({
+      id: String(row.sequence),
+      createdAt: row.created_at,
+      action: row.action,
+      payload: AuditPayloadSchema.parse(JSON.parse(row.payload_json))
+    }))
+  }
+
+  createGatewayKey(input: {
+    id: string
+    label: string
+    encryptedSecret: Buffer
+    maskedKey: string
+    createdAt: string
+  }): void {
+    this.database
+      .prepare(
+        `INSERT INTO gateway_keys
+          (id, provider, label, encrypted_secret, masked_key, status, health,
+           monthly_budget_nano_usd, created_at, updated_at)
+         VALUES (@id, 'gemini', @label, @encryptedSecret, @maskedKey, 'disabled',
+           'unknown', 0, @createdAt, @createdAt)`
+      )
+      .run(input)
+  }
+
+  getGatewayKey(id: string): StoredGatewayKey | undefined {
+    const row = this.database
+      .prepare(
+        `SELECT id, provider, label, encrypted_secret, masked_key, status, health,
+                monthly_budget_nano_usd, created_at, last_validated_at
+         FROM gateway_keys WHERE id = ?`
+      )
+      .get(id) as GatewayKeyRow | undefined
+    return row ? this.toStoredGatewayKey(row) : undefined
+  }
+
+  listGatewayKeys(): StoredGatewayKey[] {
+    const rows = this.database
+      .prepare(
+        `SELECT id, provider, label, encrypted_secret, masked_key, status, health,
+                monthly_budget_nano_usd, created_at, last_validated_at
+         FROM gateway_keys ORDER BY created_at DESC`
+      )
+      .all() as GatewayKeyRow[]
+    return rows.map((row) => this.toStoredGatewayKey(row))
+  }
+
+  rotateGatewayKey(
+    id: string,
+    encryptedSecret: Buffer,
+    maskedKey: string,
+    updatedAt: string
+  ): void {
+    const result = this.database
+      .prepare(
+        `UPDATE gateway_keys
+         SET encrypted_secret = ?, masked_key = ?, status = 'disabled', health = 'unknown',
+             last_validated_at = NULL, updated_at = ?, revoked_at = NULL
+         WHERE id = ? AND status != 'revoked'`
+      )
+      .run(encryptedSecret, maskedKey, updatedAt, id)
+    if (result.changes === 0) throw new Error('The key does not exist or has been revoked.')
+  }
+
+  setGatewayKeyEnabled(id: string, enabled: boolean, updatedAt: string): void {
+    const result = enabled
+      ? this.database
+          .prepare(
+            `UPDATE gateway_keys SET status = 'enabled', updated_at = ?
+             WHERE id = ? AND health = 'healthy' AND encrypted_secret IS NOT NULL
+               AND monthly_budget_nano_usd > 0 AND revoked_at IS NULL`
+          )
+          .run(updatedAt, id)
+      : this.database
+          .prepare(
+            `UPDATE gateway_keys SET status = 'disabled', updated_at = ?
+             WHERE id = ? AND revoked_at IS NULL`
+          )
+          .run(updatedAt, id)
+    if (result.changes === 0) {
+      const current = this.getGatewayKey(id)
+      if (!current) throw new Error('The key was not found.')
+      if (enabled) throw new Error('Validate the key and set a monthly budget before enabling it.')
+      if (current.status === 'revoked') throw new Error('The key has been revoked.')
+      throw new Error('The key could not be disabled.')
+    }
+  }
+
+  setGatewayKeyBudget(id: string, budgetNanoUsd: number, updatedAt: string): void {
+    const result = this.database
+      .prepare(
+        `UPDATE gateway_keys
+         SET monthly_budget_nano_usd = ?,
+             status = CASE WHEN ? = 0 THEN 'disabled' ELSE status END,
+             updated_at = ?
+         WHERE id = ? AND status != 'revoked'`
+      )
+      .run(budgetNanoUsd, budgetNanoUsd, updatedAt, id)
+    if (result.changes === 0) throw new Error('The key does not exist or has been revoked.')
+  }
+
+  setGatewayKeyHealth(
+    id: string,
+    health: StoredGatewayKey['health'],
+    validatedAt: string | null,
+    updatedAt: string
+  ): void {
+    const result = this.database
+      .prepare(
+        `UPDATE gateway_keys SET health = ?, last_validated_at = ?, updated_at = ?
+         WHERE id = ? AND status != 'revoked'`
+      )
+      .run(health, validatedAt, updatedAt, id)
+    if (result.changes === 0) throw new Error('The key does not exist or has been revoked.')
+  }
+
+  revokeGatewayKey(id: string, revokedAt: string): void {
+    const result = this.database
+      .prepare(
+        `UPDATE gateway_keys
+         SET encrypted_secret = NULL, status = 'revoked', health = 'unknown',
+             updated_at = ?, revoked_at = ?
+         WHERE id = ? AND status != 'revoked'`
+      )
+      .run(revokedAt, revokedAt, id)
+    if (result.changes === 0) throw new Error('The key does not exist or has already been revoked.')
+  }
+
+  getGatewayMonthSpend(keyId: string, monthStart: string): number {
+    const row = this.database
+      .prepare(
+        `SELECT COALESCE(SUM(cost_nano_usd), 0) AS spend
+         FROM gateway_requests WHERE key_id = ? AND created_at >= ?`
+      )
+      .get(keyId, monthStart) as { spend: number }
+    return row.spend
+  }
+
+  recordGatewayRequest(request: GatewayRequestRecord): void {
+    this.database
+      .prepare(
+        `INSERT INTO gateway_requests
+          (id, created_at, provider, model, key_id, tool, input_tokens, output_tokens,
+           cost_nano_usd, latency_ms, status, error_code)
+         VALUES (@id, @createdAt, @provider, @model, @keyId, @tool, @inputTokens,
+           @outputTokens, @costNanoUsd, @latencyMs, @status, @errorCode)`
+      )
+      .run(request)
+  }
+
+  listGatewayRequests(limit = 50): GatewayRequestRecord[] {
+    const rows = this.database
+      .prepare(
+        `SELECT id, created_at, provider, model, key_id, tool, input_tokens, output_tokens,
+                cost_nano_usd, latency_ms, status, error_code
+         FROM gateway_requests ORDER BY created_at DESC LIMIT ?`
+      )
+      .all(limit) as GatewayRequestRow[]
+    return rows.map((row) => ({
+      id: row.id,
+      createdAt: row.created_at,
+      provider: row.provider,
+      model: row.model,
+      keyId: row.key_id,
+      tool: row.tool,
+      inputTokens: row.input_tokens,
+      outputTokens: row.output_tokens,
+      costNanoUsd: row.cost_nano_usd,
+      latencyMs: row.latency_ms,
+      status: row.status,
+      errorCode: row.error_code
+    }))
+  }
+
+  listGatewayDailyCosts(startDate: string): Array<{ date: string; costNanoUsd: number }> {
+    const rows = this.database
+      .prepare(
+        `SELECT substr(created_at, 1, 10) AS date, SUM(cost_nano_usd) AS cost_nano_usd
+         FROM gateway_requests WHERE created_at >= ?
+         GROUP BY substr(created_at, 1, 10) ORDER BY date`
+      )
+      .all(startDate) as GatewayDailyCostRow[]
+    return rows.map((row) => ({ date: row.date, costNanoUsd: row.cost_nano_usd }))
+  }
+
+  getGatewayCostGroups(monthStart: string): GatewayCostGroups {
+    const mapRows = (rows: GatewayCostGroupRow[]): GatewayCostGroups['byProvider'] =>
+      rows.map((row) => ({
+        id: row.id,
+        label: row.label,
+        costNanoUsd: row.cost_nano_usd
+      }))
+    const byProvider = this.database
+      .prepare(
+        `SELECT provider AS id, provider AS label, SUM(cost_nano_usd) AS cost_nano_usd
+         FROM gateway_requests WHERE created_at >= ?
+         GROUP BY provider ORDER BY cost_nano_usd DESC`
+      )
+      .all(monthStart) as GatewayCostGroupRow[]
+    const byTool = this.database
+      .prepare(
+        `SELECT tool AS id, tool AS label, SUM(cost_nano_usd) AS cost_nano_usd
+         FROM gateway_requests WHERE created_at >= ?
+         GROUP BY tool ORDER BY cost_nano_usd DESC`
+      )
+      .all(monthStart) as GatewayCostGroupRow[]
+    const byKey = this.database
+      .prepare(
+        `SELECT COALESCE(gateway_requests.key_id, 'revoked-key') AS id,
+                COALESCE(gateway_keys.label, 'Revoked key') AS label,
+                SUM(gateway_requests.cost_nano_usd) AS cost_nano_usd
+         FROM gateway_requests LEFT JOIN gateway_keys ON gateway_keys.id = gateway_requests.key_id
+         WHERE gateway_requests.created_at >= ? AND gateway_requests.provider = 'gemini'
+         GROUP BY gateway_requests.key_id, gateway_keys.label
+         ORDER BY cost_nano_usd DESC`
+      )
+      .all(monthStart) as GatewayCostGroupRow[]
+    return {
+      byProvider: mapRows(byProvider),
+      byTool: mapRows(byTool),
+      byKey: mapRows(byKey)
+    }
+  }
+
+  addApprovedFolder(folder: StoredApprovedFolder): void {
+    this.database
+      .prepare('INSERT INTO approved_folders (id, label, path, added_at) VALUES (?, ?, ?, ?)')
+      .run(folder.id, folder.label, folder.path, folder.addedAt)
+  }
+
+  listApprovedFolders(): StoredApprovedFolder[] {
+    const rows = this.database
+      .prepare('SELECT id, label, path, added_at FROM approved_folders ORDER BY added_at')
+      .all() as ApprovedFolderRow[]
+    return rows.map((row) => ({
+      id: row.id,
+      label: row.label,
+      path: row.path,
+      addedAt: row.added_at
+    }))
+  }
+
+  removeApprovedFolder(id: string): void {
+    const result = this.database.prepare('DELETE FROM approved_folders WHERE id = ?').run(id)
+    if (result.changes === 0) throw new Error('The approved folder was not found.')
+  }
+
+  createToolJob(job: StoredToolJob): void {
+    this.database
+      .prepare(
+        `INSERT INTO tool_jobs
+         (id, task_id, tool_id, action_id, params_json, status, attempt, max_attempts,
+          timeout_ms, result_json, error_code, created_at, updated_at)
+         VALUES (@id, @taskId, @toolId, @actionId, @paramsJson, @status, @attempt,
+          @maxAttempts, @timeoutMs, @resultJson, @errorCode, @createdAt, @updatedAt)`
+      )
+      .run(job)
+  }
+
+  getToolJob(id: string): StoredToolJob | undefined {
+    const row = this.database
+      .prepare(
+        `SELECT id, task_id, tool_id, action_id, params_json, status, attempt, max_attempts,
+                timeout_ms, result_json, error_code, created_at, updated_at
+         FROM tool_jobs WHERE id = ?`
+      )
+      .get(id) as ToolJobRow | undefined
+    return row ? this.toStoredToolJob(row) : undefined
+  }
+
+  listToolJobs(limit = 100): StoredToolJob[] {
+    const rows = this.database
+      .prepare(
+        `SELECT id, task_id, tool_id, action_id, params_json, status, attempt, max_attempts,
+                timeout_ms, result_json, error_code, created_at, updated_at
+         FROM tool_jobs ORDER BY created_at DESC LIMIT ?`
+      )
+      .all(limit) as ToolJobRow[]
+    return rows.map((row) => this.toStoredToolJob(row))
+  }
+
+  listPendingToolJobs(): StoredToolJob[] {
+    const rows = this.database
+      .prepare(
+        `SELECT id, task_id, tool_id, action_id, params_json, status, attempt, max_attempts,
+                timeout_ms, result_json, error_code, created_at, updated_at
+         FROM tool_jobs WHERE status = 'pending' ORDER BY created_at`
+      )
+      .all() as ToolJobRow[]
+    return rows.map((row) => this.toStoredToolJob(row))
+  }
+
+  updateToolJob(
+    id: string,
+    status: ToolJobStatus,
+    attempt: number,
+    updatedAt: string,
+    resultJson: string | null = null,
+    errorCode: string | null = null
+  ): void {
+    const result = this.database
+      .prepare(
+        `UPDATE tool_jobs SET status = ?, attempt = ?, updated_at = ?,
+          result_json = ?, error_code = ? WHERE id = ?`
+      )
+      .run(status, attempt, updatedAt, resultJson, errorCode, id)
+    if (result.changes === 0) throw new Error('The tool job was not found.')
+  }
+
+  recoverRunningToolJobs(updatedAt: string): void {
+    this.database
+      .prepare(
+        `UPDATE tool_jobs SET status = 'pending', updated_at = ?, error_code = 'app_restarted'
+         WHERE status = 'running'`
+      )
+      .run(updatedAt)
+  }
+
+  createReminder(reminder: StoredReminder): void {
+    this.database
+      .prepare(
+        `INSERT OR IGNORE INTO reminders (id, task_id, title, remind_at, status, created_at)
+         VALUES (@id, @taskId, @title, @remindAt, @status, @createdAt)`
+      )
+      .run(reminder)
+    const stored = this.getReminder(reminder.id)
+    if (
+      !stored ||
+      stored.taskId !== reminder.taskId ||
+      stored.title !== reminder.title ||
+      stored.remindAt !== reminder.remindAt
+    ) {
+      throw new Error('The reminder ID is already associated with a different reminder.')
+    }
+  }
+
+  listReminders(limit = 100): StoredReminder[] {
+    const rows = this.database
+      .prepare(
+        `SELECT id, task_id, title, remind_at, status, created_at FROM reminders
+         ORDER BY CASE status WHEN 'scheduled' THEN 0 ELSE 1 END, remind_at LIMIT ?`
+      )
+      .all(limit) as ReminderRow[]
+    return rows.map((row) => this.toStoredReminder(row))
+  }
+
+  getReminder(id: string): StoredReminder | undefined {
+    const row = this.database
+      .prepare(
+        'SELECT id, task_id, title, remind_at, status, created_at FROM reminders WHERE id = ?'
+      )
+      .get(id) as ReminderRow | undefined
+    return row ? this.toStoredReminder(row) : undefined
+  }
+
+  cancelReminder(id: string): void {
+    const result = this.database
+      .prepare("UPDATE reminders SET status = 'cancelled' WHERE id = ? AND status = 'scheduled'")
+      .run(id)
+    if (result.changes === 0) throw new Error('The reminder is not scheduled or was not found.')
+  }
+
+  listDueReminders(now: string): StoredReminder[] {
+    const rows = this.database
+      .prepare(
+        `SELECT id, task_id, title, remind_at, status, created_at FROM reminders
+         WHERE status = 'scheduled' AND remind_at <= ? ORDER BY remind_at`
+      )
+      .all(now) as ReminderRow[]
+    return rows.map((row) => this.toStoredReminder(row))
+  }
+
+  markReminderDelivered(id: string): void {
+    this.database
+      .prepare("UPDATE reminders SET status = 'delivered' WHERE id = ? AND status = 'scheduled'")
+      .run(id)
+  }
+
+  addBrainMemory(memory: StoredBrainMemory): void {
+    if (memory.embedding.length !== memory.embeddingDimension * Float32Array.BYTES_PER_ELEMENT) {
+      throw new Error('Memory embedding size does not match its dimension.')
+    }
+    this.database
+      .prepare(
+        `INSERT INTO brain_memories
+          (id, kind, content, embedding, embedding_dimension, embedding_model, source_task_id, session_id, created_at)
+         VALUES (@id, @kind, @content, @embedding, @embeddingDimension, @embeddingModel, @sourceTaskId, @sessionId, @createdAt)`
+      )
+      .run(memory)
+
+    if (memory.kind === 'short-term' && memory.sessionId) {
+      this.database
+        .prepare(
+          `DELETE FROM brain_memories
+           WHERE kind = 'short-term' AND session_id = ?
+             AND id NOT IN (
+               SELECT id FROM brain_memories
+               WHERE kind = 'short-term' AND session_id = ?
+               ORDER BY created_at DESC LIMIT 20
+             )`
+        )
+        .run(memory.sessionId, memory.sessionId)
+    }
+  }
+
+  listBrainMemories(limit = 200): StoredBrainMemory[] {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+      throw new Error('Memory history limit must be between 1 and 500.')
+    }
+    const rows = this.database
+      .prepare(
+        `SELECT id, kind, content, embedding, embedding_dimension, embedding_model, source_task_id, session_id, created_at
+         FROM brain_memories ORDER BY created_at DESC LIMIT ?`
+      )
+      .all(limit) as BrainMemoryRow[]
+    return rows.map((row) => this.toStoredBrainMemory(row))
+  }
+
+  getBrainMemory(id: string): StoredBrainMemory | undefined {
+    const row = this.database
+      .prepare(
+        `SELECT id, kind, content, embedding, embedding_dimension, embedding_model, source_task_id, session_id, created_at
+         FROM brain_memories WHERE id = ?`
+      )
+      .get(id) as BrainMemoryRow | undefined
+    return row ? this.toStoredBrainMemory(row) : undefined
+  }
+
+  deleteBrainMemory(id: string): void {
+    const result = this.database.prepare('DELETE FROM brain_memories WHERE id = ?').run(id)
+    if (result.changes === 0) throw new Error('The memory entry was not found.')
+  }
+
   close(): void {
     this.database.close()
+  }
+
+  private toStoredToolJob(row: ToolJobRow): StoredToolJob {
+    return {
+      id: row.id,
+      taskId: row.task_id,
+      toolId: row.tool_id,
+      actionId: row.action_id,
+      paramsJson: row.params_json,
+      status: row.status,
+      attempt: row.attempt,
+      maxAttempts: row.max_attempts,
+      timeoutMs: row.timeout_ms,
+      resultJson: row.result_json,
+      errorCode: row.error_code,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at
+    }
+  }
+
+  private toStoredReminder(row: ReminderRow): StoredReminder {
+    return {
+      id: row.id,
+      taskId: row.task_id,
+      title: row.title,
+      remindAt: row.remind_at,
+      status: row.status,
+      createdAt: row.created_at
+    }
+  }
+
+  private toStoredBrainMemory(row: BrainMemoryRow): StoredBrainMemory {
+    return {
+      id: row.id,
+      kind: row.kind,
+      content: row.content,
+      embedding: row.embedding,
+      embeddingDimension: row.embedding_dimension,
+      embeddingModel: row.embedding_model,
+      sourceTaskId: row.source_task_id,
+      sessionId: row.session_id,
+      createdAt: row.created_at
+    }
+  }
+
+  private toStoredGatewayKey(row: GatewayKeyRow): StoredGatewayKey {
+    return {
+      id: row.id,
+      provider: row.provider,
+      label: row.label,
+      encryptedSecret: row.encrypted_secret,
+      maskedKey: row.masked_key,
+      status: row.status,
+      health: row.health,
+      monthlyBudgetNanoUsd: row.monthly_budget_nano_usd,
+      createdAt: row.created_at,
+      lastValidatedAt: row.last_validated_at
+    }
   }
 }

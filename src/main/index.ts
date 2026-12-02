@@ -1,5 +1,18 @@
 import { randomUUID } from 'node:crypto'
-import { app, shell, BrowserWindow, ipcMain, Menu, Tray, dialog, globalShortcut } from 'electron'
+import {
+  app,
+  shell,
+  BrowserWindow,
+  ipcMain,
+  Menu,
+  Tray,
+  dialog,
+  globalShortcut,
+  safeStorage,
+  Notification,
+  desktopCapturer,
+  screen
+} from 'electron'
 import type { IpcMainInvokeEvent, MenuItemConstructorOptions } from 'electron'
 import { join } from 'path'
 import { pathToFileURL } from 'node:url'
@@ -13,7 +26,49 @@ import {
   PolicyStateSchema,
   type PolicyState
 } from '../shared/policy'
+import {
+  AddGatewayKeySchema,
+  GatewayBudgetSchema,
+  GatewayChatRequestSchema,
+  GatewayDashboardSchema,
+  GatewayKeySchema,
+  GatewayKeyEnabledSchema,
+  GatewayKeyIdSchema,
+  GatewayStreamEventSchema,
+  GatewayUpdateEventSchema,
+  RotateGatewayKeySchema
+} from '../shared/gateway'
+import {
+  ApprovedFolderIdSchema,
+  ApprovedFolderSchema,
+  ReminderIdSchema,
+  ReminderSchema,
+  ToolJobIdSchema,
+  ToolJobSchema
+} from '../shared/tools'
+import {
+  ClipboardHistoryResultSchema,
+  ScreenshotDataSchema,
+  ScreenshotIdSchema,
+  SystemDiagnosticsSchema,
+  TimelineDataSchema,
+  UndoEntrySchema
+} from '../shared/system'
+import {
+  BrainMemoryEntrySchema,
+  BrainMemoryIdSchema,
+  BrainProgressEventSchema,
+  BrainRouteInputSchema,
+  BrainRouteResultSchema,
+  BrainRunInputSchema
+} from '../shared/brain'
+import type { BrainProgressEvent } from '../shared/brain'
 import { AuditVerificationSchema, SettingsSchema, type Settings } from '../shared/settings'
+import { GeminiAdapter } from './gateway/adapters/gemini'
+import { OllamaAdapter } from './gateway/adapters/ollama'
+import { GatewayKeyVault } from './gateway/key-vault'
+import { GatewayService } from './gateway/service'
+import { GEMINI_CHAT_PARAMS_SCHEMA, OLLAMA_CHAT_PARAMS_SCHEMA } from './gateway/pipeline'
 import { ApprovalCoordinator } from './policy/approval-coordinator'
 import { KillSwitch } from './policy/kill-switch'
 import { PolicyEngine } from './policy/policy-engine'
@@ -22,11 +77,33 @@ import { isTrustedMainFrame } from './policy/trusted-sender'
 import { InMemoryUndoJournal } from './policy/undo-journal'
 import { LocalStore } from './store/database'
 import type { AuditPayload } from './store/database'
+import { PersistentJobQueue } from './jobs/job-queue'
+import { createBuiltinTools } from './tools/builtins'
+import { ApprovedFolderAccess } from './tools/folder-access'
+import { ReminderService } from './tools/reminder-service'
+import { ToolPluginLoader } from './tools/tool-runtime'
+import { createSystemTools } from './tools/system-tools'
+import { WindowsPowerShellRunner, WindowsSystemAdapter } from './system/windows-system-adapter'
+import type { SystemAdapter } from './system/system-adapter'
+import { TimelineService } from './system/timeline-service'
+import { ContentQuarantine } from './brain/content-quarantine'
+import { BrainMemoryService } from './brain/memory-service'
+import { IntentRouter } from './brain/intent-router'
+import { BrainService } from './brain/brain-service'
 
 let mainWindow: BrowserWindow | null = null
 let tray: Tray | null = null
 let localStore: LocalStore | null = null
 let policyEngine: PolicyEngine | null = null
+let gatewayService: GatewayService | null = null
+let approvedFolderAccess: ApprovedFolderAccess | null = null
+let jobQueue: PersistentJobQueue | null = null
+let toolPluginLoader: ToolPluginLoader | null = null
+let reminderService: ReminderService | null = null
+let systemAdapter: SystemAdapter | null = null
+let undoJournal: InMemoryUndoJournal | null = null
+let timelineService: TimelineService | null = null
+let brainService: BrainService | null = null
 let trustedAppUrl: string | null = null
 let isQuitting = false
 let isListeningPaused = false
@@ -35,6 +112,16 @@ const noArgumentsSchema = z.tuple([])
 const settingsArgumentsSchema = z.tuple([SettingsSchema])
 const killSwitchArgumentsSchema = z.tuple([KillSwitchUpdateSchema])
 const approvalResponseArgumentsSchema = z.tuple([ApprovalResponseSchema])
+const addGatewayKeyArgumentsSchema = z.tuple([AddGatewayKeySchema])
+const rotateGatewayKeyArgumentsSchema = z.tuple([RotateGatewayKeySchema])
+const gatewayKeyIdArgumentsSchema = z.tuple([GatewayKeyIdSchema])
+const gatewayKeyEnabledArgumentsSchema = z.tuple([GatewayKeyEnabledSchema])
+const gatewayBudgetArgumentsSchema = z.tuple([GatewayBudgetSchema])
+const gatewayChatArgumentsSchema = z.tuple([GatewayChatRequestSchema])
+const approvedFolderIdArgumentsSchema = z.tuple([ApprovedFolderIdSchema])
+const toolJobIdArgumentsSchema = z.tuple([ToolJobIdSchema])
+const reminderIdArgumentsSchema = z.tuple([ReminderIdSchema])
+const timelineUndoArgumentsSchema = z.tuple([UndoEntrySchema.pick({ id: true }).strict()])
 const killSwitch = new KillSwitch()
 const approvalCoordinator = new ApprovalCoordinator(randomUUID)
 
@@ -61,6 +148,63 @@ const requireStore = (): LocalStore => {
 const requirePolicyEngine = (): PolicyEngine => {
   if (!policyEngine) throw new Error('The policy engine is not initialized.')
   return policyEngine
+}
+
+const requireGatewayService = (): GatewayService => {
+  if (!gatewayService) throw new Error('The gateway is not initialized.')
+  return gatewayService
+}
+
+const requireApprovedFolderAccess = (): ApprovedFolderAccess => {
+  if (!approvedFolderAccess) throw new Error('Approved folder access is not initialized.')
+  return approvedFolderAccess
+}
+
+const requireJobQueue = (): PersistentJobQueue => {
+  if (!jobQueue) throw new Error('The tool job queue is not initialized.')
+  return jobQueue
+}
+
+const requireToolPluginLoader = (): ToolPluginLoader => {
+  if (!toolPluginLoader) throw new Error('The tool runtime is not initialized.')
+  return toolPluginLoader
+}
+
+const requireReminderService = (): ReminderService => {
+  if (!reminderService) throw new Error('The reminder service is not initialized.')
+  return reminderService
+}
+
+const requireSystemAdapter = (): SystemAdapter => {
+  if (!systemAdapter) throw new Error('The system adapter is not initialized.')
+  return systemAdapter
+}
+
+const requireUndoJournal = (): InMemoryUndoJournal => {
+  if (!undoJournal) throw new Error('The undo journal is not initialized.')
+  return undoJournal
+}
+
+const requireTimelineService = (): TimelineService => {
+  if (!timelineService) throw new Error('The Timeline service is not initialized.')
+  return timelineService
+}
+
+const requireBrainService = (): BrainService => {
+  if (!brainService) throw new Error('The Brain service is not initialized.')
+  return brainService
+}
+
+const broadcastGatewayUpdate = (): void => {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  const event = GatewayUpdateEventSchema.parse({ updatedAt: new Date().toISOString() })
+  mainWindow.webContents.send('gateway:request-logged', event)
+}
+
+const broadcastToolJob = (job: z.infer<typeof ToolJobSchema>): void => {
+  const validatedJob = ToolJobSchema.parse(job)
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  mainWindow.webContents.send('tools:job-changed', validatedJob)
 }
 
 const requireTrustedMainWindow = (event: IpcMainInvokeEvent): void => {
@@ -96,6 +240,20 @@ const initializeLocalStore = (): void => {
 
 const initializePolicyEngine = (): void => {
   const manifests = new ToolManifestRegistry()
+  const builtins = createBuiltinTools({
+    store: requireStore(),
+    folders: requireApprovedFolderAccess(),
+    now: () => new Date(),
+    platform: process.platform
+  })
+  toolPluginLoader = new ToolPluginLoader(manifests, requireJobQueue())
+  for (const manifest of builtins.manifests) {
+    toolPluginLoader.registerPlugin(manifest, builtins.handlers)
+  }
+  const systemTools = createSystemTools(requireSystemAdapter())
+  for (const manifest of systemTools.manifests) {
+    toolPluginLoader.registerPlugin(manifest, systemTools.handlers)
+  }
   manifests.register({
     id: 'demo',
     actions: [
@@ -108,10 +266,40 @@ const initializePolicyEngine = (): void => {
       }
     ]
   })
-  manifests.seal()
+  manifests.register({
+    id: 'gateway',
+    actions: [
+      {
+        id: 'gemini-chat',
+        name: 'Send chat to Google Gemini',
+        description: 'Send the visible chat prompt to Google Gemini for processing.',
+        tier: 3,
+        inputSchema: GEMINI_CHAT_PARAMS_SCHEMA
+      },
+      {
+        id: 'ollama-chat',
+        name: 'Run chat with local Ollama',
+        description: 'Process the visible chat prompt using Ollama on this computer.',
+        tier: 0,
+        inputSchema: OLLAMA_CHAT_PARAMS_SCHEMA
+      }
+    ]
+  })
+  toolPluginLoader.seal()
 
   policyEngine = new PolicyEngine({
     manifests,
+    authorizePermission: async (permission, params) => {
+      if (permission === 'files.read') {
+        if (typeof params !== 'object' || params === null || !('path' in params)) return false
+        const path = params.path
+        return typeof path === 'string' && requireApprovedFolderAccess().isPathAllowed(path)
+      }
+      if (permission === 'processes.read' || permission === 'scheduler.read') return true
+      if (permission === 'scheduler.write') return true
+      if (permission.startsWith('system.')) return process.platform === 'win32'
+      return false
+    },
     approvals: approvalCoordinator,
     audit: {
       record: (entry) => {
@@ -128,10 +316,89 @@ const initializePolicyEngine = (): void => {
         requireStore().appendAuditEntry('policy.action', payload)
       }
     },
-    undoJournal: new InMemoryUndoJournal(),
+    undoJournal: requireUndoJournal(),
     killSwitch,
     createId: randomUUID
   })
+  toolPluginLoader.setPolicyEngine(policyEngine)
+}
+
+const initializeGatewayService = (): void => {
+  const store = requireStore()
+  gatewayService = new GatewayService(
+    store,
+    new GatewayKeyVault(store, safeStorage, randomUUID),
+    requirePolicyEngine(),
+    new GeminiAdapter(),
+    new OllamaAdapter(),
+    broadcastGatewayUpdate,
+    () => new Date(),
+    requireToolPluginLoader()
+  )
+}
+
+const initializeBrainService = (): void => {
+  const ollama = new OllamaAdapter()
+  const quarantine = new ContentQuarantine(ollama)
+  const memory = new BrainMemoryService(requireStore(), (text) => ollama.embed(text), randomUUID)
+  const router = new IntentRouter(
+    ollama,
+    requireToolPluginLoader(),
+    memory,
+    randomUUID,
+    () => new Date(),
+    quarantine
+  )
+  brainService = new BrainService(
+    router,
+    memory,
+    requireGatewayService(),
+    requireToolPluginLoader(),
+    requireJobQueue(),
+    approvalCoordinator,
+    randomUUID,
+    quarantine
+  )
+}
+
+const initializeTools = (): void => {
+  const store = requireStore()
+  approvedFolderAccess = new ApprovedFolderAccess(store, randomUUID)
+  jobQueue = new PersistentJobQueue(store, broadcastToolJob, randomUUID)
+  const journal = new InMemoryUndoJournal()
+  undoJournal = journal
+  const adapter = new WindowsSystemAdapter(
+    new WindowsPowerShellRunner(process.platform),
+    {
+      capturePrimaryDisplay: async () => {
+        const primaryDisplayId = String(screen.getPrimaryDisplay().id)
+        const sources = await desktopCapturer.getSources({
+          types: ['screen'],
+          thumbnailSize: { width: 1920, height: 1080 }
+        })
+        const source = sources.find((candidate) => candidate.display_id === primaryDisplayId)
+        if (!source) throw new Error('Windows did not provide a screenshot source.')
+        const { width, height } = source.thumbnail.getSize()
+        return { png: source.thumbnail.toPNG(), width, height }
+      }
+    },
+    randomUUID,
+    () => new Date(),
+    () => app.getAppMetrics().map((metric) => metric.pid)
+  )
+  systemAdapter = adapter
+  timelineService = new TimelineService(store, journal, adapter)
+}
+
+const initializeReminderService = (): void => {
+  reminderService = new ReminderService(requireStore(), (reminder) => {
+    if (!Notification.isSupported()) {
+      console.error('Maya cannot display system notifications on this device.')
+      return
+    }
+    new Notification({ title: 'Maya reminder', body: reminder.title }).show()
+  })
+  reminderService.start()
 }
 
 const setKillSwitch = (enabled: boolean): PolicyState => {
@@ -139,6 +406,7 @@ const setKillSwitch = (enabled: boolean): PolicyState => {
 
   if (enabled) {
     killSwitch.engage()
+    jobQueue?.cancelActive()
     updateTrayMenu()
     broadcastPolicyState()
     requireStore().appendAuditEntry('policy.kill_switch', { enabled: true })
@@ -247,6 +515,228 @@ const registerPolicyIpc = (): void => {
       return DemoActionResultSchema.parse(result)
     }
   )
+}
+
+const registerGatewayIpc = (): void => {
+  ipcMain.handle('gateway:get-dashboard', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    noArgumentsSchema.parse(args)
+    return GatewayDashboardSchema.parse(await requireGatewayService().getDashboard())
+  })
+
+  ipcMain.handle('gateway:add-key', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [input] = addGatewayKeyArgumentsSchema.parse(args)
+    return GatewayKeySchema.parse(requireGatewayService().addKey(input))
+  })
+
+  ipcMain.handle('gateway:validate-key', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [{ keyId }] = gatewayKeyIdArgumentsSchema.parse(args)
+    const key = await requireGatewayService().validateKey(keyId)
+    return GatewayKeySchema.parse(key)
+  })
+
+  ipcMain.handle('gateway:rotate-key', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [{ keyId, secret }] = rotateGatewayKeyArgumentsSchema.parse(args)
+    return GatewayKeySchema.parse(requireGatewayService().rotateKey(keyId, secret))
+  })
+
+  ipcMain.handle('gateway:revoke-key', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [{ keyId }] = gatewayKeyIdArgumentsSchema.parse(args)
+    requireGatewayService().revokeKey(keyId)
+    return z.undefined().parse(undefined)
+  })
+
+  ipcMain.handle('gateway:set-key-enabled', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [{ keyId, enabled }] = gatewayKeyEnabledArgumentsSchema.parse(args)
+    return GatewayKeySchema.parse(requireGatewayService().setKeyEnabled(keyId, enabled))
+  })
+
+  ipcMain.handle('gateway:set-monthly-budget', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [{ keyId, monthlyBudgetNanoUsd }] = gatewayBudgetArgumentsSchema.parse(args)
+    return GatewayKeySchema.parse(
+      requireGatewayService().setMonthlyBudget(keyId, monthlyBudgetNanoUsd)
+    )
+  })
+
+  ipcMain.handle(
+    'gateway:chat',
+    async (event: IpcMainInvokeEvent, ...args: unknown[]): Promise<void> => {
+      requireTrustedMainWindow(event)
+      const [request] = gatewayChatArgumentsSchema.parse(args)
+      await requireGatewayService().streamChat(request, (streamEvent) => {
+        const validatedEvent = GatewayStreamEventSchema.parse(streamEvent)
+        if (!event.sender.isDestroyed()) {
+          event.sender.send('gateway:chat:event', validatedEvent)
+        }
+      })
+      z.undefined().parse(undefined)
+    }
+  )
+}
+
+const registerBrainIpc = (): void => {
+  ipcMain.handle('brain:route', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [input] = z.tuple([BrainRouteInputSchema]).parse(args)
+    return BrainRouteResultSchema.parse(await requireBrainService().route(input))
+  })
+
+  ipcMain.handle('brain:chat', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [input] = z.tuple([BrainRouteInputSchema]).parse(args)
+    await requireBrainService().chat(input, (progress: BrainProgressEvent) => {
+      if (!event.sender.isDestroyed()) {
+        event.sender.send('brain:progress', BrainProgressEventSchema.parse(progress))
+      }
+    })
+    return z.undefined().parse(undefined)
+  })
+
+  ipcMain.handle('brain:run-plan', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [{ planId }] = z.tuple([BrainRunInputSchema]).parse(args)
+    await requireBrainService().runPlan(planId, (progress: BrainProgressEvent) => {
+      if (!event.sender.isDestroyed()) {
+        event.sender.send('brain:progress', BrainProgressEventSchema.parse(progress))
+      }
+    })
+    return z.undefined().parse(undefined)
+  })
+
+  ipcMain.handle('brain:cancel-plan', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [{ planId }] = z.tuple([BrainRunInputSchema]).parse(args)
+    requireBrainService().cancelPlan(planId)
+    return z.undefined().parse(undefined)
+  })
+
+  ipcMain.handle('brain:list-memories', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    noArgumentsSchema.parse(args)
+    return z.array(BrainMemoryEntrySchema).parse(requireBrainService().listMemories())
+  })
+
+  ipcMain.handle('brain:delete-memory', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [{ memoryId }] = z.tuple([BrainMemoryIdSchema]).parse(args)
+    requireBrainService().deleteMemory(memoryId)
+    return z.undefined().parse(undefined)
+  })
+
+  ipcMain.handle('brain:save-long-term', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [{ memoryId }] = z.tuple([BrainMemoryIdSchema]).parse(args)
+    return BrainMemoryEntrySchema.parse(await requireBrainService().saveLongTerm(memoryId))
+  })
+}
+
+const registerToolsIpc = (): void => {
+  ipcMain.handle('tools:list-approved-folders', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    noArgumentsSchema.parse(args)
+    return z.array(ApprovedFolderSchema).parse(requireApprovedFolderAccess().list())
+  })
+
+  ipcMain.handle(
+    'tools:add-approved-folder',
+    async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+      requireTrustedMainWindow(event)
+      noArgumentsSchema.parse(args)
+      if (!mainWindow || mainWindow.isDestroyed()) throw new Error('Maya’s window is unavailable.')
+      const result = await dialog.showOpenDialog(mainWindow, {
+        title: 'Choose a folder Maya may read',
+        properties: ['openDirectory']
+      })
+      if (result.canceled || result.filePaths.length === 0) return null
+      return ApprovedFolderSchema.parse(requireApprovedFolderAccess().add(result.filePaths[0]))
+    }
+  )
+
+  ipcMain.handle(
+    'tools:remove-approved-folder',
+    (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+      requireTrustedMainWindow(event)
+      const [{ folderId }] = approvedFolderIdArgumentsSchema.parse(args)
+      requireApprovedFolderAccess().remove(folderId)
+      return z.undefined().parse(undefined)
+    }
+  )
+
+  ipcMain.handle('tools:list-jobs', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    noArgumentsSchema.parse(args)
+    return z.array(ToolJobSchema).parse(requireToolPluginLoader().listJobs())
+  })
+
+  ipcMain.handle('tools:cancel-job', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [{ jobId }] = toolJobIdArgumentsSchema.parse(args)
+    return ToolJobSchema.parse(requireToolPluginLoader().cancelJob(jobId))
+  })
+
+  ipcMain.handle('tools:list-reminders', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    noArgumentsSchema.parse(args)
+    return z.array(ReminderSchema).parse(requireReminderService().list())
+  })
+
+  ipcMain.handle('tools:cancel-reminder', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [{ reminderId }] = reminderIdArgumentsSchema.parse(args)
+    return ReminderSchema.parse(requireReminderService().cancel(reminderId))
+  })
+}
+
+const registerSystemIpc = (): void => {
+  ipcMain.handle(
+    'system:run-diagnostics',
+    async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+      requireTrustedMainWindow(event)
+      noArgumentsSchema.parse(args)
+      return SystemDiagnosticsSchema.parse(await requireSystemAdapter().runDiagnostics())
+    }
+  )
+
+  ipcMain.handle(
+    'system:get-clipboard-history',
+    async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+      requireTrustedMainWindow(event)
+      noArgumentsSchema.parse(args)
+      const result = await requireToolPluginLoader().call(
+        randomUUID(),
+        'system__clipboard_history',
+        {}
+      )
+      return ClipboardHistoryResultSchema.parse(result)
+    }
+  )
+
+  ipcMain.handle('system:get-screenshot', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [{ id }] = z.tuple([ScreenshotIdSchema]).parse(args)
+    const dataUrl = requireSystemAdapter().getScreenshotDataUrl(id)
+    const result = ScreenshotDataSchema.nullable().parse(dataUrl === null ? null : { id, dataUrl })
+    return result?.dataUrl ?? null
+  })
+
+  ipcMain.handle('timeline:get', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    noArgumentsSchema.parse(args)
+    return TimelineDataSchema.parse(requireTimelineService().getTimeline())
+  })
+
+  ipcMain.handle('timeline:undo', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [{ id }] = timelineUndoArgumentsSchema.parse(args)
+    await requireTimelineService().undo(id)
+    return z.undefined().parse(undefined)
+  })
 }
 
 const showMainWindow = (): void => {
@@ -365,7 +855,10 @@ function createWindow(): void {
   })
 
   window.webContents.on('did-start-navigation', (_event, _url, _isInPlace, isMainFrame) => {
-    if (isMainFrame) approvalCoordinator.cancelPending()
+    if (isMainFrame) {
+      brainService?.cancelAllPlans()
+      approvalCoordinator.cancelPending()
+    }
   })
 
   window.on('ready-to-show', () => {
@@ -373,6 +866,7 @@ function createWindow(): void {
   })
 
   window.on('close', (event) => {
+    brainService?.cancelAllPlans()
     approvalCoordinator.cancelPending()
     if (!isQuitting) {
       event.preventDefault()
@@ -381,6 +875,7 @@ function createWindow(): void {
   })
 
   window.on('closed', () => {
+    brainService?.cancelAllPlans()
     approvalCoordinator.cancelPending()
     if (mainWindow === window) {
       mainWindow = null
@@ -418,9 +913,18 @@ if (!hasSingleInstanceLock) {
       })
 
       initializeLocalStore()
+      initializeTools()
       initializePolicyEngine()
+      requireToolPluginLoader().resumePendingJobs()
+      initializeReminderService()
+      initializeGatewayService()
+      initializeBrainService()
       registerStorageIpc()
       registerPolicyIpc()
+      registerGatewayIpc()
+      registerBrainIpc()
+      registerToolsIpc()
+      registerSystemIpc()
       createTray()
       registerKillSwitchHotkey()
       createWindow()
@@ -438,9 +942,13 @@ app.on('window-all-closed', () => {
 })
 
 app.on('before-quit', () => {
+  brainService?.cancelAllPlans()
+  brainService = null
   approvalCoordinator.cancelPending()
   isQuitting = true
   globalShortcut.unregisterAll()
+  reminderService?.stop()
+  reminderService = null
   localStore?.close()
   localStore = null
 })

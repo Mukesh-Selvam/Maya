@@ -1,0 +1,201 @@
+import { randomUUID } from 'node:crypto'
+import {
+  GatewayChatRequestSchema,
+  type GatewayDashboard,
+  type GatewayKey
+} from '../../shared/gateway'
+import { PolicyDeniedError, PolicyEngine } from '../policy/policy-engine'
+import { LocalStore } from '../store/database'
+import { GEMINI_MODEL } from './adapters/gemini'
+import { GeminiAdapter } from './adapters/gemini'
+import { OLLAMA_MODEL } from './adapters/ollama'
+import { OllamaAdapter } from './adapters/ollama'
+import { GatewayKeyVault } from './key-vault'
+import {
+  GEMINI_CHAT_PARAMS_SCHEMA,
+  GatewayPipeline,
+  GatewayPipelineError,
+  type GatewayToolOptions,
+  OLLAMA_CHAT_PARAMS_SCHEMA
+} from './pipeline'
+import type { GatewayStreamEvent } from '../../shared/gateway'
+import { GatewayProviderError } from './provider'
+import type { ToolPluginLoader } from '../tools/tool-runtime'
+
+export class GatewayService {
+  private readonly pipeline: GatewayPipeline
+
+  constructor(
+    private readonly store: LocalStore,
+    private readonly vault: GatewayKeyVault,
+    private readonly policy: PolicyEngine,
+    private readonly gemini: GeminiAdapter,
+    private readonly ollama: OllamaAdapter,
+    private readonly onRequestLogged: (requestId: string) => void = () => {},
+    private readonly now: () => Date = () => new Date(),
+    private readonly tools?: ToolPluginLoader
+  ) {
+    this.pipeline = new GatewayPipeline(store, vault, { gemini, ollama }, onRequestLogged, {
+      nowDate: now
+    })
+  }
+
+  async getDashboard(): Promise<GatewayDashboard> {
+    const now = this.now()
+    const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString()
+    const dailyStart = new Date(now.getTime() - 13 * 24 * 60 * 60 * 1000)
+    dailyStart.setUTCHours(0, 0, 0, 0)
+    const costs = this.store.getGatewayCostGroups(monthStart)
+
+    let ollamaHealth: GatewayDashboard['ollamaHealth'] = 'available'
+    try {
+      await this.ollama.validate()
+    } catch {
+      ollamaHealth = 'unavailable'
+    }
+
+    return {
+      keys: this.vault.listKeys(),
+      requests: this.store.listGatewayRequests(),
+      dailyCosts: this.store.listGatewayDailyCosts(dailyStart.toISOString()),
+      costByProvider: costs.byProvider,
+      costByTool: costs.byTool,
+      costByKey: costs.byKey,
+      ollamaHealth
+    }
+  }
+
+  addKey(input: unknown): GatewayKey {
+    return this.vault.addKey(input)
+  }
+
+  async validateKey(keyId: string): Promise<GatewayKey> {
+    const secret = this.vault.getSecretForValidation(keyId)
+    try {
+      await this.gemini.validate(secret)
+      return this.vault.setHealth(keyId, 'healthy', true)
+    } catch (error) {
+      const health =
+        error instanceof GatewayProviderError && error.code === 'invalid_key'
+          ? 'invalid'
+          : 'unavailable'
+      this.vault.setHealth(keyId, health, true)
+      throw error
+    }
+  }
+
+  rotateKey(keyId: string, secret: string): GatewayKey {
+    return this.vault.rotateKey({ keyId, secret })
+  }
+
+  revokeKey(keyId: string): void {
+    this.vault.revokeKey(keyId)
+  }
+
+  setKeyEnabled(keyId: string, enabled: boolean): GatewayKey {
+    return this.vault.setEnabled(keyId, enabled)
+  }
+
+  setMonthlyBudget(keyId: string, monthlyBudgetNanoUsd: number): GatewayKey {
+    return this.vault.setMonthlyBudget({ keyId, monthlyBudgetNanoUsd })
+  }
+
+  async streamChat(
+    rawRequest: unknown,
+    emit: (event: GatewayStreamEvent) => void,
+    options: { allowTools?: boolean } = {}
+  ): Promise<void> {
+    const request = GatewayChatRequestSchema.parse(rawRequest)
+    try {
+      if (request.provider === 'gemini') {
+        await this.policy.execute({
+          toolId: 'gateway',
+          actionId: 'gemini-chat',
+          taskId: request.taskId,
+          params: { keyId: request.keyId, prompt: request.prompt },
+          execute: async (params) => {
+            const validated = GEMINI_CHAT_PARAMS_SCHEMA.parse(params)
+            await this.pipeline.run(
+              { ...request, keyId: validated.keyId, prompt: validated.prompt },
+              emit,
+              options.allowTools === false ? undefined : this.toolOptions(request.taskId, 'gemini')
+            )
+          }
+        })
+      } else {
+        await this.policy.execute({
+          toolId: 'gateway',
+          actionId: 'ollama-chat',
+          taskId: request.taskId,
+          params: { prompt: request.prompt },
+          execute: async (params) => {
+            const validated = OLLAMA_CHAT_PARAMS_SCHEMA.parse(params)
+            await this.pipeline.run(
+              { ...request, prompt: validated.prompt },
+              emit,
+              options.allowTools === false ? undefined : this.toolOptions(request.taskId, 'ollama')
+            )
+          }
+        })
+      }
+
+      emit({ requestId: request.requestId, type: 'done' })
+    } catch (error) {
+      const code =
+        error instanceof PolicyDeniedError
+          ? error.reason
+          : error instanceof GatewayPipelineError
+            ? error.code
+            : 'gateway_error'
+      if (error instanceof PolicyDeniedError) {
+        this.store.recordGatewayRequest({
+          id: randomUUID(),
+          createdAt: this.now().toISOString(),
+          provider: request.provider,
+          model: request.provider === 'gemini' ? GEMINI_MODEL : OLLAMA_MODEL,
+          keyId: null,
+          tool: 'chat',
+          inputTokens: 0,
+          outputTokens: 0,
+          costNanoUsd: 0,
+          latencyMs: 0,
+          status: 'blocked',
+          errorCode: code
+        })
+        this.onRequestLogged(request.requestId)
+      }
+      emit({
+        requestId: request.requestId,
+        type: 'error',
+        code,
+        message: error instanceof Error ? error.message : 'Maya could not complete the request.'
+      })
+    }
+  }
+
+  private toolOptions(
+    taskId: string,
+    provider: 'gemini' | 'ollama'
+  ): GatewayToolOptions | undefined {
+    if (!this.tools) return undefined
+    return createGatewayToolOptions(this.tools, taskId, provider)
+  }
+}
+
+export function createGatewayToolOptions(
+  tools: ToolPluginLoader,
+  taskId: string,
+  provider: 'gemini' | 'ollama'
+): GatewayToolOptions {
+  const definitions = tools.definitions({ includeLocalOnly: provider === 'ollama' })
+  const allowedNames = new Set(definitions.map((tool) => tool.name))
+  return {
+    tools: definitions,
+    execute: (name, argumentsValue) => {
+      if (!allowedNames.has(name)) {
+        throw new Error('This tool is only available to local providers.')
+      }
+      return tools.call(taskId, name, argumentsValue)
+    }
+  }
+}

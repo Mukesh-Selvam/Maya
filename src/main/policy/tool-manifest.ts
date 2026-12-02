@@ -1,12 +1,27 @@
 import type { ZodType } from 'zod'
 import { PolicyTierSchema, type PolicyTier } from '../../shared/policy'
 
+export type ToolPermission =
+  | 'files.read'
+  | 'processes.read'
+  | 'scheduler.read'
+  | 'scheduler.write'
+  | 'system.observe'
+  | 'system.control'
+  | 'system.close'
+  | 'system.configuration'
+
 export interface ToolActionManifest {
   id: string
   name: string
   description: string
   tier: PolicyTier
   inputSchema: ZodType
+  outputSchema?: ZodType
+  permission?: ToolPermission
+  localOnly?: boolean
+  audit?: boolean
+  persist?: boolean
 }
 
 export interface ToolManifest {

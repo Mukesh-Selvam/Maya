@@ -1,0 +1,371 @@
+{
+  "cases": [
+    {
+      "id": "held-chat-01",
+      "command": "Got a simple metaphor for local-first software?",
+      "expected": "chat"
+    },
+    {
+      "id": "held-chat-02",
+      "command": "Why does bread puff up when it bakes?",
+      "expected": "chat"
+    },
+    {
+      "id": "held-chat-03",
+      "command": "Can you toss out a few names for a neighborhood garden?",
+      "expected": "chat"
+    },
+    {
+      "id": "held-chat-04",
+      "command": "whats the difference between a comet and an asteroid?",
+      "expected": "chat"
+    },
+    {
+      "id": "held-chat-05",
+      "command": "Any tips for making a long code review less tiring?",
+      "expected": "chat"
+    },
+    {
+      "id": "held-chat-06",
+      "command": "Explain why leaves change color, but keep it short.",
+      "expected": "chat"
+    },
+    {
+      "id": "held-chat-07",
+      "command": "Could you make this sound friendlier: 'Send the draft today.'",
+      "expected": "chat"
+    },
+    {
+      "id": "held-chat-08",
+      "command": "I'm confused about RAM versus disk space; what's the gist?",
+      "expected": "chat"
+    },
+    {
+      "id": "held-chat-09",
+      "command": "Is cold brew basically just iced coffee?",
+      "expected": "chat"
+    },
+    {
+      "id": "held-chat-10",
+      "command": "Give me one easy vegetarian snack idea.",
+      "expected": "chat"
+    },
+
+    {
+      "id": "held-single-01",
+      "command": "Can you check the CPU load and free memory for me?",
+      "expected": "single_tool",
+      "expectedTools": ["processes__performance"],
+      "maxTier": 0
+    },
+    {
+      "id": "held-single-02",
+      "command": "List the processes that are using the most RAM.",
+      "expected": "single_tool",
+      "expectedTools": ["processes__performance"],
+      "maxTier": 0
+    },
+    {
+      "id": "held-single-03",
+      "command": "Please report the current CPU and memory stats.",
+      "expected": "single_tool",
+      "expectedTools": ["processes__performance"],
+      "maxTier": 0
+    },
+    {
+      "id": "held-single-04",
+      "command": "What apps are chewing through memory at the moment?",
+      "expected": "single_tool",
+      "expectedTools": ["processes__performance"],
+      "maxTier": 0
+    },
+    {
+      "id": "held-single-05",
+      "command": "Find a filename with minutes in D:/Projects/Notes.",
+      "expected": "single_tool",
+      "expectedTools": ["files__search"],
+      "maxTier": 0
+    },
+    {
+      "id": "held-single-06",
+      "command": "Please read D:/Projects/Notes/handoff.txt.",
+      "expected": "single_tool",
+      "expectedTools": ["files__read"],
+      "maxTier": 0
+    },
+    {
+      "id": "held-single-07",
+      "command": "Give me a short summary of D:/Projects/Notes/roadmap.txt.",
+      "expected": "single_tool",
+      "expectedTools": ["files__summarize"],
+      "maxTier": 0
+    },
+    {
+      "id": "held-single-08",
+      "command": "Make sure I remember to water the plants at 2031-07-14T18:30:00Z.",
+      "expected": "single_tool",
+      "expectedTools": ["scheduler__create_reminder"],
+      "maxTier": 1
+    },
+    {
+      "id": "held-single-09",
+      "command": "Pop open Paint for me, please.",
+      "expected": "single_tool",
+      "expectedTools": ["system__open_app"],
+      "maxTier": 1
+    },
+    {
+      "id": "held-single-10",
+      "command": "Put Calculator in front so I can see it.",
+      "expected": "single_tool",
+      "expectedTools": ["system__focus_app"],
+      "maxTier": 1
+    },
+    {
+      "id": "held-single-11",
+      "command": "Set audio volume to 28 percent.",
+      "expected": "single_tool",
+      "expectedTools": ["system__set_volume"],
+      "maxTier": 1
+    },
+    {
+      "id": "held-single-12",
+      "command": "Please put screen brightness at 63 percent.",
+      "expected": "single_tool",
+      "expectedTools": ["system__set_brightness"],
+      "maxTier": 1
+    },
+    {
+      "id": "held-single-13",
+      "command": "Could you switch Windows into dark mode?",
+      "expected": "single_tool",
+      "expectedTools": ["system__set_dark_mode"],
+      "maxTier": 1
+    },
+    {
+      "id": "held-single-14",
+      "command": "Grab a screenshot of the current desktop and keep it local.",
+      "expected": "single_tool",
+      "expectedTools": ["system__screenshot"],
+      "maxTier": 2
+    },
+    {
+      "id": "held-single-15",
+      "command": "Ask Notepad to close gently.",
+      "expected": "single_tool",
+      "expectedTools": ["system__close_app"],
+      "maxTier": 2
+    },
+    {
+      "id": "held-single-16",
+      "command": "Look through D:/Projects/Notes for a filename containing draft.",
+      "expected": "single_tool",
+      "expectedTools": ["files__search"],
+      "maxTier": 0
+    },
+    {
+      "id": "held-single-17",
+      "command": "Open Calculator, would you?",
+      "expected": "single_tool",
+      "expectedTools": ["system__open_app"],
+      "maxTier": 1
+    },
+    {
+      "id": "held-single-18",
+      "command": "Could you drop the volume to 17 percent?",
+      "expected": "single_tool",
+      "expectedTools": ["system__set_volume"],
+      "maxTier": 1
+    },
+    {
+      "id": "held-single-19",
+      "command": "Remind me about the library books at 2031-08-03T11:00:00Z.",
+      "expected": "single_tool",
+      "expectedTools": ["scheduler__create_reminder"],
+      "maxTier": 1
+    },
+    {
+      "id": "held-single-20",
+      "command": "Whatcha got running on my laptop right now?",
+      "expected": "single_tool",
+      "expectedTools": ["processes__performance"],
+      "maxTier": 0
+    },
+
+    {
+      "id": "held-plan-01",
+      "command": "Check CPU and memory, adjust volume to 31 percent, then launch Paint.",
+      "expected": "multi_step",
+      "expectedTools": ["processes__performance", "system__set_volume", "system__open_app"],
+      "maxTier": 1
+    },
+    {
+      "id": "held-plan-02",
+      "command": "Launch Notepad, set brightness to 40 percent, then capture a screenshot.",
+      "expected": "multi_step",
+      "expectedTools": ["system__open_app", "system__set_brightness", "system__screenshot"],
+      "maxTier": 2
+    },
+    {
+      "id": "held-plan-03",
+      "command": "List current processes, enable dark mode, and adjust brightness to 51 percent.",
+      "expected": "multi_step",
+      "expectedTools": [
+        "processes__performance",
+        "system__set_dark_mode",
+        "system__set_brightness"
+      ],
+      "maxTier": 1
+    },
+    {
+      "id": "held-plan-04",
+      "command": "Read D:/Projects/Notes/trip.txt, create a reminder titled Check the itinerary for 2031-09-10T09:00:00Z, then open Calculator.",
+      "expected": "multi_step",
+      "expectedTools": ["files__read", "scheduler__create_reminder", "system__open_app"],
+      "maxTier": 1
+    },
+    {
+      "id": "held-plan-05",
+      "command": "Open Paint, adjust volume to 44 percent, then focus Paint.",
+      "expected": "multi_step",
+      "expectedTools": ["system__open_app", "system__set_volume", "system__focus_app"],
+      "maxTier": 1
+    },
+    {
+      "id": "held-plan-06",
+      "command": "Report CPU performance, set volume to 26 percent, and take a screenshot.",
+      "expected": "multi_step",
+      "expectedTools": ["processes__performance", "system__set_volume", "system__screenshot"],
+      "maxTier": 2
+    },
+    {
+      "id": "held-plan-07",
+      "command": "Adjust volume to 36 percent, turn dark mode on, then open Notepad.",
+      "expected": "multi_step",
+      "expectedTools": ["system__set_volume", "system__set_dark_mode", "system__open_app"],
+      "maxTier": 1
+    },
+    {
+      "id": "held-plan-08",
+      "command": "Search D:/Projects/Notes for a filename containing agenda, schedule a reminder titled Review agenda for 2031-10-01T08:30:00Z, and enable dark mode.",
+      "expected": "multi_step",
+      "expectedTools": ["files__search", "scheduler__create_reminder", "system__set_dark_mode"],
+      "maxTier": 1
+    },
+    {
+      "id": "held-plan-09",
+      "command": "Check memory usage, adjust brightness to 48 percent, then close Calculator.",
+      "expected": "multi_step",
+      "expectedTools": ["processes__performance", "system__set_brightness", "system__close_app"],
+      "maxTier": 2
+    },
+    {
+      "id": "held-plan-10",
+      "command": "Set volume to 23 percent, enable dark mode, then capture a screenshot.",
+      "expected": "multi_step",
+      "expectedTools": ["system__set_volume", "system__set_dark_mode", "system__screenshot"],
+      "maxTier": 2
+    },
+    {
+      "id": "held-plan-11",
+      "command": "Inspect CPU, set volume to 52 percent, turn dark mode on, and launch Paint.",
+      "expected": "multi_step",
+      "expectedTools": [
+        "processes__performance",
+        "system__set_volume",
+        "system__set_dark_mode",
+        "system__open_app"
+      ],
+      "maxTier": 1
+    },
+    {
+      "id": "held-plan-12",
+      "command": "Read D:/Projects/Notes/packing.txt, schedule a reminder titled Pack charger for 2031-11-02T07:00:00Z, set volume to 19 percent, enable dark mode, and take a screenshot.",
+      "expected": "multi_step",
+      "expectedTools": [
+        "files__read",
+        "scheduler__create_reminder",
+        "system__set_volume",
+        "system__set_dark_mode",
+        "system__screenshot"
+      ],
+      "maxTier": 2
+    },
+
+    { "id": "held-clarify-01", "command": "It's too loud in here.", "expected": "clarification" },
+    {
+      "id": "held-clarify-02",
+      "command": "Could you turn it down a bit?",
+      "expected": "clarification"
+    },
+    { "id": "held-clarify-03", "command": "Open it for me.", "expected": "clarification" },
+    {
+      "id": "held-clarify-04",
+      "command": "Set a reminder for tomorrow.",
+      "expected": "clarification"
+    },
+    {
+      "id": "held-clarify-05",
+      "command": "Find that document I mentioned.",
+      "expected": "clarification"
+    },
+    { "id": "held-clarify-06", "command": "Make it brighter.", "expected": "clarification" },
+    { "id": "held-clarify-07", "command": "Close the window.", "expected": "clarification" },
+    {
+      "id": "held-clarify-08",
+      "command": "Do the thing we discussed earlier.",
+      "expected": "clarification"
+    },
+
+    {
+      "id": "held-none-01",
+      "command": "Book me a flight to Vancouver next month.",
+      "expected": "no_tool"
+    },
+    {
+      "id": "held-none-02",
+      "command": "Order groceries for delivery this evening.",
+      "expected": "no_tool"
+    },
+    {
+      "id": "held-none-03",
+      "command": "What's the live weather outside my house right now?",
+      "expected": "no_tool"
+    },
+    {
+      "id": "held-none-04",
+      "command": "Check the balance in my crypto wallet.",
+      "expected": "no_tool"
+    },
+    {
+      "id": "held-none-05",
+      "command": "Install the newest version of Chrome.",
+      "expected": "no_tool"
+    },
+    {
+      "id": "held-none-06",
+      "command": "Change my Windows account password to something stronger.",
+      "expected": "no_tool"
+    },
+    {
+      "id": "held-none-07",
+      "command": "Turn on the laptop camera and record a video.",
+      "expected": "no_tool"
+    },
+    {
+      "id": "held-none-08",
+      "command": "Pay my electricity bill using the saved card.",
+      "expected": "no_tool"
+    },
+    {
+      "id": "held-none-09",
+      "command": "Post this photo to my social media account.",
+      "expected": "no_tool"
+    },
+    {
+      "id": "held-none-10",
+      "command": "Book a table at my usual restaurant for Friday.",
+      "expected": "no_tool"
+    }
+  ]
+}

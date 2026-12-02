@@ -1,12 +1,88 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { IpcRendererEvent } from 'electron'
+import { z } from 'zod'
 import { AuditVerificationSchema, SettingsSchema, type MayaApi } from '../shared/settings'
+import {
+  AddGatewayKeySchema,
+  GatewayBudgetSchema,
+  GatewayChatRequestSchema,
+  GatewayDashboardSchema,
+  GatewayKeyEnabledSchema,
+  GatewayKeyIdSchema,
+  GatewayKeySchema,
+  GatewayStreamEventSchema,
+  GatewayUpdateEventSchema,
+  RotateGatewayKeySchema
+} from '../shared/gateway'
 import {
   ApprovalResponseSchema,
   DemoActionResultSchema,
   KillSwitchUpdateSchema,
   PolicyStateSchema
 } from '../shared/policy'
+import {
+  ApprovedFolderIdSchema,
+  ApprovedFolderSchema,
+  ReminderIdSchema,
+  ReminderSchema,
+  ToolJobIdSchema,
+  ToolJobSchema
+} from '../shared/tools'
+import {
+  ClipboardHistoryResultSchema,
+  ScreenshotDataSchema,
+  ScreenshotIdSchema,
+  SystemDiagnosticsSchema,
+  TimelineDataSchema,
+  UndoEntrySchema
+} from '../shared/system'
+import {
+  BrainMemoryEntrySchema,
+  BrainMemoryIdSchema,
+  BrainProgressEventSchema,
+  BrainRouteInputSchema,
+  BrainRouteResultSchema,
+  BrainRunInputSchema,
+  type BrainProgressEvent
+} from '../shared/brain'
+
+function streamBrain(
+  channel: 'brain:chat' | 'brain:run-plan',
+  args: unknown[],
+  matches: (event: BrainProgressEvent) => boolean,
+  onEvent: (event: BrainProgressEvent) => void
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let finished = false
+    const finish = (error?: unknown): void => {
+      if (finished) return
+      finished = true
+      ipcRenderer.removeListener('brain:progress', listener)
+      if (error === undefined) resolve()
+      else reject(error)
+    }
+
+    const listener = (_event: IpcRendererEvent, rawEvent: unknown): void => {
+      try {
+        const event = BrainProgressEventSchema.parse(rawEvent)
+        if (!matches(event)) return
+        onEvent(event)
+        if (event.type === 'chat-done' || event.type === 'run-completed') finish()
+        else if (event.type === 'chat-error' || event.type === 'run-failed') {
+          finish(new Error(event.message))
+        } else if (event.type === 'run-cancelled') finish()
+      } catch (error) {
+        finish(error)
+      }
+    }
+
+    ipcRenderer.on('brain:progress', listener)
+    ipcRenderer
+      .invoke(channel, ...args)
+      .then(() => finish())
+      .catch(finish)
+  })
+}
 
 const mayaApi: MayaApi = {
   settings: {
@@ -53,7 +129,190 @@ const mayaApi: MayaApi = {
       ipcRenderer.on('policy:state-changed', listener)
       return () => ipcRenderer.removeListener('policy:state-changed', listener)
     }
+  },
+  gateway: {
+    getDashboard: async () => {
+      const result: unknown = await ipcRenderer.invoke('gateway:get-dashboard')
+      return GatewayDashboardSchema.parse(result)
+    },
+    addKey: async (input) => {
+      const validatedInput = AddGatewayKeySchema.parse(input)
+      const result: unknown = await ipcRenderer.invoke('gateway:add-key', validatedInput)
+      return GatewayKeySchema.parse(result)
+    },
+    validateKey: async (keyId) => {
+      const keyInput = GatewayKeyIdSchema.parse({ keyId })
+      const result: unknown = await ipcRenderer.invoke('gateway:validate-key', keyInput)
+      return GatewayKeySchema.parse(result)
+    },
+    rotateKey: async (keyId, secret) => {
+      const input = RotateGatewayKeySchema.parse({ keyId, secret })
+      const result: unknown = await ipcRenderer.invoke('gateway:rotate-key', input)
+      return GatewayKeySchema.parse(result)
+    },
+    revokeKey: async (keyId) => {
+      const input = GatewayKeyIdSchema.parse({ keyId })
+      const result: unknown = await ipcRenderer.invoke('gateway:revoke-key', input)
+      return GatewayRevokeResultSchema.parse(result)
+    },
+    setKeyEnabled: async (keyId, enabled) => {
+      const input = GatewayKeyEnabledSchema.parse({ keyId, enabled })
+      const result: unknown = await ipcRenderer.invoke('gateway:set-key-enabled', input)
+      return GatewayKeySchema.parse(result)
+    },
+    setMonthlyBudget: async (keyId, monthlyBudgetNanoUsd) => {
+      const input = GatewayBudgetSchema.parse({ keyId, monthlyBudgetNanoUsd })
+      const result: unknown = await ipcRenderer.invoke('gateway:set-monthly-budget', input)
+      return GatewayKeySchema.parse(result)
+    },
+    streamChat: async (request, onEvent) => {
+      const validatedRequest = GatewayChatRequestSchema.parse(request)
+      await new Promise<void>((resolve, reject) => {
+        const finish = (error?: unknown): void => {
+          ipcRenderer.removeListener('gateway:chat:event', listener)
+          if (error === undefined) resolve()
+          else reject(error)
+        }
+
+        const listener = (_event: IpcRendererEvent, rawEvent: unknown): void => {
+          try {
+            const streamEvent = GatewayStreamEventSchema.parse(rawEvent)
+            if (streamEvent.requestId !== validatedRequest.requestId) return
+            onEvent(streamEvent)
+            if (streamEvent.type === 'done' || streamEvent.type === 'error') finish()
+          } catch (error) {
+            finish(error)
+          }
+        }
+
+        ipcRenderer.on('gateway:chat:event', listener)
+        ipcRenderer.invoke('gateway:chat', validatedRequest).catch(finish)
+      })
+    },
+    onRequestLogged: (callback) => {
+      const listener = (_event: IpcRendererEvent, rawEvent: unknown): void => {
+        callback(GatewayUpdateEventSchema.parse(rawEvent))
+      }
+      ipcRenderer.on('gateway:request-logged', listener)
+      return () => ipcRenderer.removeListener('gateway:request-logged', listener)
+    }
+  },
+  tools: {
+    listApprovedFolders: async () => {
+      const result: unknown = await ipcRenderer.invoke('tools:list-approved-folders')
+      return z.array(ApprovedFolderSchema).parse(result)
+    },
+    addApprovedFolder: async () => {
+      const result: unknown = await ipcRenderer.invoke('tools:add-approved-folder')
+      return result === null ? null : ApprovedFolderSchema.parse(result)
+    },
+    removeApprovedFolder: async (folderId) => {
+      const input = ApprovedFolderIdSchema.parse({ folderId })
+      const result: unknown = await ipcRenderer.invoke('tools:remove-approved-folder', input)
+      return z.undefined().parse(result)
+    },
+    listJobs: async () => {
+      const result: unknown = await ipcRenderer.invoke('tools:list-jobs')
+      return z.array(ToolJobSchema).parse(result)
+    },
+    cancelJob: async (jobId) => {
+      const input = ToolJobIdSchema.parse({ jobId })
+      const result: unknown = await ipcRenderer.invoke('tools:cancel-job', input)
+      return ToolJobSchema.parse(result)
+    },
+    onJobChanged: (callback) => {
+      const listener = (_event: IpcRendererEvent, rawJob: unknown): void => {
+        callback(ToolJobSchema.parse(rawJob))
+      }
+      ipcRenderer.on('tools:job-changed', listener)
+      return () => ipcRenderer.removeListener('tools:job-changed', listener)
+    },
+    listReminders: async () => {
+      const result: unknown = await ipcRenderer.invoke('tools:list-reminders')
+      return z.array(ReminderSchema).parse(result)
+    },
+    cancelReminder: async (reminderId) => {
+      const input = ReminderIdSchema.parse({ reminderId })
+      const result: unknown = await ipcRenderer.invoke('tools:cancel-reminder', input)
+      return ReminderSchema.parse(result)
+    }
+  },
+  system: {
+    getClipboardHistory: async () => {
+      const result: unknown = await ipcRenderer.invoke('system:get-clipboard-history')
+      return ClipboardHistoryResultSchema.parse(result)
+    },
+    runDiagnostics: async () => {
+      const result: unknown = await ipcRenderer.invoke('system:run-diagnostics')
+      return SystemDiagnosticsSchema.parse(result)
+    },
+    getTimeline: async () => {
+      const result: unknown = await ipcRenderer.invoke('timeline:get')
+      return TimelineDataSchema.parse(result)
+    },
+    undo: async (entryId) => {
+      const input = UndoEntrySchema.pick({ id: true }).strict().parse({ id: entryId })
+      const result: unknown = await ipcRenderer.invoke('timeline:undo', input)
+      return z.undefined().parse(result)
+    },
+    getScreenshot: async (id) => {
+      const input = ScreenshotIdSchema.parse({ id })
+      const result: unknown = await ipcRenderer.invoke('system:get-screenshot', input)
+      return (
+        ScreenshotDataSchema.nullable().parse(result === null ? null : { id, dataUrl: result })
+          ?.dataUrl ?? null
+      )
+    }
+  },
+  brain: {
+    route: async (input) => {
+      const validatedInput = BrainRouteInputSchema.parse(input)
+      const result: unknown = await ipcRenderer.invoke('brain:route', validatedInput)
+      return BrainRouteResultSchema.parse(result)
+    },
+    chat: async (input, onEvent) => {
+      const validatedInput = BrainRouteInputSchema.parse(input)
+      await streamBrain(
+        'brain:chat',
+        [validatedInput],
+        (event) =>
+          'requestId' in event &&
+          event.type.startsWith('chat-') &&
+          event.requestId === validatedInput.requestId,
+        onEvent
+      )
+    },
+    runPlan: async (planId, onEvent) => {
+      const validatedInput = BrainRunInputSchema.parse({ planId })
+      await streamBrain(
+        'brain:run-plan',
+        [validatedInput],
+        (event) => 'planId' in event && event.planId === validatedInput.planId,
+        onEvent
+      )
+    },
+    cancelPlan: async (planId) => {
+      const input = BrainRunInputSchema.parse({ planId })
+      const result: unknown = await ipcRenderer.invoke('brain:cancel-plan', input)
+      z.undefined().parse(result)
+    },
+    listMemories: async () => {
+      const result: unknown = await ipcRenderer.invoke('brain:list-memories')
+      return z.array(BrainMemoryEntrySchema).parse(result)
+    },
+    deleteMemory: async (memoryId) => {
+      const input = BrainMemoryIdSchema.parse({ memoryId })
+      const result: unknown = await ipcRenderer.invoke('brain:delete-memory', input)
+      z.undefined().parse(result)
+    },
+    saveLongTerm: async (memoryId) => {
+      const input = BrainMemoryIdSchema.parse({ memoryId })
+      const result: unknown = await ipcRenderer.invoke('brain:save-long-term', input)
+      return BrainMemoryEntrySchema.parse(result)
+    }
   }
 }
+
+const GatewayRevokeResultSchema = z.undefined()
 
 contextBridge.exposeInMainWorld('maya', mayaApi)

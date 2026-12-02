@@ -3,10 +3,16 @@ import type { ApprovalRequest } from '../../../shared/policy'
 interface ApprovalCardProps {
   request: ApprovalRequest
   busy: boolean
+  details?: string
   onDecision: (requestId: string, actionHash: string, approved: boolean) => void
 }
 
-function ApprovalCard({ request, busy, onDecision }: ApprovalCardProps): React.JSX.Element {
+function ApprovalCard({
+  request,
+  busy,
+  details,
+  onDecision
+}: ApprovalCardProps): React.JSX.Element {
   return (
     <article className="approval-card" aria-labelledby={`approval-${request.id}`}>
       <div className="approval-card-heading">
@@ -17,6 +23,12 @@ function ApprovalCard({ request, busy, onDecision }: ApprovalCardProps): React.J
         <span className="approval-badge">On-screen decision required</span>
       </div>
       <p className="setting-description">{request.description}</p>
+      {details !== undefined && (
+        <div className="approval-details">
+          <span>Content to be sent</span>
+          <pre>{details}</pre>
+        </div>
+      )}
       <div className="approval-actions">
         <button
           className="secondary-button"
