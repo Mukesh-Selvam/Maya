@@ -27,3 +27,14 @@ export class KillSwitch {
     for (const listener of this.listeners) listener(this.enabled)
   }
 }
+
+export function engageKillSwitch(
+  killSwitch: KillSwitch,
+  cancelBrainWork: () => void,
+  cancelActiveJobs: () => void
+): void {
+  if (killSwitch.isEnabled) return
+  killSwitch.engage()
+  cancelBrainWork()
+  cancelActiveJobs()
+}

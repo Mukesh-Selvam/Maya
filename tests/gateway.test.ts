@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { GatewayKeyVault } from '../src/main/gateway/key-vault'
 import { GatewayPipeline, GatewayPipelineError } from '../src/main/gateway/pipeline'
 import { GatewayProviderError } from '../src/main/gateway/provider'
@@ -244,11 +244,69 @@ describe('Gateway key vault and pipeline', () => {
     expect(response).toBe('I found the file.')
     expect(store.listGatewayRequests()[0]?.status).toBe('success')
   })
+
+  it('records cancellation and does not retry or stream again after abort', async () => {
+    let markStarted: () => void = () => {}
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+    let streamContinuedAfterAbort = false
+    const sleep = vi.fn(async () => {})
+    const ollama = createProvider('ollama', async function* (signal) {
+      markStarted()
+      await new Promise<void>((resolve) => {
+        signal?.addEventListener('abort', () => resolve(), { once: true })
+      })
+      if (signal?.aborted) {
+        throw signal.reason
+      }
+      streamContinuedAfterAbort = true
+      yield 'must never be emitted'
+      return { inputTokens: 0, outputTokens: 0 }
+    })
+    const gemini = createProvider('gemini', async function* () {
+      yield 'must not be called'
+      return { inputTokens: 0, outputTokens: 0 }
+    })
+    const pipeline = new GatewayPipeline(store, vault, { gemini, ollama }, () => {}, {
+      sleep,
+      maxAttempts: 3
+    })
+    const controller = new AbortController()
+    const emitted: string[] = []
+    const request = pipeline.run(
+      {
+        requestId: randomUUID(),
+        taskId: randomUUID(),
+        provider: 'ollama',
+        prompt: 'cancel this'
+      },
+      (event) => {
+        if (event.type === 'delta') emitted.push(event.text)
+      },
+      undefined,
+      controller.signal
+    )
+
+    await started
+    controller.abort(new Error('cancelled by voice stop'))
+    await expect(request).rejects.toThrow('cancelled by voice stop')
+
+    expect(ollama.calls).toBe(1)
+    expect(gemini.calls).toBe(0)
+    expect(sleep).not.toHaveBeenCalled()
+    expect(streamContinuedAfterAbort).toBe(false)
+    expect(emitted).toEqual([])
+    expect(store.listGatewayRequests()[0]).toMatchObject({
+      status: 'cancelled',
+      errorCode: 'cancelled'
+    })
+  })
 })
 
 function createProvider(
   id: GatewayProvider['id'],
-  streamChat: () => AsyncGenerator<string, GatewayUsage, void>
+  streamChat: (signal?: AbortSignal) => AsyncGenerator<string, GatewayUsage, void>
 ): GatewayProvider & { calls: number } {
   let calls = 0
   const provider: GatewayProvider & { calls: number } = {
@@ -258,9 +316,9 @@ function createProvider(
     get calls() {
       return calls
     },
-    streamChat: async function* () {
+    streamChat: async function* (_prompt, _secret, signal) {
       calls += 1
-      return yield* streamChat()
+      return yield* streamChat(signal)
     }
   }
   return provider

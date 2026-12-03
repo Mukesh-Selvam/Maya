@@ -102,8 +102,9 @@ function Memory(): React.JSX.Element {
         </div>
         {visibleEntries.length === 0 ? (
           <p className="memory-empty">
-            No entries yet. Chat context and successful plan results are saved automatically.
-            Long-term memories are created when you choose “Keep long-term”.
+            No entries yet. Typed chat context and successful plan results are saved locally. Voice
+            chat is not saved unless you opt in under Settings. Choose “Keep long-term” to retain an
+            entry.
           </p>
         ) : (
           <div className="memory-list">
@@ -113,6 +114,11 @@ function Memory(): React.JSX.Element {
                   <span className={`memory-kind kind-${entry.kind}`}>
                     {entry.kind.replace('-', ' ')}
                   </span>
+                  {entry.source === 'voice' && (
+                    <span className="memory-kind" aria-label="From voice">
+                      from voice
+                    </span>
+                  )}
                   <time dateTime={entry.createdAt}>
                     {new Date(entry.createdAt).toLocaleString()}
                   </time>

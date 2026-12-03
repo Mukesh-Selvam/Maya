@@ -27,7 +27,8 @@ export const SettingsSchema = z
     startWithWindows: z.boolean(),
     killSwitchHotkey: HotkeyAcceleratorSchema.default('Alt+M'),
     muteHotkey: HotkeyAcceleratorSchema.default('Alt+Shift+M'),
-    microphoneDeviceId: z.string().trim().min(1).max(2_048).nullable().default(null)
+    microphoneDeviceId: z.string().trim().min(1).max(2_048).nullable().default(null),
+    rememberVoiceChatInMemory: z.boolean().default(false)
   })
   .superRefine((settings, context) => {
     if (settings.killSwitchHotkey === settings.muteHotkey) {

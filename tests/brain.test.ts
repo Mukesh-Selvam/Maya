@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import { BrainService } from '../src/main/brain/brain-service'
 import { ContentQuarantine } from '../src/main/brain/content-quarantine'
@@ -13,7 +13,7 @@ import { GatewayChatRequestSchema } from '../src/shared/gateway'
 import { BrainRouteInputSchema } from '../src/shared/brain'
 import type { GatewayStreamEvent } from '../src/shared/gateway'
 import { ApprovalCoordinator } from '../src/main/policy/approval-coordinator'
-import { KillSwitch } from '../src/main/policy/kill-switch'
+import { engageKillSwitch, KillSwitch } from '../src/main/policy/kill-switch'
 import { PolicyEngine } from '../src/main/policy/policy-engine'
 import { ToolManifestRegistry } from '../src/main/policy/tool-manifest'
 import { InMemoryUndoJournal } from '../src/main/policy/undo-journal'
@@ -244,12 +244,12 @@ describe('Maya Brain and local memory', () => {
       { toolName: 'system__set_volume', tier: 1, parameters: { percent: 50 } }
     ])
     fixture.service.cancelVoiceInteractions()
-    await expect(fixture.service.runPlan(route.plan.id, () => {})).rejects.toThrow(
-      'no longer available'
-    )
+    await expect(fixture.service.runPlan(route.plan.id, () => {})).rejects.toMatchObject({
+      reason: 'undo_missing'
+    })
   })
 
-  it('aborts only the active voice chat when stopping a voice interaction', async () => {
+  it('aborts only active voice chat and never routes voice chat to a cloud adapter', async () => {
     const fixture = createBrainFixture(store, { intent: 'chat' })
     let startChat: () => void = () => {}
     const started = new Promise<void>((resolve) => {
@@ -265,6 +265,7 @@ describe('Maya Brain and local memory', () => {
           options?: { allowTools?: boolean; signal?: AbortSignal }
         ) => {
           const request = GatewayChatRequestSchema.parse(rawRequest)
+          fixture.gatewayProviders.push(request.provider)
           startChat()
           await new Promise<void>((resolve) => {
             options?.signal?.addEventListener('abort', () => resolve(), { once: true })
@@ -287,6 +288,150 @@ describe('Maya Brain and local memory', () => {
     await chat
     expect(events).toEqual(['chat-cancelled'])
     expect(fixture.memory.list()).toEqual([])
+    expect(fixture.gatewayProviders).toEqual(['ollama'])
+    expect(
+      BrainRouteInputSchema.safeParse({
+        requestId: randomUUID(),
+        prompt: 'Say hello',
+        source: 'voice',
+        provider: 'gemini',
+        cloudVoiceEnabled: true
+      }).success
+    ).toBe(false)
+  })
+
+  it('voice stop leaves a running voice plan and pending approval untouched', async () => {
+    let releaseFirstStep: () => void = () => {}
+    let markFirstStepStarted: () => void = () => {}
+    const firstStepStarted = new Promise<void>((resolve) => {
+      markFirstStepStarted = resolve
+    })
+    const firstStepGate = new Promise<void>((resolve) => {
+      releaseFirstStep = resolve
+    })
+    const fixture = createBrainFixture(
+      store,
+      {
+        intent: 'plan',
+        title: 'Run task and request approval',
+        steps: [
+          { toolName: 'test__echo', parameters: { value: 'running' }, purpose: 'Run a task' },
+          { toolName: 'test__echo', parameters: { value: 'next' }, purpose: 'Run next step' }
+        ]
+      },
+      async (params) => {
+        markFirstStepStarted()
+        await firstStepGate
+        return params
+      }
+    )
+    const route = await fixture.service.route({
+      requestId: randomUUID(),
+      prompt: 'Run both steps',
+      source: 'voice'
+    })
+    if (route.intent !== 'plan') throw new Error('Expected the voice plan.')
+
+    const events: string[] = []
+    const run = fixture.service.runPlan(route.plan.id, (event) => events.push(event.type))
+    await firstStepStarted
+    const approval = fixture.approvals.requestApproval({
+      taskId: route.plan.taskId,
+      actionId: 'test.approval',
+      actionName: 'Confirm test action',
+      description: 'Pending approval for cancellation coverage.',
+      tier: 2,
+      actionHash: 'a'.repeat(64)
+    })
+    expect(fixture.approvals.listPending()).toHaveLength(1)
+    fixture.service.cancelVoiceInteractions()
+    expect(fixture.toolCalls).toEqual(['running'])
+    expect(fixture.approvals.listPending()).toHaveLength(1)
+    expect(events).not.toContain('run-cancelled')
+
+    fixture.service.cancelAllPlans()
+    releaseFirstStep()
+    await run
+    expect(fixture.approvals.listPending()).toHaveLength(0)
+    await expect(approval).resolves.toEqual({ approved: false, reason: 'cancelled' })
+    expect(events).toContain('run-cancelled')
+  })
+
+  it('kill switch cancels Brain work and invokes job and Code Agent cancellation paths', async () => {
+    let releaseFirstStep: () => void = () => {}
+    let markFirstStepStarted: () => void = () => {}
+    const firstStepStarted = new Promise<void>((resolve) => {
+      markFirstStepStarted = resolve
+    })
+    const firstStepGate = new Promise<void>((resolve) => {
+      releaseFirstStep = resolve
+    })
+    const fixture = createBrainFixture(
+      store,
+      {
+        intent: 'plan',
+        title: 'Run task and request approval',
+        steps: [
+          { toolName: 'test__echo', parameters: { value: 'running' }, purpose: 'Run a task' },
+          { toolName: 'test__echo', parameters: { value: 'next' }, purpose: 'Run next step' }
+        ]
+      },
+      async (params) => {
+        markFirstStepStarted()
+        await firstStepGate
+        return params
+      }
+    )
+    const route = await fixture.service.route({
+      requestId: randomUUID(),
+      prompt: 'Run both steps',
+      source: 'voice'
+    })
+    if (route.intent !== 'plan') throw new Error('Expected the voice plan.')
+    const events: string[] = []
+    const run = fixture.service.runPlan(route.plan.id, (event) => events.push(event.type))
+    await firstStepStarted
+    const approval = fixture.approvals.requestApproval({
+      taskId: route.plan.taskId,
+      actionId: 'test.approval',
+      actionName: 'Confirm test action',
+      description: 'Pending approval for kill-switch coverage.',
+      tier: 2,
+      actionHash: 'b'.repeat(64)
+    })
+    expect(fixture.approvals.listPending()).toHaveLength(1)
+    const jobsCancelled = vi.fn()
+    const codeAgentCancelled = vi.fn()
+    fixture.killSwitch.subscribe((enabled) => {
+      if (enabled) codeAgentCancelled()
+    })
+
+    engageKillSwitch(fixture.killSwitch, () => fixture.service.cancelAllPlans(), jobsCancelled)
+    releaseFirstStep()
+    await run
+    expect(fixture.killSwitch.isEnabled).toBe(true)
+    expect(fixture.approvals.listPending()).toHaveLength(0)
+    await expect(approval).resolves.toEqual({ approved: false, reason: 'cancelled' })
+    expect(events).toContain('run-cancelled')
+    expect(jobsCancelled).toHaveBeenCalledOnce()
+    expect(codeAgentCancelled).toHaveBeenCalledOnce()
+  })
+
+  it('does not remember voice chat by default and stores it with voice provenance when opted in', async () => {
+    const defaultFixture = createBrainFixture(store, { intent: 'chat' })
+    await defaultFixture.service.chat(
+      { requestId: randomUUID(), prompt: 'Voice transcript', source: 'voice' },
+      () => {}
+    )
+    expect(defaultFixture.memory.list()).toEqual([])
+
+    const optedInFixture = createBrainFixture(store, { intent: 'chat' }, undefined, undefined, true)
+    await optedInFixture.service.chat(
+      { requestId: randomUUID(), prompt: 'Voice transcript', source: 'voice' },
+      () => {}
+    )
+    expect(optedInFixture.memory.list()).toHaveLength(2)
+    expect(optedInFixture.memory.list().map((entry) => entry.source)).toEqual(['voice', 'voice'])
   })
 
   it('deterministically routes supported commands and clarifies incomplete requests', async () => {
@@ -542,7 +687,8 @@ function createBrainFixture(
   store: LocalStore,
   modelIntent: unknown,
   handler: ToolActionHandler['handler'] = async (params) => params,
-  plannerIntent: unknown = modelIntent
+  plannerIntent: unknown = modelIntent,
+  rememberVoiceChat = false
 ): {
   service: BrainService
   router: IntentRouter
@@ -551,6 +697,9 @@ function createBrainFixture(
   toolCalls: string[]
   gatewayToolOptions: Array<boolean | undefined>
   gatewayPrompts: string[]
+  gatewayProviders: string[]
+  approvals: ApprovalCoordinator
+  killSwitch: KillSwitch
   structuredCalls: { count: number }
 } {
   const toolCalls: string[] = []
@@ -683,12 +832,13 @@ function createBrainFixture(
   )
   loader.seal()
   const approvals = new ApprovalCoordinator()
+  const killSwitch = new KillSwitch()
   loader.setPolicyEngine(
     new PolicyEngine({
       approvals,
       audit: { record: () => {} },
       undoJournal: new InMemoryUndoJournal(),
-      killSwitch: new KillSwitch(),
+      killSwitch,
       manifests: registry,
       createId: randomUUID
     })
@@ -748,6 +898,7 @@ function createBrainFixture(
   const router = new IntentRouter(adapter, loader, memory)
   const gatewayToolOptions: Array<boolean | undefined> = []
   const gatewayPrompts: string[] = []
+  const gatewayProviders: string[] = []
   const gateway = {
     streamChat: async (
       rawRequest: unknown,
@@ -756,12 +907,23 @@ function createBrainFixture(
     ) => {
       gatewayToolOptions.push(options?.allowTools)
       const request = GatewayChatRequestSchema.parse(rawRequest)
+      gatewayProviders.push(request.provider)
       gatewayPrompts.push(request.prompt)
       emit({ requestId: request.requestId, type: 'delta', text: 'Local reply' })
       emit({ requestId: request.requestId, type: 'done' })
     }
   }
-  const service = new BrainService(router, memory, gateway, loader, queue, approvals)
+  const service = new BrainService(
+    router,
+    memory,
+    gateway,
+    loader,
+    queue,
+    approvals,
+    undefined,
+    undefined,
+    () => rememberVoiceChat
+  )
   return {
     service,
     router,
@@ -770,6 +932,9 @@ function createBrainFixture(
     toolCalls,
     gatewayToolOptions,
     gatewayPrompts,
+    gatewayProviders,
+    approvals,
+    killSwitch,
     structuredCalls
   }
 }

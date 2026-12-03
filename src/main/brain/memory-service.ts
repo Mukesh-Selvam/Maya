@@ -25,7 +25,8 @@ export class BrainMemoryService {
   async add(
     kind: StoredBrainMemory['kind'],
     content: string,
-    sourceTaskId: string | null = null
+    sourceTaskId: string | null = null,
+    source: StoredBrainMemory['source'] = 'typed'
   ): Promise<BrainMemoryEntry> {
     const trimmed = content.trim()
     if (!trimmed || trimmed.length > MAX_MEMORY_CONTENT_LENGTH) {
@@ -39,6 +40,7 @@ export class BrainMemoryService {
     const record: StoredBrainMemory = {
       id: this.createId(),
       kind,
+      source,
       content: trimmed,
       embedding: vectorBytes,
       embeddingDimension: embedding.length,
@@ -92,16 +94,22 @@ export class BrainMemoryService {
     const memory = this.store.getBrainMemory(memoryId)
     if (!memory) throw new Error('The memory entry was not found.')
     if (memory.kind === 'long-term') throw new Error('This entry is already long-term memory.')
-    return this.add('long-term', memory.content, memory.sourceTaskId)
+    return this.add('long-term', memory.content, memory.sourceTaskId, memory.source)
   }
 
-  async rememberChat(input: { prompt: string; response: string; taskId: string }): Promise<void> {
-    await this.add('short-term', `User: ${input.prompt}`, input.taskId)
+  async rememberChat(input: {
+    prompt: string
+    response: string
+    taskId: string
+    source?: StoredBrainMemory['source']
+  }): Promise<void> {
+    const source = input.source ?? 'typed'
+    await this.add('short-term', `User: ${input.prompt}`, input.taskId, source)
     const response =
       input.response.length > 19_990
         ? `${input.response.slice(0, 19_950)} [truncated in short-term memory]`
         : input.response
-    await this.add('short-term', `Maya: ${response}`, input.taskId)
+    await this.add('short-term', `Maya: ${response}`, input.taskId, source)
   }
 
   private validateVector(vector: number[]): number[] {
@@ -143,6 +151,7 @@ export class BrainMemoryService {
     return BrainMemoryEntrySchema.parse({
       id: memory.id,
       kind: memory.kind,
+      source: memory.source,
       content: memory.content,
       sourceTaskId: memory.sourceTaskId,
       createdAt: memory.createdAt

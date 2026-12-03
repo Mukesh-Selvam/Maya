@@ -50,7 +50,8 @@ export class BrainService {
     private readonly queue: PersistentJobQueue,
     private readonly approvals: ApprovalCoordinator,
     private readonly createTaskId: () => string = randomUUID,
-    quarantine?: ContentQuarantine
+    quarantine?: ContentQuarantine,
+    private readonly rememberVoiceChat: () => boolean = () => false
   ) {
     if (quarantine && quarantine !== router.quarantine) {
       throw new Error('BrainService and IntentRouter must share one content quarantine.')
@@ -190,24 +191,27 @@ export class BrainService {
     }
     if (failed) return
 
-    try {
-      await this.memory.rememberChat({
-        prompt: input.prompt,
-        response,
-        taskId
-      })
-    } catch (error) {
-      emit(
-        BrainProgressEventSchema.parse({
-          type: 'chat-error',
-          requestId: input.requestId,
-          message:
-            error instanceof Error
-              ? error.message.slice(0, 256)
-              : 'Maya could not save this conversation to local memory.'
+    if (input.source === 'typed' || this.rememberVoiceChat()) {
+      try {
+        await this.memory.rememberChat({
+          prompt: input.prompt,
+          response,
+          taskId,
+          source: input.source
         })
-      )
-      return
+      } catch (error) {
+        emit(
+          BrainProgressEventSchema.parse({
+            type: 'chat-error',
+            requestId: input.requestId,
+            message:
+              error instanceof Error
+                ? error.message.slice(0, 256)
+                : 'Maya could not save this conversation to local memory.'
+          })
+        )
+        return
+      }
     }
 
     emit(BrainProgressEventSchema.parse({ type: 'chat-done', requestId: input.requestId }))
@@ -270,7 +274,7 @@ export class BrainService {
       }
 
       const summary = this.createSummary(stored.plan, stored.originalPrompt, results)
-      await this.memory.add('episodic', summary, stored.plan.taskId)
+      await this.memory.add('episodic', summary, stored.plan.taskId, stored.source)
       if (run.cancelled) {
         this.emit(emit, { type: 'run-cancelled', planId })
         return
@@ -315,19 +319,8 @@ export class BrainService {
   }
 
   cancelVoiceInteractions(): void {
-    for (const requestId of this.activeVoiceRoutes) this.cancelledVoiceRoutes.add(requestId)
     for (const controller of this.activeVoiceChats.values()) controller.abort()
     this.activeVoiceChats.clear()
-    for (const [planId, stored] of this.plans) {
-      if (stored.source === 'voice') this.plans.delete(planId)
-    }
-    for (const [planId, run] of this.activeRuns) {
-      if (run.source !== 'voice') continue
-      run.cancelled = true
-      this.approvals.cancelTask(run.taskId)
-      this.queue.cancelTask(run.taskId)
-      this.activeRuns.delete(planId)
-    }
   }
 
   listMemories(): BrainMemoryEntry[] {

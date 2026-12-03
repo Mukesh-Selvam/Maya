@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { GatewayProviderError, providerHttpError } from '../provider'
+import { GatewayProviderError, providerHttpError, readGatewayChunk } from '../provider'
 import type {
   GatewayConversationMessage,
   GatewayProvider,
@@ -102,11 +102,13 @@ export class GeminiAdapter implements GatewayProvider {
     let usage: GatewayUsage | undefined
     try {
       while (true) {
-        const { value, done } = await reader.read()
+        const { value, done } = await readGatewayChunk(reader, signal)
+        if (signal?.aborted) throw signal.reason
         buffer += decoder.decode(value, { stream: !done })
         const lines = buffer.split('\n')
         buffer = lines.pop() ?? ''
         for (const line of lines) {
+          if (signal?.aborted) throw signal.reason
           const parsed = this.parseEventLine(line)
           if (!parsed) continue
           const text = parsed.candidates?.[0]?.content?.parts
@@ -117,6 +119,7 @@ export class GeminiAdapter implements GatewayProvider {
         }
         if (done) break
       }
+      if (signal?.aborted) throw signal.reason
       usage = this.readUsage(this.parseEventLine(buffer) ?? {}) ?? usage
     } finally {
       reader.releaseLock()
@@ -177,14 +180,17 @@ export class GeminiAdapter implements GatewayProvider {
     let usage: GatewayUsage | undefined
     try {
       while (true) {
-        const { value, done } = await reader.read()
+        const { value, done } = await readGatewayChunk(reader, signal)
+        if (signal?.aborted) throw signal.reason
         buffer += decoder.decode(value, { stream: !done })
         const lines = buffer.split('\n')
         buffer = lines.pop() ?? ''
         for (const line of lines) {
+          if (signal?.aborted) throw signal.reason
           const parsed = this.parseEventLine(line)
           if (!parsed) continue
           for (const part of parsed.candidates?.[0]?.content?.parts ?? []) {
+            if (signal?.aborted) throw signal.reason
             if (part.text) yield { type: 'text', text: part.text }
             if (part.functionCall) {
               yield {
@@ -199,6 +205,7 @@ export class GeminiAdapter implements GatewayProvider {
         }
         if (done) break
       }
+      if (signal?.aborted) throw signal.reason
       usage = this.readUsage(this.parseEventLine(buffer) ?? {}) ?? usage
     } finally {
       reader.releaseLock()

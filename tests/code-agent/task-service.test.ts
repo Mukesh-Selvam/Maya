@@ -173,7 +173,7 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
     }
   })
 
-  it('cancels a queued approval without creating the workspace or starting the CLI', async () => {
+  it('kill switch cancels a queued Code Agent approval without starting the CLI', async () => {
     const root = mkdtempSync(join(process.cwd(), 'maya-code-agent-cancel-'))
     createdRoots.push(root)
     const sourcePath = join(root, 'source-project')
@@ -250,7 +250,9 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
         message: 'Stop before execution',
         saveRedactedOutput: false
       })
-      await service.cancel(task.id)
+      await waitFor(() => approvals.listPending().length === 1)
+      expect(approvals.listPending()).toHaveLength(1)
+      killSwitch.engage()
       await waitFor(() =>
         service
           .getState()
@@ -260,6 +262,7 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
       )
       expect(approvals.listPending()).toHaveLength(0)
       expect(runner.run).not.toHaveBeenCalled()
+      expect(runner.cancel).toHaveBeenCalledWith(task.id, 'kill-switch')
       expect(existsSync(task.workspacePath)).toBe(false)
     } finally {
       service.dispose()

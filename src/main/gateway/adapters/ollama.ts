@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { GatewayProviderError } from '../provider'
+import { GatewayProviderError, readGatewayChunk } from '../provider'
 import type {
   GatewayConversationMessage,
   GatewayProvider,
@@ -159,7 +159,8 @@ export class OllamaAdapter implements GatewayProvider {
       },
       signal
     )
-    for await (const item of this.readNdjson(response)) {
+    for await (const item of this.readNdjson(response, signal)) {
+      if (signal?.aborted) throw signal.reason
       if (item.message?.content) yield item.message.content
       if (item.done)
         return { inputTokens: item.prompt_eval_count ?? 0, outputTokens: item.eval_count ?? 0 }
@@ -246,7 +247,8 @@ export class OllamaAdapter implements GatewayProvider {
       signal
     )
 
-    for await (const item of this.readNdjson(response)) {
+    for await (const item of this.readNdjson(response, signal)) {
+      if (signal?.aborted) throw signal.reason
       if (item.message?.content) yield { type: 'text', text: item.message.content }
       for (const toolCall of item.message?.tool_calls ?? []) {
         yield {
@@ -304,7 +306,8 @@ export class OllamaAdapter implements GatewayProvider {
   }
 
   private async *readNdjson(
-    response: Response
+    response: Response,
+    signal?: AbortSignal
   ): AsyncGenerator<z.infer<typeof OllamaResponseSchema>> {
     const reader = response.body?.getReader()
     if (!reader)
@@ -313,17 +316,20 @@ export class OllamaAdapter implements GatewayProvider {
     let buffer = ''
     try {
       while (true) {
-        const { value, done } = await reader.read()
+        const { value, done } = await readGatewayChunk(reader, signal)
+        if (signal?.aborted) throw signal.reason
         buffer += decoder.decode(value, { stream: !done })
         const lines = buffer.split('\n')
         buffer = lines.pop() ?? ''
         for (const line of lines) {
+          if (signal?.aborted) throw signal.reason
           const item = this.parseLine(line)
           if (item) yield item
         }
         if (done) break
       }
       if (buffer.trim()) {
+        if (signal?.aborted) throw signal.reason
         const item = this.parseLine(buffer)
         if (item) yield item
       }

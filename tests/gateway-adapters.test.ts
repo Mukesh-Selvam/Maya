@@ -186,4 +186,46 @@ describe('Gateway provider adapters', () => {
       retryable: false
     })
   })
+
+  it.each([
+    ['Gemini', 'data: {"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}\n', 'gemini'],
+    ['Ollama', '{"message":{"content":"partial"},"done":false}\n', 'ollama']
+  ] as const)('%s adapter aborts its pending stream read', async (_name, firstChunk, provider) => {
+    const controller = new AbortController()
+    let postAbortPulls = 0
+    const request: typeof fetch = async (_input, init) => {
+      const signal = init?.signal
+      if (!signal) throw new Error('The adapter did not pass an abort signal.')
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(streamController) {
+            streamController.enqueue(new TextEncoder().encode(firstChunk))
+            signal.addEventListener('abort', () => streamController.error(new Error('aborted')), {
+              once: true
+            })
+          },
+          pull() {
+            if (signal.aborted) {
+              postAbortPulls += 1
+              throw new Error('The mock observed streaming after abort.')
+            }
+          }
+        })
+      )
+    }
+
+    const adapter = provider === 'gemini' ? new GeminiAdapter(request) : new OllamaAdapter(request)
+    const stream = adapter.streamChat(
+      'question',
+      provider === 'gemini' ? 'test-key' : undefined,
+      controller.signal
+    )
+    await expect(stream.next()).resolves.toMatchObject({ value: 'partial', done: false })
+    const pendingChunk = stream.next()
+    controller.abort(new Error('voice chat stopped'))
+    await expect(pendingChunk).rejects.toThrow('voice chat stopped')
+    await expect(stream.next()).resolves.toMatchObject({ done: true })
+    expect(postAbortPulls).toBe(0)
+    expect(adapter.id).toBe(provider)
+  })
 })

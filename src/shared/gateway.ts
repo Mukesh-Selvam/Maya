@@ -25,7 +25,13 @@ export const GatewayKeySchema = z
   .strict()
 export type GatewayKey = z.infer<typeof GatewayKeySchema>
 
-export const GatewayRequestStatusSchema = z.enum(['success', 'failed', 'blocked', 'cached'])
+export const GatewayRequestStatusSchema = z.enum([
+  'success',
+  'failed',
+  'blocked',
+  'cached',
+  'cancelled'
+])
 export type GatewayRequestStatus = z.infer<typeof GatewayRequestStatusSchema>
 
 export const GatewayRequestLogSchema = z

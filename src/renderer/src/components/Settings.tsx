@@ -365,6 +365,24 @@ function Settings(): React.JSX.Element {
             ))}
           </select>
         </label>
+        <label className="setting-row">
+          <span>
+            <span className="setting-title">Remember voice chat in memory</span>
+            <span className="setting-description">
+              Off by default. When enabled, voice chat text is saved locally and labelled “from
+              voice” in Memory, where you can delete it.
+            </span>
+          </span>
+          <input
+            aria-label="Remember voice chat in memory"
+            type="checkbox"
+            checked={settings?.rememberVoiceChatInMemory ?? false}
+            disabled={settings === null || isSaving}
+            onChange={(event) => {
+              void saveSettings({ rememberVoiceChatInMemory: event.currentTarget.checked })
+            }}
+          />
+        </label>
         <div className="brain-plan-actions">
           <button
             type="button"
@@ -378,8 +396,9 @@ function Settings(): React.JSX.Element {
           </button>
         </div>
         <p className="setting-description">
-          “Stop voice interaction” cancels only voice-originated work and speech. “Stop everything”
-          engages the kill switch; the hotkey does the same. Neither is voice-only authorization.
+          “Stop voice interaction” stops speech and the active voice chat only; it does not cancel
+          tasks, plan runs, or approvals. “Stop everything” engages the kill switch; the hotkey does
+          the same and cancels running work.
         </p>
         <p className="setting-description" aria-live="polite">
           {voiceCaption ? `Maya says: ${voiceCaption}` : 'Captions for Maya’s speech appear here.'}

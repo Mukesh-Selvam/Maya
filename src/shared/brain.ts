@@ -85,10 +85,12 @@ export const BrainRunInputSchema = z.object({ planId: z.string().uuid() }).stric
 export const BrainMemoryIdSchema = z.object({ memoryId: z.string().uuid() }).strict()
 
 export const BrainMemoryKindSchema = z.enum(['short-term', 'long-term', 'episodic'])
+export const BrainMemorySourceSchema = z.enum(['typed', 'voice'])
 export const BrainMemoryEntrySchema = z
   .object({
     id: z.string().uuid(),
     kind: BrainMemoryKindSchema,
+    source: BrainMemorySourceSchema.default('typed'),
     content: z.string().min(1).max(20_000),
     sourceTaskId: z.string().uuid().nullable(),
     createdAt: z.string().datetime()

@@ -214,6 +214,49 @@ const migrations = [
       CREATE INDEX code_agent_task_history_started_at
         ON code_agent_task_history(started_at DESC);
     `
+  },
+  {
+    version: 7,
+    sql: `
+      ALTER TABLE brain_memories
+        ADD COLUMN source TEXT NOT NULL DEFAULT 'typed'
+        CHECK (source IN ('typed', 'voice'));
+    `
+  },
+  {
+    version: 8,
+    sql: `
+      ALTER TABLE gateway_requests RENAME TO gateway_requests_old;
+
+      CREATE TABLE gateway_requests (
+        id TEXT PRIMARY KEY NOT NULL,
+        created_at TEXT NOT NULL,
+        provider TEXT NOT NULL CHECK (provider IN ('gemini', 'ollama')),
+        model TEXT NOT NULL,
+        key_id TEXT REFERENCES gateway_keys(id) ON DELETE SET NULL,
+        tool TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
+        output_tokens INTEGER NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+        cost_nano_usd INTEGER NOT NULL DEFAULT 0 CHECK (cost_nano_usd >= 0),
+        latency_ms INTEGER NOT NULL DEFAULT 0 CHECK (latency_ms >= 0),
+        status TEXT NOT NULL CHECK (status IN ('success', 'failed', 'blocked', 'cached', 'cancelled')),
+        error_code TEXT
+      );
+
+      INSERT INTO gateway_requests
+        (id, created_at, provider, model, key_id, tool, input_tokens, output_tokens,
+         cost_nano_usd, latency_ms, status, error_code)
+      SELECT id, created_at, provider, model, key_id, tool, input_tokens, output_tokens,
+             cost_nano_usd, latency_ms, status, error_code
+      FROM gateway_requests_old;
+
+      DROP TABLE gateway_requests_old;
+
+      CREATE INDEX gateway_requests_created_at
+        ON gateway_requests(created_at DESC);
+      CREATE INDEX gateway_requests_key_created_at
+        ON gateway_requests(key_id, created_at);
+    `
   }
 ] as const
 
@@ -278,7 +321,7 @@ export interface GatewayRequestRecord {
   outputTokens: number
   costNanoUsd: number
   latencyMs: number
-  status: 'success' | 'failed' | 'blocked' | 'cached'
+  status: 'success' | 'failed' | 'blocked' | 'cached' | 'cancelled'
   errorCode: string | null
 }
 
@@ -319,6 +362,7 @@ export interface StoredReminder {
 export interface StoredBrainMemory {
   id: string
   kind: 'short-term' | 'long-term' | 'episodic'
+  source: 'typed' | 'voice'
   content: string
   embedding: Buffer
   embeddingDimension: number
@@ -402,6 +446,7 @@ interface ReminderRow {
 interface BrainMemoryRow {
   id: string
   kind: StoredBrainMemory['kind']
+  source: StoredBrainMemory['source']
   content: string
   embedding: Buffer
   embedding_dimension: number
@@ -524,7 +569,8 @@ export class LocalStore {
       'startWithWindows',
       'killSwitchHotkey',
       'muteHotkey',
-      'microphoneDeviceId'
+      'microphoneDeviceId',
+      'rememberVoiceChatInMemory'
     ] as const) {
       insertSetting.run(key, JSON.stringify(settings[key]), now)
     }
@@ -542,7 +588,8 @@ export class LocalStore {
       startWithWindows: getValue('startWithWindows') ?? false,
       killSwitchHotkey: getValue('killSwitchHotkey'),
       muteHotkey: getValue('muteHotkey'),
-      microphoneDeviceId: getValue('microphoneDeviceId') ?? null
+      microphoneDeviceId: getValue('microphoneDeviceId') ?? null,
+      rememberVoiceChatInMemory: getValue('rememberVoiceChatInMemory') ?? false
     })
   }
 
@@ -553,7 +600,8 @@ export class LocalStore {
       'startWithWindows',
       'killSwitchHotkey',
       'muteHotkey',
-      'microphoneDeviceId'
+      'microphoneDeviceId',
+      'rememberVoiceChatInMemory'
     ] as const
     const changedKeys = settingKeys.filter((key) => currentSettings[key] !== validatedSettings[key])
     if (changedKeys.length === 0) return currentSettings
@@ -1141,8 +1189,8 @@ export class LocalStore {
     this.database
       .prepare(
         `INSERT INTO brain_memories
-          (id, kind, content, embedding, embedding_dimension, embedding_model, source_task_id, session_id, created_at)
-         VALUES (@id, @kind, @content, @embedding, @embeddingDimension, @embeddingModel, @sourceTaskId, @sessionId, @createdAt)`
+          (id, kind, source, content, embedding, embedding_dimension, embedding_model, source_task_id, session_id, created_at)
+         VALUES (@id, @kind, @source, @content, @embedding, @embeddingDimension, @embeddingModel, @sourceTaskId, @sessionId, @createdAt)`
       )
       .run(memory)
 
@@ -1167,7 +1215,7 @@ export class LocalStore {
     }
     const rows = this.database
       .prepare(
-        `SELECT id, kind, content, embedding, embedding_dimension, embedding_model, source_task_id, session_id, created_at
+        `SELECT id, kind, source, content, embedding, embedding_dimension, embedding_model, source_task_id, session_id, created_at
          FROM brain_memories ORDER BY created_at DESC LIMIT ?`
       )
       .all(limit) as BrainMemoryRow[]
@@ -1177,7 +1225,7 @@ export class LocalStore {
   getBrainMemory(id: string): StoredBrainMemory | undefined {
     const row = this.database
       .prepare(
-        `SELECT id, kind, content, embedding, embedding_dimension, embedding_model, source_task_id, session_id, created_at
+        `SELECT id, kind, source, content, embedding, embedding_dimension, embedding_model, source_task_id, session_id, created_at
          FROM brain_memories WHERE id = ?`
       )
       .get(id) as BrainMemoryRow | undefined
@@ -1241,6 +1289,7 @@ export class LocalStore {
     return {
       id: row.id,
       kind: row.kind,
+      source: row.source,
       content: row.content,
       embedding: row.embedding,
       embeddingDimension: row.embedding_dimension,

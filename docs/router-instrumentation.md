@@ -57,31 +57,31 @@ including untrusted event data.
 Treat these codes as a versioned API once implemented. Rename only through an
 intentional compatibility change.
 
-| Phase | Stable code | Meaning |
-| --- | --- | --- |
-| deterministic | `DETERMINISTIC_PLAN_INVALID` | Deterministic plan failed its existing validation |
-| classifier | `CLASSIFIER_INVALID_JSON` | Classifier response could not be parsed |
-| classifier | `CLASSIFIER_SCHEMA_INVALID` | Parsed classifier response failed its schema |
-| classifier | `CLASSIFIER_UNKNOWN_TOOL` | Classifier selected an unregistered tool |
-| classifier | `CLASSIFIER_TOOL_COUNT_INVALID` | Route and selected-tool count are inconsistent |
-| classifier | `CLASSIFIER_SEQUENCE_MISMATCH` | Explicit user-requested sequence was not preserved |
-| classifier | `CLASSIFIER_ATTEMPTS_EXHAUSTED` | No classifier attempt produced an accepted decision |
-| preflight | `REQUEST_TOOL_NOT_ALLOWLISTED` | Selected tool is not allowed by the user-message-only classifier |
-| preflight | `READ_ONLY_TOOL_DENIED` | Read-only or taint policy rejected the selected tool |
-| preflight | `TAINT_QUARANTINE_FAILED` | Untrusted content did not pass the existing quarantine path |
-| preflight | `TAINT_ACTION_NOT_ALLOWED` | Proposed action exceeded the current taint restrictions |
-| preflight | `PREFLIGHT_CLARIFICATION` | Existing pre-planner validation returned a clarification |
-| planner | `PLANNER_INVALID_JSON` | Planner response could not be parsed |
-| planner | `PLANNER_SCHEMA_INVALID` | Parsed plan failed its schema |
-| planner | `PLAN_TOOL_NOT_SELECTED` | Plan contains a tool not selected by the accepted classifier |
-| planner | `PLAN_TOOL_NOT_ALLOWLISTED` | Plan contains a tool outside the request allowlist |
-| planner | `PLAN_STEP_CAP_EXCEEDED` | Plan exceeds the intent's existing step cap |
-| planner | `PLAN_STEP_COUNT_INVALID` | Plan does not meet the route's existing step-count rule |
-| planner | `PLAN_DUPLICATE_REMOVED` | Duplicate step was removed by existing normalization |
-| planner | `PLAN_SENSITIVE_READ_UNREQUESTED` | Plan includes a sensitive read not named by the request |
-| planner | `PLAN_TIER_REJECTED` | Plan exceeded an existing policy tier restriction |
-| planner | `PLAN_EXPECTED_STEPS_MISMATCH` | Plan did not satisfy an existing explicit-sequence check |
-| planner | `PLANNER_ATTEMPTS_EXHAUSTED` | No planner attempt produced an accepted plan |
+| Phase         | Stable code                       | Meaning                                                          |
+| ------------- | --------------------------------- | ---------------------------------------------------------------- |
+| deterministic | `DETERMINISTIC_PLAN_INVALID`      | Deterministic plan failed its existing validation                |
+| classifier    | `CLASSIFIER_INVALID_JSON`         | Classifier response could not be parsed                          |
+| classifier    | `CLASSIFIER_SCHEMA_INVALID`       | Parsed classifier response failed its schema                     |
+| classifier    | `CLASSIFIER_UNKNOWN_TOOL`         | Classifier selected an unregistered tool                         |
+| classifier    | `CLASSIFIER_TOOL_COUNT_INVALID`   | Route and selected-tool count are inconsistent                   |
+| classifier    | `CLASSIFIER_SEQUENCE_MISMATCH`    | Explicit user-requested sequence was not preserved               |
+| classifier    | `CLASSIFIER_ATTEMPTS_EXHAUSTED`   | No classifier attempt produced an accepted decision              |
+| preflight     | `REQUEST_TOOL_NOT_ALLOWLISTED`    | Selected tool is not allowed by the user-message-only classifier |
+| preflight     | `READ_ONLY_TOOL_DENIED`           | Read-only or taint policy rejected the selected tool             |
+| preflight     | `TAINT_QUARANTINE_FAILED`         | Untrusted content did not pass the existing quarantine path      |
+| preflight     | `TAINT_ACTION_NOT_ALLOWED`        | Proposed action exceeded the current taint restrictions          |
+| preflight     | `PREFLIGHT_CLARIFICATION`         | Existing pre-planner validation returned a clarification         |
+| planner       | `PLANNER_INVALID_JSON`            | Planner response could not be parsed                             |
+| planner       | `PLANNER_SCHEMA_INVALID`          | Parsed plan failed its schema                                    |
+| planner       | `PLAN_TOOL_NOT_SELECTED`          | Plan contains a tool not selected by the accepted classifier     |
+| planner       | `PLAN_TOOL_NOT_ALLOWLISTED`       | Plan contains a tool outside the request allowlist               |
+| planner       | `PLAN_STEP_CAP_EXCEEDED`          | Plan exceeds the intent's existing step cap                      |
+| planner       | `PLAN_STEP_COUNT_INVALID`         | Plan does not meet the route's existing step-count rule          |
+| planner       | `PLAN_DUPLICATE_REMOVED`          | Duplicate step was removed by existing normalization             |
+| planner       | `PLAN_SENSITIVE_READ_UNREQUESTED` | Plan includes a sensitive read not named by the request          |
+| planner       | `PLAN_TIER_REJECTED`              | Plan exceeded an existing policy tier restriction                |
+| planner       | `PLAN_EXPECTED_STEPS_MISMATCH`    | Plan did not satisfy an existing explicit-sequence check         |
+| planner       | `PLANNER_ATTEMPTS_EXHAUSTED`      | No planner attempt produced an accepted plan                     |
 
 Use the nearest existing branch-specific code rather than emitting only a
 generic failure. `PREFLIGHT_CLARIFICATION` is a final classification of the

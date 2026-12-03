@@ -38,6 +38,36 @@ export interface GatewayProvider {
   ): AsyncGenerator<GatewayProviderChunk, GatewayUsage, void>
 }
 
+export async function readGatewayChunk(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal?: AbortSignal
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (!signal) return reader.read()
+  if (signal.aborted) throw signal.reason
+
+  return new Promise((resolve, reject) => {
+    const cleanup = (): void => signal.removeEventListener('abort', onAbort)
+    const onAbort = (): void => {
+      cleanup()
+      void reader.cancel(signal.reason).catch(() => undefined)
+      reject(signal.reason)
+    }
+
+    signal.addEventListener('abort', onAbort, { once: true })
+    reader.read().then(
+      (result) => {
+        cleanup()
+        if (signal.aborted) reject(signal.reason)
+        else resolve(result)
+      },
+      (error: unknown) => {
+        cleanup()
+        reject(error)
+      }
+    )
+  })
+}
+
 export class GatewayProviderError extends Error {
   constructor(
     readonly code: string,

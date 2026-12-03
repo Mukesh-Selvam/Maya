@@ -222,7 +222,7 @@ export class GatewayPipeline {
               outputTokens: 0,
               costNanoUsd: 0,
               latencyMs: Math.max(0, Math.round(this.now() - startedAt)),
-              status: 'failed',
+              status: cancelled ? 'cancelled' : 'failed',
               errorCode: lastError.code
             })
             if (cancelled) throw signal?.reason ?? error

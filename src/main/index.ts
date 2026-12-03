@@ -72,7 +72,7 @@ import { GatewayKeyVault } from './gateway/key-vault'
 import { GatewayService } from './gateway/service'
 import { GEMINI_CHAT_PARAMS_SCHEMA, OLLAMA_CHAT_PARAMS_SCHEMA } from './gateway/pipeline'
 import { ApprovalCoordinator } from './policy/approval-coordinator'
-import { KillSwitch } from './policy/kill-switch'
+import { engageKillSwitch, KillSwitch } from './policy/kill-switch'
 import { PolicyEngine } from './policy/policy-engine'
 import { ToolManifestRegistry } from './policy/tool-manifest'
 import { isTrustedMainFrame } from './policy/trusted-sender'
@@ -495,7 +495,8 @@ const initializeBrainService = (): void => {
     requireJobQueue(),
     approvalCoordinator,
     randomUUID,
-    quarantine
+    quarantine,
+    () => requireStore().getSettings().rememberVoiceChatInMemory
   )
 }
 
@@ -593,8 +594,11 @@ const setKillSwitch = (enabled: boolean): PolicyState => {
   if (killSwitch.isEnabled === enabled) return getPolicyState()
 
   if (enabled) {
-    killSwitch.engage()
-    jobQueue?.cancelActive()
+    engageKillSwitch(
+      killSwitch,
+      () => brainService?.cancelAllPlans(),
+      () => jobQueue?.cancelActive()
+    )
     updateTrayMenu()
     broadcastPolicyState()
     requireStore().appendAuditEntry('policy.kill_switch', { enabled: true })

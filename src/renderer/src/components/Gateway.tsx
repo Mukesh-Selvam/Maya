@@ -38,7 +38,7 @@ function Gateway(): React.JSX.Element {
   const [budgetInputs, setBudgetInputs] = useState<Record<string, string>>({})
   const [rotationKeyId, setRotationKeyId] = useState<string | null>(null)
   const [rotationSecret, setRotationSecret] = useState('')
-  const [provider, setProvider] = useState<'gemini' | 'ollama'>('gemini')
+  const [provider, setProvider] = useState<'gemini' | 'ollama'>('ollama')
   const [selectedKeyId, setSelectedKeyId] = useState('')
   const [prompt, setPrompt] = useState('')
   const [messages, setMessages] = useState<ChatMessage[]>([])

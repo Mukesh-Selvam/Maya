@@ -222,26 +222,26 @@ deletes the AppContainer profile, and removes the marker only when all
 cleanup steps succeed. Failed cleanup emits `cleanup.ok: false`, retains the
 marker for the startup sweep, and is rejected by the TypeScript runner.
 
-| Windows/API operation | Failure handling |
-| --- | --- |
-| `GetFileAttributesW` path-component checks | Reject request before profile creation or ACL changes. |
-| `whoami.exe` SID lookup for private launcher staging | Abort before launch if the current user SID cannot be resolved. |
-| `icacls.exe` restriction/reset for private launcher staging | Abort launch if read/execute restrictions cannot be installed; cleanup errors are surfaced and never ignored. |
-| `CreateAppContainerProfile` | Reject start before grants; no plain-process fallback. |
-| `DirectorySecurity.GetAccessControl` / `SetAccessControl` | Reject start; attempted grants are marked for baseline restoration in `finally`. |
-| `CreatePipe` / `SetHandleInformation` | Reject start; close every pipe handle created so far and clean up profile/ACL state. |
-| `InitializeProcThreadAttributeList` / `UpdateProcThreadAttribute` | Reject start; destroy any allocated attribute list and clean up. |
-| `CreateJobObject` / `SetInformationJobObject` | Reject start; close the job if created, clean up other resources. |
-| `CreateProcessW` | Reject start; free the environment block and clean up. |
-| `AssignProcessToJobObject` | The process is still suspended; attempt job termination, then directly terminate/wait on the process handle if it was not assigned. Report cleanup failure if termination cannot be verified. |
-| `GetProcessTimes` | Reject start; the assigned job is terminated/closed during cleanup. |
-| `ResumeThread` | Reject start; the still-suspended process is terminated through the job and verified stopped. |
-| `WaitForSingleObject` / `GetExitCodeProcess` | Treat unexpected wait/result failures as errors; terminate/close the job, wait for the process, and retain the marker if cleanup cannot be verified. |
-| `TerminateJobObject` | Treat failure as isolation cleanup failure; retry in the error path, close the kill-on-close job, and verify process exit. |
-| `ReadFile` output pipes | Broken pipe is normal EOF. Any other read failure terminates the job and fails the task. |
-| `CloseHandle` | Check each close. A failed job-handle close is followed by another termination attempt; report cleanup failure and retain the marker. |
-| `FreeSid` / `DeleteAppContainerProfile` | Check return values; report cleanup failure and retain the marker for startup recovery. |
-| `OpenProcess` / process-time, terminate, wait, and handle-close calls in orphan sweep | Do not kill on an identity mismatch. If access, identity, termination, wait, or handle close fails, fail the sweep and keep the marker for retry. |
+| Windows/API operation                                                                 | Failure handling                                                                                                                                                                              |
+| ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GetFileAttributesW` path-component checks                                            | Reject request before profile creation or ACL changes.                                                                                                                                        |
+| `whoami.exe` SID lookup for private launcher staging                                  | Abort before launch if the current user SID cannot be resolved.                                                                                                                               |
+| `icacls.exe` restriction/reset for private launcher staging                           | Abort launch if read/execute restrictions cannot be installed; cleanup errors are surfaced and never ignored.                                                                                 |
+| `CreateAppContainerProfile`                                                           | Reject start before grants; no plain-process fallback.                                                                                                                                        |
+| `DirectorySecurity.GetAccessControl` / `SetAccessControl`                             | Reject start; attempted grants are marked for baseline restoration in `finally`.                                                                                                              |
+| `CreatePipe` / `SetHandleInformation`                                                 | Reject start; close every pipe handle created so far and clean up profile/ACL state.                                                                                                          |
+| `InitializeProcThreadAttributeList` / `UpdateProcThreadAttribute`                     | Reject start; destroy any allocated attribute list and clean up.                                                                                                                              |
+| `CreateJobObject` / `SetInformationJobObject`                                         | Reject start; close the job if created, clean up other resources.                                                                                                                             |
+| `CreateProcessW`                                                                      | Reject start; free the environment block and clean up.                                                                                                                                        |
+| `AssignProcessToJobObject`                                                            | The process is still suspended; attempt job termination, then directly terminate/wait on the process handle if it was not assigned. Report cleanup failure if termination cannot be verified. |
+| `GetProcessTimes`                                                                     | Reject start; the assigned job is terminated/closed during cleanup.                                                                                                                           |
+| `ResumeThread`                                                                        | Reject start; the still-suspended process is terminated through the job and verified stopped.                                                                                                 |
+| `WaitForSingleObject` / `GetExitCodeProcess`                                          | Treat unexpected wait/result failures as errors; terminate/close the job, wait for the process, and retain the marker if cleanup cannot be verified.                                          |
+| `TerminateJobObject`                                                                  | Treat failure as isolation cleanup failure; retry in the error path, close the kill-on-close job, and verify process exit.                                                                    |
+| `ReadFile` output pipes                                                               | Broken pipe is normal EOF. Any other read failure terminates the job and fails the task.                                                                                                      |
+| `CloseHandle`                                                                         | Check each close. A failed job-handle close is followed by another termination attempt; report cleanup failure and retain the marker.                                                         |
+| `FreeSid` / `DeleteAppContainerProfile`                                               | Check return values; report cleanup failure and retain the marker for startup recovery.                                                                                                       |
+| `OpenProcess` / process-time, terminate, wait, and handle-close calls in orphan sweep | Do not kill on an identity mismatch. If access, identity, termination, wait, or handle close fails, fail the sweep and keep the marker for retry.                                             |
 
 `DeleteProcThreadAttributeList` is a Windows API with no return value, so the
 launcher cannot detect a failure from that call. `CloseHandle` of the Job
@@ -254,25 +254,25 @@ success-shaped cleanup event; the TypeScript runner rejects the task.
 All integration cases use the locally compiled fake CLI; no real coding CLI,
 model request, or paid API was used. All 17 Windows process-runner tests passed:
 
-| Test | Result |
-| --- | --- |
-| Outside-workspace write, profile canary read, and CLI bundle write denial | Pass |
-| Environment secret absent and stdout cap enforced | Pass |
-| Timeout terminates a hanging fake CLI | Pass |
-| Normal completion removes profile, SID ACEs, and process | Pass |
-| Cancellation terminates a detached grandchild | Pass |
-| Cancellation during write stops further writes; duplicate start rejected | Pass |
-| Kill switch cancels an active task and blocks a new task | Pass |
-| Fake CLI cannot modify its staged executable; staged ACL is read/execute only | Pass |
-| Staged CLI modification is rejected by the pre-launch hash check | Pass |
-| Source launcher swap does not affect the protected, verified private copy | Pass |
-| Malformed, oversized, and unknown-field requests are rejected | Pass |
-| Launcher hash mismatch fails before task start | Pass |
-| AppContainer creation failure fails closed | Pass |
-| DNS, TCP, loopback, and UDP probes | Pass |
-| Reused PID does not match a different process creation time | Pass |
-| Native orphan sweep preserves a process with a reused PID | Pass |
-| Simulated crash cleanup removes profile and SID ACEs and kills processes | Pass |
+| Test                                                                          | Result |
+| ----------------------------------------------------------------------------- | ------ |
+| Outside-workspace write, profile canary read, and CLI bundle write denial     | Pass   |
+| Environment secret absent and stdout cap enforced                             | Pass   |
+| Timeout terminates a hanging fake CLI                                         | Pass   |
+| Normal completion removes profile, SID ACEs, and process                      | Pass   |
+| Cancellation terminates a detached grandchild                                 | Pass   |
+| Cancellation during write stops further writes; duplicate start rejected      | Pass   |
+| Kill switch cancels an active task and blocks a new task                      | Pass   |
+| Fake CLI cannot modify its staged executable; staged ACL is read/execute only | Pass   |
+| Staged CLI modification is rejected by the pre-launch hash check              | Pass   |
+| Source launcher swap does not affect the protected, verified private copy     | Pass   |
+| Malformed, oversized, and unknown-field requests are rejected                 | Pass   |
+| Launcher hash mismatch fails before task start                                | Pass   |
+| AppContainer creation failure fails closed                                    | Pass   |
+| DNS, TCP, loopback, and UDP probes                                            | Pass   |
+| Reused PID does not match a different process creation time                   | Pass   |
+| Native orphan sweep preserves a process with a reused PID                     | Pass   |
+| Simulated crash cleanup removes profile and SID ACEs and kills processes      | Pass   |
 
 `npm run typecheck`, `npm run build`, and `npm test` passed in the Phase 10c
 validation. The then-current full suite reported 17 files and 143 tests

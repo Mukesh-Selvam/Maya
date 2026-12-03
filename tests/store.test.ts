@@ -32,7 +32,8 @@ describe('LocalStore', () => {
       startWithWindows: true,
       killSwitchHotkey: 'Alt+M',
       muteHotkey: 'Alt+Shift+M',
-      microphoneDeviceId: null
+      microphoneDeviceId: null,
+      rememberVoiceChatInMemory: false
     })
     expect(reopenedStore.verifyAuditLog()).toEqual({
       valid: true,
@@ -61,6 +62,18 @@ describe('LocalStore', () => {
       entries: 1,
       firstInvalidSequence: 1
     })
+    reopenedStore.close()
+  })
+
+  it('persists voice-chat memory consent and defaults it off for existing settings', () => {
+    const store = new LocalStore(databasePath)
+    store.initializeSettings({ startWithWindows: false })
+    expect(store.getSettings().rememberVoiceChatInMemory).toBe(false)
+    store.saveSettings({ ...store.getSettings(), rememberVoiceChatInMemory: true })
+    store.close()
+
+    const reopenedStore = new LocalStore(databasePath)
+    expect(reopenedStore.getSettings().rememberVoiceChatInMemory).toBe(true)
     reopenedStore.close()
   })
 
