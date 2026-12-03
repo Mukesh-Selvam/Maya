@@ -108,6 +108,14 @@ import {
   CodeAgentTaskSchema
 } from '../shared/code-agent'
 import { isDevFakeCliEnabled } from './tools/code-agent/dev-fake-cli'
+import { VoiceCaptureManager } from './voice/voice-capture'
+import {
+  VoiceCaptionSchema,
+  VoiceDeviceListSchema,
+  VoiceStateSchema,
+  VoiceTranscriptSchema,
+  type VoiceState
+} from '../shared/voice'
 
 let mainWindow: BrowserWindow | null = null
 let tray: Tray | null = null
@@ -125,10 +133,11 @@ let brainService: BrainService | null = null
 let codeAgentProcessRunner: CodeAgentProcessRunner | null = null
 let codeAgentTaskService: CodeAgentTaskService | null = null
 let contentQuarantine: ContentQuarantine | null = null
+let voiceCaptureManager: VoiceCaptureManager | null = null
 let trustedAppUrl: string | null = null
 let isQuitting = false
-let codeAgentShutdownPending = false
-let isListeningPaused = false
+let serviceShutdownPending = false
+let registeredHotkeys: Pick<Settings, 'killSwitchHotkey' | 'muteHotkey'> | null = null
 
 const noArgumentsSchema = z.tuple([])
 const settingsArgumentsSchema = z.tuple([SettingsSchema])
@@ -147,6 +156,7 @@ const timelineUndoArgumentsSchema = z.tuple([UndoEntrySchema.pick({ id: true }).
 const codeAgentStartArgumentsSchema = z.tuple([CodeAgentStartInputSchema])
 const codeAgentTaskIdArgumentsSchema = z.tuple([CodeAgentTaskIdSchema])
 const codeAgentFakeModeArgumentsSchema = z.tuple([CodeAgentFakeModeSchema])
+const voiceMutedArgumentsSchema = z.tuple([z.boolean()])
 const killSwitch = new KillSwitch()
 const approvalCoordinator = new ApprovalCoordinator(randomUUID)
 
@@ -160,6 +170,27 @@ const broadcastPolicyState = (): void => {
   const state = getPolicyState()
   for (const window of BrowserWindow.getAllWindows()) {
     if (!window.isDestroyed()) window.webContents.send('policy:state-changed', state)
+  }
+}
+
+const broadcastVoiceState = (state: VoiceState): void => {
+  const validatedState = VoiceStateSchema.parse(state)
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('voice:state-changed', validatedState)
+  }
+}
+
+export function publishVoiceTranscript(rawTranscript: unknown): void {
+  const transcript = VoiceTranscriptSchema.parse(rawTranscript)
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('voice:transcript', transcript)
+  }
+}
+
+export function publishVoiceCaption(rawCaption: unknown): void {
+  const caption = VoiceCaptionSchema.parse(rawCaption)
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('voice:caption', caption)
   }
 }
 
@@ -268,6 +299,11 @@ const requireBrainService = (): BrainService => {
   return brainService
 }
 
+const requireVoiceCaptureManager = (): VoiceCaptureManager => {
+  if (!voiceCaptureManager) throw new Error('The voice capture service is not initialized.')
+  return voiceCaptureManager
+}
+
 const broadcastGatewayUpdate = (): void => {
   if (!mainWindow || mainWindow.isDestroyed()) return
   const event = GatewayUpdateEventSchema.parse({ updatedAt: new Date().toISOString() })
@@ -309,6 +345,21 @@ const initializeLocalStore = (): void => {
   const startWithWindows = process.platform === 'win32' && app.getLoginItemSettings().openAtLogin
   const settings = requireStore().initializeSettings({ startWithWindows })
   applyStartWithWindows(settings.startWithWindows)
+}
+
+const initializeVoiceCaptureManager = (): void => {
+  const helperPath = app.isPackaged
+    ? join(process.resourcesPath, 'native', 'voice', 'MayaVoiceCapture.exe')
+    : join(process.cwd(), 'build', 'native', 'MayaVoiceCapture.exe')
+  voiceCaptureManager = new VoiceCaptureManager({
+    helperPath,
+    stagingRoot: join(app.getPath('userData'), 'voice', 'staging'),
+    selectedDeviceId: requireStore().getSettings().microphoneDeviceId,
+    onState: (state) => {
+      broadcastVoiceState(state)
+      updateTrayMenu()
+    }
+  })
 }
 
 const initializePolicyEngine = (): void => {
@@ -563,33 +614,70 @@ const reportSafetyError = (title: string, error: unknown): void => {
   dialog.showErrorBox(title, message)
 }
 
-const saveSettings = (settings: Settings): Settings => {
+const saveSettings = async (settings: Settings): Promise<Settings> => {
   const store = requireStore()
   const current = store.getSettings()
   const launchSettingChanged = current.startWithWindows !== settings.startWithWindows
+  const hotkeysChanged =
+    current.killSwitchHotkey !== settings.killSwitchHotkey ||
+    current.muteHotkey !== settings.muteHotkey
+  const microphoneDeviceChanged = current.microphoneDeviceId !== settings.microphoneDeviceId
 
   if (launchSettingChanged) applyStartWithWindows(settings.startWithWindows)
 
+  let hotkeysApplied = false
+  let microphoneDeviceApplied = false
   let savedSettings: Settings
   try {
+    if (hotkeysChanged) {
+      registerGlobalHotkeys(settings)
+      hotkeysApplied = true
+    }
+    if (microphoneDeviceChanged) {
+      if (settings.microphoneDeviceId !== null) {
+        const devices = await requireVoiceCaptureManager().listDevices()
+        if (!devices.some((device) => device.id === settings.microphoneDeviceId)) {
+          throw new Error('The selected microphone is not available.')
+        }
+      }
+      await requireVoiceCaptureManager().setDevice(settings.microphoneDeviceId)
+      microphoneDeviceApplied = true
+    }
     savedSettings = store.saveSettings(settings)
   } catch (error) {
+    const rollbackErrors: unknown[] = []
+    if (microphoneDeviceApplied) {
+      try {
+        await requireVoiceCaptureManager().setDevice(current.microphoneDeviceId)
+      } catch (rollbackError) {
+        rollbackErrors.push(rollbackError)
+      }
+    }
+    if (hotkeysApplied) {
+      try {
+        registerGlobalHotkeys(current)
+      } catch (rollbackError) {
+        rollbackErrors.push(rollbackError)
+      }
+    }
     if (launchSettingChanged) {
       try {
         applyStartWithWindows(current.startWithWindows)
       } catch (rollbackError) {
-        throw new AggregateError(
-          [error],
-          'Saving settings failed and the Windows startup setting could not be restored.',
-          { cause: rollbackError }
-        )
+        rollbackErrors.push(rollbackError)
       }
     }
-
+    if (rollbackErrors.length > 0) {
+      throw new AggregateError(
+        [error, ...rollbackErrors],
+        'Saving settings failed and one or more system settings could not be restored.',
+        { cause: error }
+      )
+    }
     throw error
   }
 
-  if (launchSettingChanged) updateTrayMenu()
+  if (launchSettingChanged || hotkeysChanged || microphoneDeviceChanged) updateTrayMenu()
   return SettingsSchema.parse(savedSettings)
 }
 
@@ -599,10 +687,13 @@ const registerStorageIpc = (): void => {
     return SettingsSchema.parse(requireStore().getSettings())
   })
 
-  ipcMain.handle('settings:save', (_event: IpcMainInvokeEvent, ...args: unknown[]): Settings => {
-    const [input] = settingsArgumentsSchema.parse(args)
-    return saveSettings(SettingsSchema.parse(input))
-  })
+  ipcMain.handle(
+    'settings:save',
+    async (_event: IpcMainInvokeEvent, ...args: unknown[]): Promise<Settings> => {
+      const [input] = settingsArgumentsSchema.parse(args)
+      return SettingsSchema.parse(await saveSettings(SettingsSchema.parse(input)))
+    }
+  )
 
   ipcMain.handle('audit:verify', (_event: IpcMainInvokeEvent, ...args: unknown[]) => {
     noArgumentsSchema.parse(args)
@@ -843,6 +934,39 @@ const registerBrainIpc = (): void => {
   })
 }
 
+const registerVoiceIpc = (): void => {
+  ipcMain.handle('voice:get-state', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    noArgumentsSchema.parse(args)
+    return VoiceStateSchema.parse(requireVoiceCaptureManager().getState())
+  })
+
+  ipcMain.handle('voice:list-devices', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    noArgumentsSchema.parse(args)
+    return VoiceDeviceListSchema.parse(await requireVoiceCaptureManager().listDevices())
+  })
+
+  ipcMain.handle('voice:set-muted', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [muted] = voiceMutedArgumentsSchema.parse(args)
+    return VoiceStateSchema.parse(await requireVoiceCaptureManager().setMuted(muted))
+  })
+
+  ipcMain.handle('voice:stop-interaction', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    noArgumentsSchema.parse(args)
+    requireBrainService().cancelVoiceInteractions()
+  })
+
+  ipcMain.handle('voice:stop-everything', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    noArgumentsSchema.parse(args)
+    setKillSwitch(true)
+    return z.undefined().parse(undefined)
+  })
+}
+
 const registerToolsIpc = (): void => {
   ipcMain.handle('tools:list-approved-folders', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
     requireTrustedMainWindow(event)
@@ -963,10 +1087,11 @@ const updateTrayMenu = (): void => {
     {
       label: 'Pause listening',
       type: 'checkbox',
-      checked: isListeningPaused,
+      checked: voiceCaptureManager?.getState().muted ?? true,
       click: (): void => {
-        isListeningPaused = !isListeningPaused
-        updateTrayMenu()
+        void requireVoiceCaptureManager()
+          .setMuted(!voiceCaptureManager?.getState().muted)
+          .catch((error: unknown) => reportSafetyError('Maya microphone error', error))
       }
     },
     {
@@ -996,10 +1121,10 @@ const updateTrayMenu = (): void => {
       type: 'checkbox',
       checked: requireStore().getSettings().startWithWindows,
       click: (menuItem): void => {
-        saveSettings({
+        void saveSettings({
           ...requireStore().getSettings(),
           startWithWindows: menuItem.checked
-        })
+        }).catch((error: unknown) => reportSafetyError('Maya settings error', error))
       }
     })
   }
@@ -1022,19 +1147,66 @@ const createTray = (): void => {
   updateTrayMenu()
 }
 
-const registerKillSwitchHotkey = (): void => {
-  const registered = globalShortcut.register('Alt+M', () => {
-    try {
-      setKillSwitch(true)
-    } catch (error: unknown) {
-      reportSafetyError('Maya kill switch error', error)
-    }
-  })
+const registerGlobalHotkeys = (
+  settings: Pick<Settings, 'killSwitchHotkey' | 'muteHotkey'>
+): void => {
+  const previous = registeredHotkeys
+  if (
+    previous?.killSwitchHotkey === settings.killSwitchHotkey &&
+    previous.muteHotkey === settings.muteHotkey
+  ) {
+    return
+  }
 
-  if (!registered) {
-    const message = 'Could not register the Alt+M kill-switch hotkey. Use the tray or Settings.'
-    console.error(message)
-    dialog.showErrorBox('Kill switch hotkey unavailable', message)
+  if (previous) {
+    globalShortcut.unregister(previous.killSwitchHotkey)
+    globalShortcut.unregister(previous.muteHotkey)
+  }
+
+  const registered: string[] = []
+  const registerPair = (hotkeys: Pick<Settings, 'killSwitchHotkey' | 'muteHotkey'>): void => {
+    const killSwitchRegistered = globalShortcut.register(hotkeys.killSwitchHotkey, () => {
+      try {
+        setKillSwitch(true)
+      } catch (error: unknown) {
+        reportSafetyError('Maya kill switch error', error)
+      }
+    })
+    if (!killSwitchRegistered) throw new Error('The kill-switch hotkey is already in use.')
+    registered.push(hotkeys.killSwitchHotkey)
+
+    const muteRegistered = globalShortcut.register(hotkeys.muteHotkey, () => {
+      const currentManager = voiceCaptureManager
+      if (!currentManager) return
+      void currentManager
+        .setMuted(!currentManager.getState().muted)
+        .catch((error: unknown) => reportSafetyError('Maya microphone error', error))
+    })
+    if (!muteRegistered) throw new Error('The microphone mute hotkey is already in use.')
+    registered.push(hotkeys.muteHotkey)
+  }
+
+  try {
+    registerPair(settings)
+    registeredHotkeys = { ...settings }
+  } catch (registrationError) {
+    for (const accelerator of registered) globalShortcut.unregister(accelerator)
+    registeredHotkeys = null
+    if (previous) {
+      try {
+        registerPair(previous)
+        registeredHotkeys = previous
+      } catch (rollbackError) {
+        for (const accelerator of registered) globalShortcut.unregister(accelerator)
+        registeredHotkeys = null
+        throw new AggregateError(
+          [registrationError, rollbackError],
+          'Hotkey registration failed and the previous hotkeys could not be restored.',
+          { cause: rollbackError }
+        )
+      }
+    }
+    throw registrationError
   }
 }
 
@@ -1120,6 +1292,7 @@ if (!hasSingleInstanceLock) {
       })
 
       initializeLocalStore()
+      initializeVoiceCaptureManager()
       await initializeCodeAgentProcessRunner()
       initializeTools()
       initializePolicyEngine()
@@ -1133,10 +1306,15 @@ if (!hasSingleInstanceLock) {
       registerCodeAgentIpc()
       registerGatewayIpc()
       registerBrainIpc()
+      registerVoiceIpc()
       registerToolsIpc()
       registerSystemIpc()
       createTray()
-      registerKillSwitchHotkey()
+      try {
+        registerGlobalHotkeys(requireStore().getSettings())
+      } catch (error: unknown) {
+        reportSafetyError('Maya hotkeys unavailable', error)
+      }
       createWindow()
       app.on('activate', showMainWindow)
     })
@@ -1152,21 +1330,25 @@ app.on('window-all-closed', () => {
 })
 
 app.on('before-quit', (event) => {
-  if (codeAgentProcessRunner && !codeAgentShutdownPending) {
+  if (serviceShutdownPending) {
     event.preventDefault()
-    codeAgentShutdownPending = true
-    void codeAgentProcessRunner
-      .dispose()
+    return
+  }
+  if (codeAgentProcessRunner || voiceCaptureManager) {
+    event.preventDefault()
+    serviceShutdownPending = true
+    void Promise.all([codeAgentProcessRunner?.dispose(), voiceCaptureManager?.dispose()])
       .then(() => {
         codeAgentProcessRunner = null
+        voiceCaptureManager = null
+        serviceShutdownPending = false
         isQuitting = true
         app.quit()
       })
       .catch((error: unknown) => {
-        reportSafetyError('Code Agent shutdown cleanup failed', error)
-        codeAgentProcessRunner = null
-        isQuitting = true
-        app.quit()
+        serviceShutdownPending = false
+        isQuitting = false
+        reportSafetyError('Maya shutdown cleanup failed', error)
       })
     return
   }

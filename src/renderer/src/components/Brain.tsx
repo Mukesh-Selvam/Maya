@@ -1,6 +1,8 @@
 import { useState } from 'react'
+import { useEffect } from 'react'
 import type { FormEvent } from 'react'
 import type { BrainPlan, BrainProgressEvent } from '../../../shared/brain'
+import type { VoiceTranscript } from '../../../shared/voice'
 
 interface ChatMessage {
   id: string
@@ -10,6 +12,7 @@ interface ChatMessage {
 
 interface PendingClarification {
   request: string
+  source: 'typed' | 'voice'
 }
 
 function errorMessage(error: unknown): string {
@@ -18,6 +21,10 @@ function errorMessage(error: unknown): string {
 
 function Brain(): React.JSX.Element {
   const [prompt, setPrompt] = useState('')
+  const [promptSource, setPromptSource] = useState<'typed' | 'voice'>('typed')
+  const [heardTranscript, setHeardTranscript] = useState<VoiceTranscript | null>(null)
+  const [reviewedTranscript, setReviewedTranscript] = useState('')
+  const [voiceCaption, setVoiceCaption] = useState('')
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [pendingClarification, setPendingClarification] = useState<PendingClarification | null>(
     null
@@ -26,6 +33,18 @@ function Brain(): React.JSX.Element {
   const [progress, setProgress] = useState<BrainProgressEvent[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+
+  useEffect(() => {
+    const unsubscribeTranscript = window.maya.voice.onTranscript((transcript) => {
+      setHeardTranscript(transcript)
+      setReviewedTranscript(transcript.text)
+    })
+    const unsubscribeCaption = window.maya.voice.onCaption(setVoiceCaption)
+    return () => {
+      unsubscribeTranscript()
+      unsubscribeCaption()
+    }
+  }, [])
 
   const appendAssistantText = (messageId: string, text: string): void => {
     setMessages((current) =>
@@ -44,7 +63,9 @@ function Brain(): React.JSX.Element {
     const fullPrompt = pendingClarification
       ? `${pendingClarification.request}\n\nClarification: ${userText}`
       : userText
+    const source = pendingClarification?.source ?? promptSource
     setPrompt('')
+    setPromptSource('typed')
     setError('')
     setBusy(true)
     setPlan(null)
@@ -56,10 +77,15 @@ function Brain(): React.JSX.Element {
     setPendingClarification(null)
 
     try {
-      const request = { requestId, prompt: fullPrompt }
+      const request = { requestId, prompt: fullPrompt, source }
       const route = await window.maya.brain.route(request)
-      if (route.intent === 'clarification') {
-        setPendingClarification({ request: fullPrompt })
+      if (route.intent === 'cancelled') {
+        setMessages((current) => [
+          ...current,
+          { id: crypto.randomUUID(), role: 'assistant', text: 'Voice interaction cancelled.' }
+        ])
+      } else if (route.intent === 'clarification') {
+        setPendingClarification({ request: fullPrompt, source })
         setMessages((current) => [
           ...current,
           { id: crypto.randomUUID(), role: 'assistant', text: route.question }
@@ -77,6 +103,15 @@ function Brain(): React.JSX.Element {
             )
           } else if (progressEvent.type === 'chat-error') {
             setError(progressEvent.message)
+          } else if (progressEvent.type === 'chat-cancelled') {
+            setMessages((current) => [
+              ...current,
+              {
+                id: crypto.randomUUID(),
+                role: 'assistant',
+                text: 'Voice interaction cancelled.'
+              }
+            ])
           }
         })
       } else {
@@ -169,11 +204,16 @@ function Brain(): React.JSX.Element {
           messages.map((message) => (
             <article className={`brain-message ${message.role}`} key={message.id}>
               <span className="eyebrow">{message.role === 'user' ? 'YOU' : 'MAYA'}</span>
-              <p>{message.text || (busy ? 'Thinking locally…' : '')}</p>
+              <p aria-live={message.role === 'assistant' ? 'polite' : undefined}>
+                {message.text || (busy ? 'Thinking locally…' : '')}
+              </p>
             </article>
           ))
         )}
       </section>
+      <p className="setting-description" aria-live="polite">
+        {voiceCaption ? `Maya says: ${voiceCaption}` : ''}
+      </p>
 
       {plan && (
         <section className="settings-section brain-plan" aria-labelledby="plan-title">
@@ -220,6 +260,51 @@ function Brain(): React.JSX.Element {
                 Cancel
               </button>
             )}
+          </div>
+        </section>
+      )}
+
+      {heardTranscript && (
+        <section className="settings-section" aria-labelledby="transcript-review-title">
+          <div className="section-heading">
+            <div>
+              <span className="eyebrow">VOICE / REVIEW FIRST</span>
+              <h2 id="transcript-review-title">Heard transcript</h2>
+            </div>
+          </div>
+          <label htmlFor="voice-transcript" className="setting-title">
+            Correct the words before Maya routes this request.
+          </label>
+          <textarea
+            id="voice-transcript"
+            value={reviewedTranscript}
+            maxLength={19_000}
+            rows={3}
+            onChange={(event) => setReviewedTranscript(event.target.value)}
+          />
+          <div className="brain-plan-actions">
+            <button
+              type="button"
+              className="primary-button"
+              disabled={!reviewedTranscript.trim() || busy}
+              onClick={() => {
+                setPrompt(reviewedTranscript)
+                setPromptSource('voice')
+                setHeardTranscript(null)
+              }}
+            >
+              Use reviewed transcript
+            </button>
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => {
+                setHeardTranscript(null)
+                setReviewedTranscript('')
+              }}
+            >
+              Discard
+            </button>
           </div>
         </section>
       )}

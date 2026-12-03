@@ -16,6 +16,8 @@ win:
   extraResources:
     - from: build/native/MayaLauncher.exe
       to: native/launcher/MayaLauncher.exe
+    - from: build/native/MayaVoiceCapture.exe
+      to: native/voice/MayaVoiceCapture.exe
 nsis:
   artifactName: ${name}-${version}-setup.${ext}
   shortcutName: ${productName}

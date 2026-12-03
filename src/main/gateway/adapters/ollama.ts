@@ -147,11 +147,18 @@ export class OllamaAdapter implements GatewayProvider {
     return data.embeddings[0]
   }
 
-  async *streamChat(prompt: string): AsyncGenerator<string, GatewayUsage, void> {
-    const response = await this.requestChat({
-      messages: [{ role: 'user', content: prompt }],
-      stream: true
-    })
+  async *streamChat(
+    prompt: string,
+    _secret?: string,
+    signal?: AbortSignal
+  ): AsyncGenerator<string, GatewayUsage, void> {
+    const response = await this.requestChat(
+      {
+        messages: [{ role: 'user', content: prompt }],
+        stream: true
+      },
+      signal
+    )
     for await (const item of this.readNdjson(response)) {
       if (item.message?.content) yield item.message.content
       if (item.done)
@@ -208,32 +215,36 @@ export class OllamaAdapter implements GatewayProvider {
   async *streamToolChat(
     messages: GatewayConversationMessage[],
     _secret: string | undefined,
-    tools: GatewayToolDefinition[]
+    tools: GatewayToolDefinition[],
+    signal?: AbortSignal
   ): AsyncGenerator<GatewayProviderChunk, GatewayUsage, void> {
-    const response = await this.requestChat({
-      messages: messages.map((message) => ({
-        role: message.role,
-        content: message.text ?? '',
-        ...(message.toolName ? { tool_name: message.toolName } : {}),
-        ...(message.toolCalls
-          ? {
-              tool_calls: message.toolCalls.map((toolCall) => ({
-                id: toolCall.id,
-                function: { name: toolCall.name, arguments: toolCall.arguments }
-              }))
-            }
-          : {})
-      })),
-      tools: tools.map((tool) => ({
-        type: 'function',
-        function: {
-          name: tool.name,
-          description: tool.description,
-          parameters: tool.parameters
-        }
-      })),
-      stream: true
-    })
+    const response = await this.requestChat(
+      {
+        messages: messages.map((message) => ({
+          role: message.role,
+          content: message.text ?? '',
+          ...(message.toolName ? { tool_name: message.toolName } : {}),
+          ...(message.toolCalls
+            ? {
+                tool_calls: message.toolCalls.map((toolCall) => ({
+                  id: toolCall.id,
+                  function: { name: toolCall.name, arguments: toolCall.arguments }
+                }))
+              }
+            : {})
+        })),
+        tools: tools.map((tool) => ({
+          type: 'function',
+          function: {
+            name: tool.name,
+            description: tool.description,
+            parameters: tool.parameters
+          }
+        })),
+        stream: true
+      },
+      signal
+    )
 
     for await (const item of this.readNdjson(response)) {
       if (item.message?.content) yield { type: 'text', text: item.message.content }
@@ -272,6 +283,7 @@ export class OllamaAdapter implements GatewayProvider {
         ...(signal ? { signal } : {})
       })
     } catch {
+      if (signal?.aborted) throw signal.reason
       throw new GatewayProviderError(
         'ollama_unavailable',
         true,

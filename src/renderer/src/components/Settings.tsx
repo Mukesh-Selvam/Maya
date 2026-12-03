@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
 import type { PolicyState } from '../../../shared/policy'
-import type { Settings as SettingsData } from '../../../shared/settings'
+import { HOTKEY_ACCELERATORS, type Settings as SettingsData } from '../../../shared/settings'
 import type { SystemDiagnostics } from '../../../shared/system'
+import type { VoiceState } from '../../../shared/voice'
 import ApprovalCard from './ApprovalCard'
 
 function errorMessage(error: unknown): string {
@@ -10,6 +11,10 @@ function errorMessage(error: unknown): string {
 
 function Settings(): React.JSX.Element {
   const [settings, setSettings] = useState<SettingsData | null>(null)
+  const [voiceState, setVoiceState] = useState<VoiceState | null>(null)
+  const [voiceDevices, setVoiceDevices] = useState<Array<{ id: string; name: string }>>([])
+  const [voiceMessage, setVoiceMessage] = useState('')
+  const [voiceCaption, setVoiceCaption] = useState('')
   const [isSaving, setIsSaving] = useState(false)
   const [isVerifying, setIsVerifying] = useState(false)
   const [isRunningDiagnostics, setIsRunningDiagnostics] = useState(false)
@@ -63,7 +68,42 @@ function Settings(): React.JSX.Element {
     }
   }, [])
 
-  const saveSettings = async (startWithWindows: boolean): Promise<void> => {
+  useEffect(() => {
+    let isMounted = true
+    let receivedUpdate = false
+    const unsubscribe = window.maya.voice.onStateChanged((state) => {
+      receivedUpdate = true
+      if (isMounted) setVoiceState(state)
+    })
+    const unsubscribeCaption = window.maya.voice.onCaption((caption) => {
+      if (isMounted) setVoiceCaption(caption)
+    })
+
+    window.maya.voice
+      .getState()
+      .then((state) => {
+        if (isMounted && !receivedUpdate) setVoiceState(state)
+      })
+      .catch((stateError: unknown) => {
+        if (isMounted) setVoiceMessage(errorMessage(stateError))
+      })
+    window.maya.voice
+      .listDevices()
+      .then((devices) => {
+        if (isMounted) setVoiceDevices(devices)
+      })
+      .catch((deviceError: unknown) => {
+        if (isMounted) setVoiceMessage(errorMessage(deviceError))
+      })
+
+    return () => {
+      isMounted = false
+      unsubscribe()
+      unsubscribeCaption()
+    }
+  }, [])
+
+  const saveSettings = async (updates: Partial<SettingsData>): Promise<void> => {
     if (!settings) return
 
     setIsSaving(true)
@@ -71,13 +111,46 @@ function Settings(): React.JSX.Element {
     try {
       const savedSettings = await window.maya.settings.save({
         ...settings,
-        startWithWindows
+        ...updates
       })
       setSettings(savedSettings)
     } catch (saveError: unknown) {
       setError(errorMessage(saveError))
     } finally {
       setIsSaving(false)
+    }
+  }
+
+  const setMicrophoneMuted = async (muted: boolean): Promise<void> => {
+    setVoiceMessage('')
+    try {
+      setVoiceState(await window.maya.voice.setMuted(muted))
+    } catch (muteError: unknown) {
+      setVoiceMessage(errorMessage(muteError))
+      try {
+        setVoiceState(await window.maya.voice.getState())
+      } catch (stateError: unknown) {
+        setVoiceMessage(errorMessage(stateError))
+      }
+    }
+  }
+
+  const stopVoiceInteraction = async (): Promise<void> => {
+    setVoiceMessage('')
+    try {
+      await window.maya.voice.stopInteraction()
+    } catch (stopError: unknown) {
+      setVoiceMessage(errorMessage(stopError))
+    }
+  }
+
+  const stopEverything = async (): Promise<void> => {
+    setVoiceMessage('')
+    try {
+      await window.maya.voice.stopEverything()
+      setPolicyState(await window.maya.policy.getState())
+    } catch (stopError: unknown) {
+      setVoiceMessage(errorMessage(stopError))
     }
   }
 
@@ -180,10 +253,140 @@ function Settings(): React.JSX.Element {
             checked={settings?.startWithWindows ?? false}
             disabled={settings === null || isSaving}
             onChange={(event) => {
-              void saveSettings(event.currentTarget.checked)
+              void saveSettings({ startWithWindows: event.currentTarget.checked })
             }}
           />
         </label>
+      </section>
+
+      <section className="settings-section" aria-labelledby="voice-heading">
+        <div className="section-heading">
+          <div>
+            <p className="eyebrow">VOICE</p>
+            <h2 id="voice-heading">Microphone and hotkeys</h2>
+          </div>
+          <button
+            type="button"
+            className={voiceState?.muted ? 'primary-button' : 'danger-button'}
+            disabled={voiceState === null}
+            aria-pressed={voiceState ? !voiceState.muted : false}
+            onClick={() => void setMicrophoneMuted(!voiceState?.muted)}
+          >
+            {voiceState?.muted ? 'Unmute microphone' : 'Mute microphone'}
+          </button>
+        </div>
+        <p className="setting-description" aria-live="polite">
+          {voiceState?.status === 'listening'
+            ? 'Microphone active. Audio stays in the local capture helper; speech recognition is not enabled yet.'
+            : voiceState?.status === 'starting'
+              ? 'Starting the local microphone helper…'
+              : voiceState?.status === 'restarting'
+                ? 'Restarting the local microphone helper…'
+                : voiceState?.status === 'failed'
+                  ? `Microphone unavailable: ${voiceState.message ?? 'helper failed'}`
+                  : 'Microphone muted. No audio is being captured.'}
+        </p>
+        <label className="setting-row">
+          <span>
+            <span className="setting-title">Input device</span>
+            <span className="setting-description">
+              Windows microphone privacy permission must allow Maya to capture audio.
+            </span>
+          </span>
+          <select
+            aria-label="Microphone input device"
+            value={settings?.microphoneDeviceId ?? ''}
+            disabled={settings === null || isSaving}
+            onChange={(event) => {
+              const value = event.currentTarget.value
+              const device = voiceDevices.find((candidate) => candidate.id === value)
+              if (!value) {
+                void saveSettings({ microphoneDeviceId: null })
+              } else if (device) {
+                void saveSettings({ microphoneDeviceId: device.id })
+              }
+            }}
+          >
+            <option value="">Windows default microphone</option>
+            {voiceDevices.map((device) => (
+              <option key={device.id} value={device.id}>
+                {device.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="setting-row">
+          <span>
+            <span className="setting-title">Kill-switch hotkey</span>
+            <span className="setting-description">
+              Stops actions. It remains separate from microphone mute.
+            </span>
+          </span>
+          <select
+            aria-label="Kill-switch hotkey"
+            value={settings?.killSwitchHotkey ?? 'Alt+M'}
+            disabled={settings === null || isSaving}
+            onChange={(event) => {
+              const hotkey = HOTKEY_ACCELERATORS.find(
+                (candidate) => candidate === event.currentTarget.value
+              )
+              if (hotkey) void saveSettings({ killSwitchHotkey: hotkey })
+            }}
+          >
+            {HOTKEY_ACCELERATORS.map((hotkey) => (
+              <option key={hotkey} value={hotkey}>
+                {hotkey}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="setting-row">
+          <span>
+            <span className="setting-title">Microphone mute hotkey</span>
+            <span className="setting-description">
+              Hotkeys avoid Ctrl+Alt combinations that can be produced by AltGr.
+            </span>
+          </span>
+          <select
+            aria-label="Microphone mute hotkey"
+            value={settings?.muteHotkey ?? 'Alt+Shift+M'}
+            disabled={settings === null || isSaving}
+            onChange={(event) => {
+              const hotkey = HOTKEY_ACCELERATORS.find(
+                (candidate) => candidate === event.currentTarget.value
+              )
+              if (hotkey) void saveSettings({ muteHotkey: hotkey })
+            }}
+          >
+            {HOTKEY_ACCELERATORS.map((hotkey) => (
+              <option key={hotkey} value={hotkey}>
+                {hotkey}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className="brain-plan-actions">
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() => void stopVoiceInteraction()}
+          >
+            Stop voice interaction
+          </button>
+          <button type="button" className="danger-button" onClick={() => void stopEverything()}>
+            Stop everything
+          </button>
+        </div>
+        <p className="setting-description">
+          “Stop voice interaction” cancels only voice-originated work and speech. “Stop everything”
+          engages the kill switch; the hotkey does the same. Neither is voice-only authorization.
+        </p>
+        <p className="setting-description" aria-live="polite">
+          {voiceCaption ? `Maya says: ${voiceCaption}` : 'Captions for Maya’s speech appear here.'}
+        </p>
+        <p className="error-message" role="alert">
+          {voiceMessage}
+        </p>
       </section>
 
       <section className="settings-section" aria-labelledby="policy-heading">
@@ -206,7 +409,7 @@ function Settings(): React.JSX.Element {
         <p className="setting-description policy-status" aria-live="polite">
           {policyState?.killSwitchEnabled
             ? 'The kill switch is engaged. Maya will not execute actions.'
-            : 'Alt+M engages the kill switch. Re-enable actions here.'}
+            : `${settings?.killSwitchHotkey ?? 'Alt+M'} engages the kill switch. Re-enable actions here.`}
         </p>
         <button
           className="secondary-button demo-button"

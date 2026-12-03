@@ -103,7 +103,7 @@ export class GatewayService {
   async streamChat(
     rawRequest: unknown,
     emit: (event: GatewayStreamEvent) => void,
-    options: { allowTools?: boolean } = {}
+    options: { allowTools?: boolean; signal?: AbortSignal } = {}
   ): Promise<void> {
     const request = GatewayChatRequestSchema.parse(rawRequest)
     try {
@@ -118,7 +118,8 @@ export class GatewayService {
             await this.pipeline.run(
               { ...request, keyId: validated.keyId, prompt: validated.prompt },
               emit,
-              options.allowTools === false ? undefined : this.toolOptions(request.taskId, 'gemini')
+              options.allowTools === false ? undefined : this.toolOptions(request.taskId, 'gemini'),
+              options.signal
             )
           }
         })
@@ -133,14 +134,16 @@ export class GatewayService {
             await this.pipeline.run(
               { ...request, prompt: validated.prompt },
               emit,
-              options.allowTools === false ? undefined : this.toolOptions(request.taskId, 'ollama')
+              options.allowTools === false ? undefined : this.toolOptions(request.taskId, 'ollama'),
+              options.signal
             )
           }
         })
       }
 
-      emit({ requestId: request.requestId, type: 'done' })
+      if (!options.signal?.aborted) emit({ requestId: request.requestId, type: 'done' })
     } catch (error) {
+      if (options.signal?.aborted) return
       const code =
         error instanceof PolicyDeniedError
           ? error.reason

@@ -103,9 +103,11 @@ export class GatewayPipeline {
   async run(
     rawRequest: GatewayChatRequest,
     emit: (event: GatewayStreamEvent) => void,
-    toolOptions?: GatewayToolOptions
+    toolOptions?: GatewayToolOptions,
+    signal?: AbortSignal
   ): Promise<void> {
     const request = GatewayChatRequestSchema.parse(rawRequest)
+    if (signal?.aborted) throw signal.reason
     let keyId: string | null = null
     let reservationId: string | null = null
 
@@ -187,6 +189,7 @@ export class GatewayPipeline {
         let providerEmittedText = false
 
         for (let attempt = 1; attempt <= this.maxAttempts; attempt += 1) {
+          if (signal?.aborted) throw signal.reason
           const startedAt = this.now()
           let result: { text: string; usage: GatewayUsage }
           try {
@@ -202,10 +205,14 @@ export class GatewayPipeline {
               },
               () => {
                 providerEmittedText = true
-              }
+              },
+              signal
             )
           } catch (error) {
-            lastError = this.toProviderError(error)
+            const cancelled = signal?.aborted === true
+            lastError = cancelled
+              ? new GatewayProviderError('cancelled', false, 'The request was cancelled.')
+              : this.toProviderError(error)
             this.recordRequest({
               provider: provider.id,
               model: provider.model,
@@ -218,6 +225,7 @@ export class GatewayPipeline {
               status: 'failed',
               errorCode: lastError.code
             })
+            if (cancelled) throw signal?.reason ?? error
 
             if (lastError.code === 'invalid_key' && keyId) {
               this.vault.setHealth(keyId, 'invalid', false)
@@ -230,6 +238,7 @@ export class GatewayPipeline {
                 providerEmittedText = false
               }
               await this.sleep(200 * 2 ** (attempt - 1))
+              if (signal?.aborted) throw signal.reason
               continue
             }
             break
@@ -285,7 +294,8 @@ export class GatewayPipeline {
     emit: (event: GatewayStreamEvent) => void,
     toolOptions: GatewayToolOptions | undefined,
     onToolCall: () => void,
-    onText: () => void
+    onText: () => void,
+    signal?: AbortSignal
   ): Promise<{ text: string; usage: GatewayUsage }> {
     if (toolOptions) {
       if (!provider.streamToolChat) {
@@ -312,8 +322,9 @@ export class GatewayPipeline {
         const assistantToolCalls: NonNullable<GatewayConversationMessage['toolCalls']> = []
         const textParts: string[] = []
         let usage: GatewayUsage | undefined
-        const iterator = provider.streamToolChat(messages, secret, toolOptions.tools)
+        const iterator = provider.streamToolChat(messages, secret, toolOptions.tools, signal)
         while (true) {
+          if (signal?.aborted) throw signal.reason
           const item = await iterator.next()
           if (item.done) {
             usage = item.value
@@ -387,9 +398,10 @@ export class GatewayPipeline {
       )
     }
 
-    const iterator = provider.streamChat(prompt, secret)
+    const iterator = provider.streamChat(prompt, secret, signal)
     let text = ''
     while (true) {
+      if (signal?.aborted) throw signal.reason
       const item = await iterator.next()
       if (item.done) return { text, usage: item.value }
       text += item.value

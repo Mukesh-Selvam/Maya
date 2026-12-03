@@ -23,10 +23,12 @@ import {
 interface StoredPlan {
   plan: BrainPlan
   originalPrompt: string
+  source: BrainRouteInput['source']
 }
 
 interface ActiveRun {
   taskId: string
+  source: BrainRouteInput['source']
   cancelled: boolean
 }
 
@@ -35,6 +37,9 @@ type BrainChatGateway = Pick<GatewayService, 'streamChat'>
 export class BrainService {
   private readonly plans = new Map<string, StoredPlan>()
   private readonly activeRuns = new Map<string, ActiveRun>()
+  private readonly activeVoiceRoutes = new Set<string>()
+  private readonly cancelledVoiceRoutes = new Set<string>()
+  private readonly activeVoiceChats = new Map<string, AbortController>()
   readonly quarantine: ContentQuarantine
 
   constructor(
@@ -55,18 +60,46 @@ export class BrainService {
 
   async route(rawInput: unknown): Promise<BrainRouteResult> {
     const input = BrainRouteInputSchema.parse(rawInput)
-    const result = await this.router.route({ ...input, taskId: this.createTaskId() })
-    if (result.intent === 'tool' || result.intent === 'plan') {
-      this.plans.set(result.plan.id, {
-        plan: result.plan,
-        originalPrompt: separateUntrustedPrompt(input.prompt).originalRequest
-      })
+    if (input.source === 'voice') this.activeVoiceRoutes.add(input.requestId)
+    try {
+      const result = await this.router.route({ ...input, taskId: this.createTaskId() })
+      if (input.source === 'voice' && this.cancelledVoiceRoutes.has(input.requestId)) {
+        return { intent: 'cancelled' }
+      }
+      if (result.intent === 'tool' || result.intent === 'plan') {
+        this.plans.set(result.plan.id, {
+          plan: result.plan,
+          originalPrompt: separateUntrustedPrompt(input.prompt).originalRequest,
+          source: input.source
+        })
+      }
+      return result
+    } finally {
+      this.activeVoiceRoutes.delete(input.requestId)
+      this.cancelledVoiceRoutes.delete(input.requestId)
     }
-    return result
   }
 
   async chat(rawInput: unknown, emit: (event: BrainProgressEvent) => void): Promise<void> {
     const input: BrainRouteInput = BrainRouteInputSchema.parse(rawInput)
+    if (input.source !== 'voice') return this.chatInput(input, emit)
+    if (this.activeVoiceChats.has(input.requestId)) {
+      throw new Error('This voice interaction is already running.')
+    }
+    const controller = new AbortController()
+    this.activeVoiceChats.set(input.requestId, controller)
+    try {
+      await this.chatInput(input, emit, controller.signal)
+    } finally {
+      this.activeVoiceChats.delete(input.requestId)
+    }
+  }
+
+  private async chatInput(
+    input: BrainRouteInput,
+    emit: (event: BrainProgressEvent) => void,
+    signal?: AbortSignal
+  ): Promise<void> {
     const taskId = this.createTaskId()
     const request = separateUntrustedPrompt(input.prompt)
     let quarantinedContext: QuarantinedContent[]
@@ -84,6 +117,10 @@ export class BrainService {
       quarantinedContext =
         untrustedContext.length > 0 ? await this.quarantine.summarizeMany(untrustedContext) : []
     } catch (error) {
+      if (signal?.aborted) {
+        emit(BrainProgressEventSchema.parse({ type: 'chat-cancelled', requestId: input.requestId }))
+        return
+      }
       emit(
         BrainProgressEventSchema.parse({
           type: 'chat-error',
@@ -94,6 +131,10 @@ export class BrainService {
               : 'External context could not be safely summarized; no chat request was sent.'
         })
       )
+      return
+    }
+    if (signal?.aborted) {
+      emit(BrainProgressEventSchema.parse({ type: 'chat-cancelled', requestId: input.requestId }))
       return
     }
 
@@ -110,8 +151,9 @@ export class BrainService {
     let response = ''
     let failed = false
     await this.gateway.streamChat(
-      { ...input, taskId, provider: 'ollama', prompt },
+      { requestId: input.requestId, taskId, provider: 'ollama', prompt },
       (gatewayEvent) => {
+        if (signal?.aborted) return
         if (gatewayEvent.type === 'delta') {
           response += gatewayEvent.text
           emit(
@@ -140,8 +182,12 @@ export class BrainService {
           )
         }
       },
-      { allowTools: false }
+      { allowTools: false, ...(signal ? { signal } : {}) }
     )
+    if (signal?.aborted) {
+      emit(BrainProgressEventSchema.parse({ type: 'chat-cancelled', requestId: input.requestId }))
+      return
+    }
     if (failed) return
 
     try {
@@ -172,7 +218,11 @@ export class BrainService {
     if (!stored) throw new Error('This plan is no longer available. Ask Maya to create it again.')
     if (this.activeRuns.has(planId)) throw new Error('This plan is already running.')
 
-    const run: ActiveRun = { taskId: stored.plan.taskId, cancelled: false }
+    const run: ActiveRun = {
+      taskId: stored.plan.taskId,
+      source: stored.source,
+      cancelled: false
+    }
     this.plans.delete(planId)
     this.activeRuns.set(planId, run)
 
@@ -252,6 +302,9 @@ export class BrainService {
   }
 
   cancelAllPlans(): void {
+    for (const controller of this.activeVoiceChats.values()) controller.abort()
+    this.activeVoiceChats.clear()
+    for (const requestId of this.activeVoiceRoutes) this.cancelledVoiceRoutes.add(requestId)
     for (const [planId, run] of this.activeRuns) {
       run.cancelled = true
       this.approvals.cancelTask(run.taskId)
@@ -259,6 +312,22 @@ export class BrainService {
       this.activeRuns.delete(planId)
     }
     this.plans.clear()
+  }
+
+  cancelVoiceInteractions(): void {
+    for (const requestId of this.activeVoiceRoutes) this.cancelledVoiceRoutes.add(requestId)
+    for (const controller of this.activeVoiceChats.values()) controller.abort()
+    this.activeVoiceChats.clear()
+    for (const [planId, stored] of this.plans) {
+      if (stored.source === 'voice') this.plans.delete(planId)
+    }
+    for (const [planId, run] of this.activeRuns) {
+      if (run.source !== 'voice') continue
+      run.cancelled = true
+      this.approvals.cancelTask(run.taskId)
+      this.queue.cancelTask(run.taskId)
+      this.activeRuns.delete(planId)
+    }
   }
 
   listMemories(): BrainMemoryEntry[] {

@@ -3,7 +3,8 @@ import { z } from 'zod'
 export const BrainRouteInputSchema = z
   .object({
     requestId: z.string().uuid(),
-    prompt: z.string().trim().min(1).max(19_000)
+    prompt: z.string().trim().min(1).max(19_000),
+    source: z.enum(['typed', 'voice']).default('typed')
   })
   .strict()
 export type BrainRouteInput = z.infer<typeof BrainRouteInputSchema>
@@ -68,6 +69,7 @@ export type BrainPlan = z.infer<typeof BrainPlanSchema>
 
 export const BrainRouteResultSchema = z.discriminatedUnion('intent', [
   z.object({ intent: z.literal('chat') }).strict(),
+  z.object({ intent: z.literal('cancelled') }).strict(),
   z
     .object({
       intent: z.literal('clarification'),
@@ -103,6 +105,7 @@ export const BrainProgressEventSchema = z.discriminatedUnion('type', [
     })
     .strict(),
   z.object({ type: z.literal('chat-done'), requestId: z.string().uuid() }).strict(),
+  z.object({ type: z.literal('chat-cancelled'), requestId: z.string().uuid() }).strict(),
   z.object({ type: z.literal('chat-reset'), requestId: z.string().uuid() }).strict(),
   z
     .object({

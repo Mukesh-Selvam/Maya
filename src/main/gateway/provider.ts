@@ -25,11 +25,16 @@ export interface GatewayProvider {
   readonly id: 'gemini' | 'ollama'
   readonly model: string
   validate(secret?: string): Promise<void>
-  streamChat(prompt: string, secret?: string): AsyncGenerator<string, GatewayUsage, void>
+  streamChat(
+    prompt: string,
+    secret?: string,
+    signal?: AbortSignal
+  ): AsyncGenerator<string, GatewayUsage, void>
   streamToolChat?(
     messages: GatewayConversationMessage[],
     secret: string | undefined,
-    tools: GatewayToolDefinition[]
+    tools: GatewayToolDefinition[],
+    signal?: AbortSignal
   ): AsyncGenerator<GatewayProviderChunk, GatewayUsage, void>
 }
 

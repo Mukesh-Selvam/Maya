@@ -512,49 +512,69 @@ export class LocalStore {
     this.database = database
   }
 
-  initializeSettings(defaults: Settings): Settings {
+  initializeSettings(
+    defaults: Pick<Settings, 'startWithWindows'> & Partial<Omit<Settings, 'startWithWindows'>>
+  ): Settings {
     const settings = SettingsSchema.parse(defaults)
-    this.database
-      .prepare('INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)')
-      .run('startWithWindows', JSON.stringify(settings.startWithWindows), new Date().toISOString())
-
+    const insertSetting = this.database.prepare(
+      'INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)'
+    )
+    const now = new Date().toISOString()
+    for (const key of [
+      'startWithWindows',
+      'killSwitchHotkey',
+      'muteHotkey',
+      'microphoneDeviceId'
+    ] as const) {
+      insertSetting.run(key, JSON.stringify(settings[key]), now)
+    }
     return this.getSettings()
   }
 
   getSettings(): Settings {
-    const row = this.database
-      .prepare('SELECT value_json FROM settings WHERE key = ?')
-      .get('startWithWindows') as SettingRow | undefined
-    const startWithWindows: unknown = row ? JSON.parse(row.value_json) : false
-
-    return SettingsSchema.parse({ startWithWindows })
+    const getValue = (key: string): unknown => {
+      const row = this.database
+        .prepare('SELECT value_json FROM settings WHERE key = ?')
+        .get(key) as SettingRow | undefined
+      return row ? JSON.parse(row.value_json) : undefined
+    }
+    return SettingsSchema.parse({
+      startWithWindows: getValue('startWithWindows') ?? false,
+      killSwitchHotkey: getValue('killSwitchHotkey'),
+      muteHotkey: getValue('muteHotkey'),
+      microphoneDeviceId: getValue('microphoneDeviceId') ?? null
+    })
   }
 
   saveSettings(settings: Settings): Settings {
     const validatedSettings = SettingsSchema.parse(settings)
     const currentSettings = this.getSettings()
-
-    if (currentSettings.startWithWindows === validatedSettings.startWithWindows) {
-      return currentSettings
-    }
+    const settingKeys = [
+      'startWithWindows',
+      'killSwitchHotkey',
+      'muteHotkey',
+      'microphoneDeviceId'
+    ] as const
+    const changedKeys = settingKeys.filter((key) => currentSettings[key] !== validatedSettings[key])
+    if (changedKeys.length === 0) return currentSettings
 
     const save = this.database.transaction(() => {
-      this.database
-        .prepare(
-          `INSERT INTO settings (key, value_json, updated_at)
-           VALUES (?, ?, ?)
-           ON CONFLICT(key) DO UPDATE SET
-             value_json = excluded.value_json,
-             updated_at = excluded.updated_at`
-        )
-        .run(
-          'startWithWindows',
-          JSON.stringify(validatedSettings.startWithWindows),
-          new Date().toISOString()
-        )
-      appendAuditEntry(this.database, 'settings.updated', {
-        startWithWindows: validatedSettings.startWithWindows
-      })
+      const updateSetting = this.database.prepare(
+        `INSERT INTO settings (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value_json = excluded.value_json,
+           updated_at = excluded.updated_at`
+      )
+      const now = new Date().toISOString()
+      for (const key of changedKeys) {
+        updateSetting.run(key, JSON.stringify(validatedSettings[key]), now)
+      }
+      appendAuditEntry(
+        this.database,
+        'settings.updated',
+        Object.fromEntries(changedKeys.map((key) => [key, validatedSettings[key]]))
+      )
     })
 
     save()

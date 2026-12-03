@@ -161,10 +161,7 @@ export class IntentRouter {
       originalAllowlist.size === 0 &&
       decision.tools.length > 0 &&
       decision.tools.every((name) => name.startsWith('test__'))
-    if (
-      !customTestAllowlist &&
-      decision.tools.some((name) => !originalAllowlist.has(name))
-    ) {
+    if (!customTestAllowlist && decision.tools.some((name) => !originalAllowlist.has(name))) {
       return this.safePlanResult()
     }
     const selectedTools = availableTools.filter((tool) => selectedNames.has(tool.name))
@@ -233,12 +230,7 @@ export class IntentRouter {
             : originalAllowlist,
       ...(tainted && expectedSteps ? { expectedSteps } : {}),
       maxTier: tainted ? 1 : 3,
-      maxSteps:
-        decision.route === 'single_tool'
-          ? 1
-          : readOnlyIntent
-            ? 3
-            : 5,
+      maxSteps: decision.route === 'single_tool' ? 1 : readOnlyIntent ? 3 : 5,
       tainted,
       readOnlyIntent
     })
@@ -329,7 +321,10 @@ export class IntentRouter {
           if (!constraints.allowedToolNames.has(step.toolName)) {
             throw new Error('The plan used a tool not justified by the original request.')
           }
-          if (isSensitiveReadTool(step.toolName) && !constraints.allowedToolNames.has(step.toolName)) {
+          if (
+            isSensitiveReadTool(step.toolName) &&
+            !constraints.allowedToolNames.has(step.toolName)
+          ) {
             throw new Error('A sensitive read was not named by the original request.')
           }
           const validated = this.tools.validateModelCall(step.toolName, step.parameters)
@@ -860,8 +855,7 @@ function inferRequestedToolNames(text: string): string[] {
     add('system__close_app', /\b(?:close|ask .+ to close)\b/, !/\bclose all\b/i.test(text))
   }
 
-  const percent =
-    /\b\d{1,3}\s*percent\b/i.test(text) || /\b\d{1,3}\s*%\b/.test(text)
+  const percent = /\b\d{1,3}\s*percent\b/i.test(text) || /\b\d{1,3}\s*%\b/.test(text)
   add(
     'system__set_volume',
     /\b(?:set|change|adjust|put|drop|lower|raise|turn|nudge|knock)\b/,

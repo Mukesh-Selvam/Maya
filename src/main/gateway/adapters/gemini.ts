@@ -83,8 +83,17 @@ export class GeminiAdapter implements GatewayProvider {
     }
   }
 
-  async *streamChat(prompt: string, secret?: string): AsyncGenerator<string, GatewayUsage, void> {
-    const response = await this.requestSse([{ role: 'user', parts: [{ text: prompt }] }], secret)
+  async *streamChat(
+    prompt: string,
+    secret?: string,
+    signal?: AbortSignal
+  ): AsyncGenerator<string, GatewayUsage, void> {
+    const response = await this.requestSse(
+      [{ role: 'user', parts: [{ text: prompt }] }],
+      secret,
+      undefined,
+      signal
+    )
     const reader = response.body?.getReader()
     if (!reader)
       throw new GatewayProviderError('invalid_response', true, 'Gemini returned no body.')
@@ -120,7 +129,8 @@ export class GeminiAdapter implements GatewayProvider {
   async *streamToolChat(
     messages: GatewayConversationMessage[],
     secret: string | undefined,
-    tools: GatewayToolDefinition[]
+    tools: GatewayToolDefinition[],
+    signal?: AbortSignal
   ): AsyncGenerator<GatewayProviderChunk, GatewayUsage, void> {
     const contents = messages.map((message) => {
       if (message.role === 'tool') {
@@ -156,7 +166,8 @@ export class GeminiAdapter implements GatewayProvider {
         functionDeclarations: [
           { name: tool.name, description: tool.description, parameters: tool.parameters }
         ]
-      }))
+      })),
+      signal
     )
     const reader = response.body?.getReader()
     if (!reader)
@@ -200,7 +211,8 @@ export class GeminiAdapter implements GatewayProvider {
   private async requestSse(
     contents: unknown[],
     secret: string | undefined,
-    tools?: unknown[]
+    tools?: unknown[],
+    signal?: AbortSignal
   ): Promise<Response> {
     if (!secret) throw new GatewayProviderError('invalid_key', false, 'An API key is required.')
     let response: Response
@@ -217,10 +229,12 @@ export class GeminiAdapter implements GatewayProvider {
             contents,
             ...(tools ? { tools } : {}),
             generationConfig: { maxOutputTokens: 512 }
-          })
+          }),
+          ...(signal ? { signal } : {})
         }
       )
     } catch {
+      if (signal?.aborted) throw signal.reason
       throw new GatewayProviderError('network_error', true, 'Could not reach the Gemini API.')
     }
     if (!response.ok) throw providerHttpError(response.status)

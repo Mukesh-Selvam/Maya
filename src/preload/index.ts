@@ -54,6 +54,12 @@ import {
   BrainRunInputSchema,
   type BrainProgressEvent
 } from '../shared/brain'
+import {
+  VoiceCaptionSchema,
+  VoiceDeviceListSchema,
+  VoiceStateSchema,
+  VoiceTranscriptSchema
+} from '../shared/voice'
 
 function streamBrain(
   channel: 'brain:chat' | 'brain:run-plan',
@@ -76,8 +82,13 @@ function streamBrain(
         const event = BrainProgressEventSchema.parse(rawEvent)
         if (!matches(event)) return
         onEvent(event)
-        if (event.type === 'chat-done' || event.type === 'run-completed') finish()
-        else if (event.type === 'chat-error' || event.type === 'run-failed') {
+        if (
+          event.type === 'chat-done' ||
+          event.type === 'chat-cancelled' ||
+          event.type === 'run-completed'
+        ) {
+          finish()
+        } else if (event.type === 'chat-error' || event.type === 'run-failed') {
           finish(new Error(event.message))
         } else if (event.type === 'run-cancelled') finish()
       } catch (error) {
@@ -375,6 +386,50 @@ const mayaApi: MayaApi = {
       }
       ipcRenderer.on('code-agent:output', listener)
       return () => ipcRenderer.removeListener('code-agent:output', listener)
+    }
+  },
+  voice: {
+    getState: async () => {
+      const result: unknown = await ipcRenderer.invoke('voice:get-state')
+      return VoiceStateSchema.parse(result)
+    },
+    listDevices: async () => {
+      const result: unknown = await ipcRenderer.invoke('voice:list-devices')
+      return VoiceDeviceListSchema.parse(result)
+    },
+    setMuted: async (muted) => {
+      const validatedMuted = z.boolean().parse(muted)
+      const result: unknown = await ipcRenderer.invoke('voice:set-muted', validatedMuted)
+      return VoiceStateSchema.parse(result)
+    },
+    stopInteraction: async () => {
+      const result: unknown = await ipcRenderer.invoke('voice:stop-interaction')
+      z.undefined().parse(result)
+    },
+    stopEverything: async () => {
+      const result: unknown = await ipcRenderer.invoke('voice:stop-everything')
+      z.undefined().parse(result)
+    },
+    onStateChanged: (callback) => {
+      const listener = (_event: IpcRendererEvent, rawState: unknown): void => {
+        callback(VoiceStateSchema.parse(rawState))
+      }
+      ipcRenderer.on('voice:state-changed', listener)
+      return () => ipcRenderer.removeListener('voice:state-changed', listener)
+    },
+    onTranscript: (callback) => {
+      const listener = (_event: IpcRendererEvent, rawTranscript: unknown): void => {
+        callback(VoiceTranscriptSchema.parse(rawTranscript))
+      }
+      ipcRenderer.on('voice:transcript', listener)
+      return () => ipcRenderer.removeListener('voice:transcript', listener)
+    },
+    onCaption: (callback) => {
+      const listener = (_event: IpcRendererEvent, rawCaption: unknown): void => {
+        callback(VoiceCaptionSchema.parse(rawCaption))
+      }
+      ipcRenderer.on('voice:caption', listener)
+      return () => ipcRenderer.removeListener('voice:caption', listener)
     }
   }
 }

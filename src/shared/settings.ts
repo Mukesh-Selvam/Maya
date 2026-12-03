@@ -5,10 +5,38 @@ import type { ToolApi } from './tools'
 import type { SystemApi } from './system'
 import type { BrainApi } from './brain'
 import type { CodeAgentApi } from './code-agent'
+import type { VoiceApi } from './voice'
 
+export const HOTKEY_ACCELERATORS = [
+  'Alt+M',
+  'Alt+Shift+M',
+  'Alt+Shift+V',
+  'F9',
+  'F10',
+  'F11',
+  'F12',
+  'Shift+F9',
+  'Shift+F10',
+  'Shift+F11',
+  'Shift+F12'
+] as const
+
+const HotkeyAcceleratorSchema = z.enum(HOTKEY_ACCELERATORS)
 export const SettingsSchema = z
   .object({
-    startWithWindows: z.boolean()
+    startWithWindows: z.boolean(),
+    killSwitchHotkey: HotkeyAcceleratorSchema.default('Alt+M'),
+    muteHotkey: HotkeyAcceleratorSchema.default('Alt+Shift+M'),
+    microphoneDeviceId: z.string().trim().min(1).max(2_048).nullable().default(null)
+  })
+  .superRefine((settings, context) => {
+    if (settings.killSwitchHotkey === settings.muteHotkey) {
+      context.addIssue({
+        code: 'custom',
+        path: ['muteHotkey'],
+        message: 'Mute and kill-switch hotkeys must be different.'
+      })
+    }
   })
   .strict()
 
@@ -38,4 +66,5 @@ export interface MayaApi {
   system: SystemApi
   brain: BrainApi
   codeAgent: CodeAgentApi
+  voice: VoiceApi
 }

@@ -22,13 +22,18 @@ describe('LocalStore', () => {
   it('persists settings and verifies the audit chain after reopening', () => {
     const store = new LocalStore(databasePath)
     store.initializeSettings({ startWithWindows: false })
-    store.saveSettings({ startWithWindows: true })
-    store.saveSettings({ startWithWindows: false })
-    store.saveSettings({ startWithWindows: true })
+    store.saveSettings({ ...store.getSettings(), startWithWindows: true })
+    store.saveSettings({ ...store.getSettings(), startWithWindows: false })
+    store.saveSettings({ ...store.getSettings(), startWithWindows: true })
     store.close()
 
     const reopenedStore = new LocalStore(databasePath)
-    expect(reopenedStore.getSettings()).toEqual({ startWithWindows: true })
+    expect(reopenedStore.getSettings()).toEqual({
+      startWithWindows: true,
+      killSwitchHotkey: 'Alt+M',
+      muteHotkey: 'Alt+Shift+M',
+      microphoneDeviceId: null
+    })
     expect(reopenedStore.verifyAuditLog()).toEqual({
       valid: true,
       entries: 3,
