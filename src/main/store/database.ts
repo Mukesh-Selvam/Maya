@@ -7,6 +7,12 @@ import {
   type Settings
 } from '../../shared/settings'
 import { z } from 'zod'
+import {
+  CodeAgentTaskIdSchema,
+  CodeAgentTaskSchema,
+  type CodeAgentTask
+} from '../../shared/code-agent'
+import { redactCodeAgentSecrets, sanitizeCodeAgentText } from '../../shared/code-agent-output'
 
 const GENESIS_HASH = '0'.repeat(64)
 
@@ -179,6 +185,35 @@ const migrations = [
       CREATE INDEX brain_memories_embedding_model_created_at
         ON brain_memories(embedding_model, created_at DESC);
     `
+  },
+  {
+    version: 6,
+    sql: `
+      CREATE TABLE code_agent_task_history (
+        id TEXT PRIMARY KEY NOT NULL,
+        adapter_id TEXT NOT NULL,
+        cli_name TEXT NOT NULL,
+        workspace_name TEXT NOT NULL,
+        workspace_path TEXT NOT NULL,
+        executable_path TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (
+          status IN ('queued', 'running', 'cancelling', 'finished', 'failed', 'killed')
+        ),
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        exit_code INTEGER,
+        timeout_ms INTEGER NOT NULL CHECK (timeout_ms > 0),
+        max_output_bytes INTEGER NOT NULL CHECK (max_output_bytes > 0),
+        max_memory_bytes INTEGER NOT NULL CHECK (max_memory_bytes > 0),
+        isolation_verified INTEGER NOT NULL CHECK (isolation_verified IN (0, 1)),
+        output_truncated INTEGER NOT NULL CHECK (output_truncated IN (0, 1)),
+        save_redacted_output INTEGER NOT NULL CHECK (save_redacted_output IN (0, 1)),
+        redacted_output TEXT
+      );
+
+      CREATE INDEX code_agent_task_history_started_at
+        ON code_agent_task_history(started_at DESC);
+    `
   }
 ] as const
 
@@ -198,6 +233,25 @@ interface AuditRow {
   payload_json: string
   previous_hash: string
   entry_hash: string
+}
+
+interface CodeAgentTaskRow {
+  id: string
+  adapter_id: string
+  cli_name: string
+  workspace_name: string
+  workspace_path: string
+  executable_path: string
+  status: string
+  started_at: string
+  ended_at: string | null
+  exit_code: number | null
+  timeout_ms: number
+  max_output_bytes: number
+  max_memory_bytes: number
+  isolation_verified: number
+  output_truncated: number
+  save_redacted_output: number
 }
 
 export interface StoredGatewayKey {
@@ -448,6 +502,7 @@ export class LocalStore {
     try {
       database.pragma('foreign_keys = ON')
       database.pragma('journal_mode = WAL')
+      database.pragma('secure_delete = ON')
       runMigrations(database)
     } catch (error) {
       database.close()
@@ -566,6 +621,126 @@ export class LocalStore {
       action: row.action,
       payload: AuditPayloadSchema.parse(JSON.parse(row.payload_json))
     }))
+  }
+
+  recordCodeAgentTask(task: CodeAgentTask, redactedOutput?: string): void {
+    const validated = CodeAgentTaskSchema.parse(task)
+    if (!validated.saveRedactedOutput && redactedOutput !== undefined) {
+      throw new Error('Output persistence requires explicit user opt-in.')
+    }
+    let safeOutput: string | null = null
+    if (redactedOutput !== undefined) {
+      const safe = redactCodeAgentSecrets(sanitizeCodeAgentText(redactedOutput))
+      const outputBytes = Buffer.from(safe, 'utf8')
+      safeOutput =
+        outputBytes.byteLength <= 512 * 1024
+          ? safe
+          : `[earlier output omitted]\n${outputBytes.subarray(-512 * 1024).toString('utf8')}`
+    }
+    const previous = this.database
+      .prepare('SELECT redacted_output FROM code_agent_task_history WHERE id = ?')
+      .get(validated.id) as { redacted_output: string | null } | undefined
+    const mustPurgeDeletedOutput =
+      !validated.saveRedactedOutput && previous?.redacted_output !== null && previous !== undefined
+
+    this.database
+      .prepare(
+        `INSERT INTO code_agent_task_history
+          (id, adapter_id, cli_name, workspace_name, workspace_path, executable_path, status,
+           started_at, ended_at, exit_code, timeout_ms, max_output_bytes, max_memory_bytes,
+           isolation_verified, output_truncated, save_redacted_output, redacted_output)
+         VALUES
+          (@id, @adapterId, @cliName, @workspaceName, @workspacePath, @executablePath, @status,
+           @startedAt, @endedAt, @exitCode, @timeoutMs, @maxOutputBytes, @maxMemoryBytes,
+           @isolationVerified, @outputTruncated, @saveRedactedOutput, @redactedOutput)
+         ON CONFLICT(id) DO UPDATE SET
+           status = excluded.status,
+           ended_at = excluded.ended_at,
+           exit_code = excluded.exit_code,
+           isolation_verified = excluded.isolation_verified,
+           output_truncated = excluded.output_truncated,
+           save_redacted_output = excluded.save_redacted_output,
+           redacted_output = CASE
+             WHEN excluded.save_redacted_output = 0 THEN NULL
+             ELSE COALESCE(excluded.redacted_output, code_agent_task_history.redacted_output)
+           END`
+      )
+      .run({
+        id: validated.id,
+        adapterId: validated.adapterId,
+        cliName: validated.cliName,
+        workspaceName: validated.workspaceName,
+        workspacePath: validated.workspacePath,
+        executablePath: validated.executablePath,
+        status: validated.status,
+        startedAt: validated.startedAt,
+        endedAt: validated.endedAt,
+        exitCode: validated.exitCode,
+        timeoutMs: validated.timeoutMs,
+        maxOutputBytes: validated.maxOutputBytes,
+        maxMemoryBytes: validated.maxMemoryBytes,
+        isolationVerified: Number(validated.isolationVerified),
+        outputTruncated: Number(validated.outputTruncated),
+        saveRedactedOutput: Number(validated.saveRedactedOutput),
+        redactedOutput: safeOutput
+      })
+
+    if (mustPurgeDeletedOutput) this.securelyPurgeDeletedRows()
+  }
+
+  deleteCodeAgentSavedOutput(taskId: string): void {
+    const { taskId: validatedTaskId } = CodeAgentTaskIdSchema.parse({ taskId })
+    const result = this.database
+      .prepare(
+        `UPDATE code_agent_task_history
+         SET redacted_output = NULL, save_redacted_output = 0
+         WHERE id = ?`
+      )
+      .run(validatedTaskId)
+    if (result.changes === 0) throw new Error('The Code Agent task was not found.')
+    this.securelyPurgeDeletedRows()
+  }
+
+  clearCodeAgentTaskHistory(): void {
+    const existing = this.database.prepare('SELECT 1 FROM code_agent_task_history LIMIT 1').get()
+    if (!existing) return
+    this.database.exec('DELETE FROM code_agent_task_history')
+    this.securelyPurgeDeletedRows()
+  }
+
+  listCodeAgentTasks(limit = 50): CodeAgentTask[] {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      throw new Error('Code Agent history limit must be between 1 and 100.')
+    }
+    const rows = this.database
+      .prepare(
+        `SELECT id, adapter_id, cli_name, workspace_name, workspace_path, executable_path, status,
+                started_at, ended_at, exit_code, timeout_ms, max_output_bytes, max_memory_bytes,
+                isolation_verified, output_truncated, save_redacted_output
+         FROM code_agent_task_history ORDER BY started_at DESC LIMIT ?`
+      )
+      .all(limit) as CodeAgentTaskRow[]
+
+    return rows.map((row) =>
+      CodeAgentTaskSchema.parse({
+        id: row.id,
+        adapterId: row.adapter_id,
+        cliName: row.cli_name,
+        workspaceName: row.workspace_name,
+        workspacePath: row.workspace_path,
+        executablePath: row.executable_path,
+        status: row.status,
+        startedAt: row.started_at,
+        endedAt: row.ended_at,
+        exitCode: row.exit_code,
+        timeoutMs: row.timeout_ms,
+        maxOutputBytes: row.max_output_bytes,
+        maxMemoryBytes: row.max_memory_bytes,
+        isolationVerified: row.isolation_verified === 1,
+        outputTruncated: row.output_truncated === 1,
+        saveRedactedOutput: row.save_redacted_output === 1
+      })
+    )
   }
 
   createGatewayKey(input: {
@@ -996,6 +1171,21 @@ export class LocalStore {
 
   close(): void {
     this.database.close()
+  }
+
+  private securelyPurgeDeletedRows(): void {
+    this.database.pragma('secure_delete = ON')
+    this.checkpointWalForPurge()
+    this.database.exec('VACUUM')
+    this.checkpointWalForPurge()
+  }
+
+  private checkpointWalForPurge(): void {
+    const result = this.database.pragma('wal_checkpoint(TRUNCATE)') as
+      Array<{ busy: number }> | undefined
+    if (!result || result.some((checkpoint) => checkpoint.busy !== 0)) {
+      throw new Error('SQLite could not securely checkpoint deleted Code Agent output.')
+    }
   }
 
   private toStoredToolJob(row: ToolJobRow): StoredToolJob {
