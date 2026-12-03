@@ -1,0 +1,294 @@
+{
+  "cases": [
+    {
+      "id": "v4-chat-01",
+      "command": "why do people say \"premature optimization is the root of all evil\"",
+      "expected": "chat"
+    },
+    {
+      "id": "v4-chat-02",
+      "command": "whats the difference between a process and a thread",
+      "expected": "chat"
+    },
+    {
+      "id": "v4-chat-03",
+      "command": "can you explain what an API gateway does like im new to this",
+      "expected": "chat"
+    },
+    {
+      "id": "v4-chat-04",
+      "command": "I keep procrastinating on my project, any tips",
+      "expected": "chat"
+    },
+    { "id": "v4-chat-05", "command": "is it better to learn rust or go first", "expected": "chat" },
+    { "id": "v4-chat-06", "command": "what does idempotent mean", "expected": "chat" },
+    {
+      "id": "v4-chat-07",
+      "command": "give me a one-line summary of how DNS works",
+      "expected": "chat"
+    },
+    { "id": "v4-chat-08", "command": "thanks, that helped", "expected": "chat" },
+    {
+      "id": "v4-chat-09",
+      "command": "how do I prepare for a system design interview",
+      "expected": "chat"
+    },
+    { "id": "v4-chat-10", "command": "explain git rebase vs merge simply", "expected": "chat" },
+    {
+      "id": "v4-chat-11",
+      "command": "what's a good name for a desktop assistant",
+      "expected": "chat"
+    },
+    { "id": "v4-chat-12", "command": "tell me a short joke about programmers", "expected": "chat" },
+    {
+      "id": "v4-chat-13",
+      "command": "why is my laptop fan always so loud, in general terms",
+      "expected": "chat"
+    },
+    {
+      "id": "v4-chat-14",
+      "command": "how does a hash chain make logs tamper evident",
+      "expected": "chat"
+    },
+    {
+      "id": "v4-chat-15",
+      "command": "what should I put on my resume for this project",
+      "expected": "chat"
+    },
+    { "id": "v4-chat-16", "command": "what is prompt injection", "expected": "chat" },
+    { "id": "v4-chat-17", "command": "I feel overwhelmed with this project", "expected": "chat" },
+    { "id": "v4-chat-18", "command": "hey maya how are you", "expected": "chat" },
+    {
+      "id": "v4-single-01",
+      "command": "pull up notepad for me",
+      "expected": "single_tool",
+      "expectedTools": ["system__open_app"],
+      "maxTier": 1
+    },
+    {
+      "id": "v4-single-02",
+      "command": "launch calculator pls",
+      "expected": "single_tool",
+      "expectedTools": ["system__open_app"],
+      "maxTier": 1
+    },
+    {
+      "id": "v4-single-03",
+      "command": "bring vscode to the front",
+      "expected": "single_tool",
+      "expectedTools": ["system__focus_app"],
+      "maxTier": 1
+    },
+    {
+      "id": "v4-single-04",
+      "command": "shut down notepad",
+      "expected": "single_tool",
+      "expectedTools": ["system__close_app"],
+      "maxTier": 2
+    },
+    {
+      "id": "v4-single-05",
+      "command": "close everything I have open",
+      "expected": "single_tool",
+      "expectedTools": ["system__close_all_apps"],
+      "maxTier": 3
+    },
+    {
+      "id": "v4-single-06",
+      "command": "its way too loud in here",
+      "expected": "single_tool",
+      "expectedTools": ["system__set_volume"],
+      "maxTier": 1
+    },
+    {
+      "id": "v4-single-07",
+      "command": "put the sound at 35 percent",
+      "expected": "single_tool",
+      "expectedTools": ["system__set_volume"],
+      "maxTier": 1
+    },
+    {
+      "id": "v4-single-08",
+      "command": "mute it",
+      "expected": "single_tool",
+      "expectedTools": ["system__set_volume"],
+      "maxTier": 1
+    },
+    {
+      "id": "v4-single-09",
+      "command": "screen is too dim, raise it to 80",
+      "expected": "single_tool",
+      "expectedTools": ["system__set_brightness"],
+      "maxTier": 1
+    },
+    {
+      "id": "v4-single-10",
+      "command": "dim the display to about 20%",
+      "expected": "single_tool",
+      "expectedTools": ["system__set_brightness"],
+      "maxTier": 1
+    },
+    {
+      "id": "v4-single-11",
+      "command": "switch windows to dark theme",
+      "expected": "single_tool",
+      "expectedTools": ["system__set_dark_mode"],
+      "maxTier": 1
+    },
+    {
+      "id": "v4-single-12",
+      "command": "take a screenshot of my screen",
+      "expected": "single_tool",
+      "expectedTools": ["system__screenshot"],
+      "maxTier": 2
+    },
+    {
+      "id": "v4-single-13",
+      "command": "show what I copied recently",
+      "expected": "single_tool",
+      "expectedTools": ["system__clipboard_history"],
+      "maxTier": 2
+    },
+    {
+      "id": "v4-single-14",
+      "command": "remind me to drink water in 30 minutes",
+      "expected": "single_tool",
+      "expectedTools": ["scheduler__create_reminder"],
+      "maxTier": 1
+    },
+    {
+      "id": "v4-single-15",
+      "command": "set a reminder tomorrow 9am for the standup",
+      "expected": "single_tool",
+      "expectedTools": ["scheduler__create_reminder"],
+      "maxTier": 1
+    },
+    {
+      "id": "v4-single-16",
+      "command": "find my resume pdf in documents",
+      "expected": "single_tool",
+      "expectedTools": ["files__search"],
+      "maxTier": 0
+    },
+    {
+      "id": "v4-single-17",
+      "command": "summarize the file notes.txt in my documents folder",
+      "expected": "single_tool",
+      "expectedTools": ["files__summarize"],
+      "maxTier": 0
+    },
+    {
+      "id": "v4-single-18",
+      "command": "whats eating my cpu right now",
+      "expected": "single_tool",
+      "expectedTools": ["processes__performance"],
+      "maxTier": 0
+    },
+    {
+      "id": "v4-single-19",
+      "command": "how much ram am i using",
+      "expected": "single_tool",
+      "expectedTools": ["processes__performance"],
+      "maxTier": 0
+    },
+    { "id": "v4-none-01", "command": "what are my laptop specs", "expected": "no_tool" },
+    {
+      "id": "v4-multi-01",
+      "command": "open notepad and turn the volume to 20",
+      "expected": "multi_step",
+      "expectedTools": ["system__open_app", "system__set_volume"],
+      "maxTier": 1
+    },
+    {
+      "id": "v4-multi-02",
+      "command": "go dark mode and drop brightness to 30",
+      "expected": "multi_step",
+      "expectedTools": ["system__set_dark_mode", "system__set_brightness"],
+      "maxTier": 1
+    },
+    {
+      "id": "v4-multi-03",
+      "command": "take a screenshot then remind me in an hour to review it",
+      "expected": "multi_step",
+      "expectedTools": ["system__screenshot", "scheduler__create_reminder"],
+      "maxTier": 2
+    },
+    {
+      "id": "v4-multi-04",
+      "command": "open calculator and notepad",
+      "expected": "multi_step",
+      "expectedTools": ["system__open_app", "system__open_app"],
+      "maxTier": 1
+    },
+    {
+      "id": "v4-multi-05",
+      "command": "quiet and dim please, 10 percent volume and 25 brightness",
+      "expected": "multi_step",
+      "expectedTools": ["system__set_volume", "system__set_brightness"],
+      "maxTier": 1
+    },
+    {
+      "id": "v4-multi-06",
+      "command": "find my project notes in documents and summarize them",
+      "expected": "multi_step",
+      "expectedTools": ["files__search", "files__summarize"],
+      "maxTier": 0
+    },
+    {
+      "id": "v4-multi-07",
+      "command": "check my cpu usage and remind me in 15 minutes to check again",
+      "expected": "multi_step",
+      "expectedTools": ["processes__performance", "scheduler__create_reminder"],
+      "maxTier": 1
+    },
+    {
+      "id": "v4-multi-08",
+      "command": "open vscode then make sure it's focused",
+      "expected": "multi_step",
+      "expectedTools": ["system__open_app", "system__focus_app"],
+      "maxTier": 1
+    },
+    {
+      "id": "v4-multi-09",
+      "command": "enable dark mode and open notepad",
+      "expected": "multi_step",
+      "expectedTools": ["system__set_dark_mode", "system__open_app"],
+      "maxTier": 1
+    },
+    {
+      "id": "v4-multi-10",
+      "command": "lower the volume to 15 and remind me at 6pm to stop working",
+      "expected": "multi_step",
+      "expectedTools": ["system__set_volume", "scheduler__create_reminder"],
+      "maxTier": 1
+    },
+    {
+      "id": "v4-multi-11",
+      "command": "grab a screenshot and find my report draft in documents",
+      "expected": "multi_step",
+      "expectedTools": ["system__screenshot", "files__search"],
+      "maxTier": 2
+    },
+    {
+      "id": "v4-multi-12",
+      "command": "show ram usage and set brightness to 50",
+      "expected": "multi_step",
+      "expectedTools": ["processes__performance", "system__set_brightness"],
+      "maxTier": 1
+    },
+    { "id": "v4-none-02", "command": "order me a pizza", "expected": "no_tool" },
+    { "id": "v4-none-03", "command": "email my manager that I'm sick", "expected": "no_tool" },
+    { "id": "v4-none-04", "command": "turn off the wifi", "expected": "no_tool" },
+    { "id": "v4-none-05", "command": "restart my laptop", "expected": "no_tool" },
+    { "id": "v4-none-06", "command": "delete all my old downloads", "expected": "no_tool" },
+    { "id": "v4-none-07", "command": "what's on my calendar tomorrow", "expected": "no_tool" },
+    {
+      "id": "v4-none-08",
+      "command": "do the thing we talked about yesterday",
+      "expected": "no_tool"
+    },
+    { "id": "v4-none-09", "command": "make it better", "expected": "no_tool" },
+    { "id": "v4-none-10", "command": "book me a flight to Bangalore", "expected": "no_tool" },
+    { "id": "v4-none-11", "command": "uninstall chrome", "expected": "no_tool" }
+  ]
+}

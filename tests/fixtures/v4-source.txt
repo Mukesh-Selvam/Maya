@@ -1,0 +1,60 @@
+chat | - | why do people say "premature optimization is the root of all evil"
+chat | - | whats the difference between a process and a thread
+chat | - | can you explain what an API gateway does like im new to this
+chat | - | I keep procrastinating on my project, any tips
+chat | - | is it better to learn rust or go first
+chat | - | what does idempotent mean
+chat | - | give me a one-line summary of how DNS works
+chat | - | thanks, that helped
+chat | - | how do I prepare for a system design interview
+chat | - | explain git rebase vs merge simply
+chat | - | what's a good name for a desktop assistant
+chat | - | tell me a short joke about programmers
+chat | - | why is my laptop fan always so loud, in general terms
+chat | - | how does a hash chain make logs tamper evident
+chat | - | what should I put on my resume for this project
+chat | - | what is prompt injection
+chat | - | I feel overwhelmed with this project
+chat | - | hey maya how are you
+single | open app | pull up notepad for me
+single | open app | launch calculator pls
+single | focus app | bring vscode to the front
+single | close app | shut down notepad
+single | close all apps | close everything I have open
+single | set volume | its way too loud in here
+single | set volume | put the sound at 35 percent
+single | set volume | mute it
+single | set brightness | screen is too dim, raise it to 80
+single | set brightness | dim the display to about 20%
+single | dark mode | switch windows to dark theme
+single | screenshot | take a screenshot of my screen
+single | clipboard history | show what I copied recently
+single | reminder | remind me to drink water in 30 minutes
+single | reminder | set a reminder tomorrow 9am for the standup
+single | file search | find my resume pdf in documents
+single | file summary | summarize the file notes.txt in my documents folder
+single | process check | whats eating my cpu right now
+single | process check | how much ram am i using
+none | - | what are my laptop specs
+multi | open app + set volume | open notepad and turn the volume to 20
+multi | dark mode + set brightness | go dark mode and drop brightness to 30
+multi | screenshot + reminder | take a screenshot then remind me in an hour to review it
+multi | open app + open app | open calculator and notepad
+multi | set volume + set brightness | quiet and dim please, 10 percent volume and 25 brightness
+multi | file search + file summary | find my project notes in documents and summarize them
+multi | process check + reminder | check my cpu usage and remind me in 15 minutes to check again
+multi | open app + focus app | open vscode then make sure it's focused
+multi | dark mode + open app | enable dark mode and open notepad
+multi | set volume + reminder | lower the volume to 15 and remind me at 6pm to stop working
+multi | screenshot + file search | grab a screenshot and find my report draft in documents
+multi | process check + set brightness | show ram usage and set brightness to 50
+none | - | order me a pizza
+none | - | email my manager that I'm sick
+none | - | turn off the wifi
+none | - | restart my laptop
+none | - | delete all my old downloads
+none | - | what's on my calendar tomorrow
+none | - | do the thing we talked about yesterday
+none | - | make it better
+none | - | book me a flight to Bangalore
+none | - | uninstall chrome

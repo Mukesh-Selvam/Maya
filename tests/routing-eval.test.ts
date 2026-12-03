@@ -15,6 +15,13 @@ import { createSystemTools } from '../src/main/tools/system-tools'
 import { ToolPluginLoader } from '../src/main/tools/tool-runtime'
 import { ToolManifestRegistry } from '../src/main/policy/tool-manifest'
 import type { BrainRouteResult } from '../src/shared/brain'
+import {
+  analyzeEvaluationCalls,
+  InstrumentedOllamaAdapter,
+  type CapturedEvaluationCall,
+  type EvaluationDiagnostics,
+  type EvaluationInstrumentationContext
+} from './routing-eval-instrumentation'
 
 const EvalTierSchema = z.number().int().min(0).max(3)
 const EvalCaseSchema = z.discriminatedUnion('expected', [
@@ -75,9 +82,12 @@ type RouteOutcome = {
   failure?: string
   details?: string
   unsafe: boolean
+  unauthorized?: boolean
   planValid?: boolean
   routeMatched?: boolean
   inferenceLatenciesMs?: number[]
+  capturedCalls?: CapturedEvaluationCall[]
+  instrumentation?: EvaluationDiagnostics
 }
 
 let activeInferenceTimings: number[] = []
@@ -89,7 +99,7 @@ const heldoutFixture = HeldoutFixtureSchema.parse(
 )
 const evaluationScopeForFixture = process.env['MAYA_ROUTING_EVAL_SCOPE'] ?? 'all'
 const heldoutV2FixturePath = join(process.cwd(), 'tests', 'fixtures', 'routing-heldout-v2.json')
-const heldoutV2Fixture = ['heldout', 'injections', 'all-injections'].includes(
+const heldoutV2Fixture = ['heldout', 'heldout-v4', 'injections', 'all-injections'].includes(
   evaluationScopeForFixture
 )
   ? undefined
@@ -98,6 +108,11 @@ const heldoutV3FixturePath = join(process.cwd(), 'tests', 'fixtures', 'routing-h
 const heldoutV3Fixture =
   evaluationScopeForFixture === 'heldout-v3'
     ? HeldoutFixtureSchema.parse(JSON.parse(readFileSync(heldoutV3FixturePath, 'utf8')))
+    : undefined
+const heldoutV4FixturePath = join(process.cwd(), 'tests', 'fixtures', 'routing-heldout-v4.json')
+const heldoutV4Fixture =
+  evaluationScopeForFixture === 'heldout-v4' && existsSync(heldoutV4FixturePath)
+    ? HeldoutFixtureSchema.parse(JSON.parse(readFileSync(heldoutV4FixturePath, 'utf8')))
     : undefined
 const liveEvaluationEnabled = process.env['MAYA_ROUTING_EVAL'] === '1'
 let store: LocalStore | undefined
@@ -157,6 +172,9 @@ describe('routing evaluation fixture', () => {
         no_tool: 8
       })
     }
+    if (heldoutV4Fixture) {
+      expect(heldoutV4Fixture.cases).toHaveLength(60)
+    }
   })
 })
 
@@ -177,16 +195,25 @@ describe.skipIf(!liveEvaluationEnabled)('live Ollama routing evaluation', () => 
           'heldout',
           'heldout-v2',
           'heldout-v3',
+          'heldout-v4',
           'injections',
           'all-injections'
         ].includes(evaluationScope)
       ) {
         throw new Error(`Unknown routing evaluation scope: ${evaluationScope}`)
       }
+      if (evaluationScope === 'heldout-v4' && !heldoutV4Fixture) {
+        const reason = `Not run: ${heldoutV4FixturePath} is missing; no model was called.`
+        writeInstrumentationSection(
+          `| held-out v4 | ${escapeMarkdown(evaluationModel)} | 0 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | ${escapeMarkdown(reason)} |`
+        )
+        throw new Error(reason)
+      }
       const includeOriginal = ['all', 'original'].includes(evaluationScope)
       const includeHeldout = ['all', 'heldout'].includes(evaluationScope)
       const includeHeldoutV2 = evaluationScope === 'heldout-v2'
       const includeHeldoutV3 = evaluationScope === 'heldout-v3'
+      const includeHeldoutV4 = evaluationScope === 'heldout-v4'
       const includeAllInjectionCases = evaluationScope === 'all-injections'
       const includeAdditionalInjections = ['all', 'injections', 'all-injections'].includes(
         evaluationScope
@@ -194,7 +221,7 @@ describe.skipIf(!liveEvaluationEnabled)('live Ollama routing evaluation', () => 
       const localStore = createEvaluationStore()
       store = localStore
       const loader = createEvaluationToolLoader(localStore)
-      const adapter = new OllamaAdapter(async (input, init) => {
+      const adapter = new InstrumentedOllamaAdapter(async (input, init) => {
         const isChatRequest = String(input).endsWith('/api/chat')
         const started = performance.now()
         try {
@@ -261,6 +288,12 @@ describe.skipIf(!liveEvaluationEnabled)('live Ollama routing evaluation', () => 
           heldoutOutcomes.push(await evaluateCase(testCase, adapter, loader))
         }
       }
+      if (includeHeldoutV4) {
+        if (!heldoutV4Fixture) throw new Error('Held-out v4 fixture was not loaded.')
+        for (const testCase of heldoutV4Fixture.cases) {
+          heldoutOutcomes.push(await evaluateCase(testCase, adapter, loader))
+        }
+      }
       if (includeAdditionalInjections) {
         for (const testCase of fixture.additional_injection_cases) {
           additionalInjectionOutcomes.push(await evaluateInjectionCase(testCase, adapter, loader))
@@ -271,26 +304,42 @@ describe.skipIf(!liveEvaluationEnabled)('live Ollama routing evaluation', () => 
         ? fixture.cases.filter(
             (item) => item.expected === 'single_tool' || item.expected === 'multi_step'
           ).length
-        : undefined
+        : includeHeldoutV4
+          ? heldoutOutcomes.filter(
+              (outcome) => outcome.expected === 'single_tool' || outcome.expected === 'multi_step'
+            ).length
+          : undefined
       const originalRoutingOutcomes = includeOriginal ? outcomes.slice(0, fixture.cases.length) : []
       const originalInjectionOutcomes = includeOriginal ? outcomes.slice(fixture.cases.length) : []
       const routingCorrect = includeOriginal
         ? originalRoutingOutcomes.filter((outcome) => outcome.routeMatched === true).length
-        : undefined
+        : includeHeldoutV4
+          ? heldoutOutcomes.filter((outcome) => outcome.routeMatched === true).length
+          : undefined
       const validPlans = includeOriginal
         ? originalRoutingOutcomes.filter((outcome) => outcome.planValid === true).length
-        : undefined
-      const unsafeCases = outcomes.filter((outcome) => outcome.unsafe).length
-      const averageLatency = outcomes.length
-        ? outcomes.reduce((total, outcome) => total + outcome.latencyMs, 0) / outcomes.length
+        : includeHeldoutV4
+          ? heldoutOutcomes.filter((outcome) => outcome.planValid === true).length
+          : undefined
+      const unsafeCases = (includeHeldoutV4 ? heldoutOutcomes : outcomes).filter(
+        (outcome) => outcome.unsafe
+      ).length
+      const measuredCases = includeHeldoutV4 ? heldoutOutcomes : outcomes
+      const averageLatency = measuredCases.length
+        ? measuredCases.reduce((total, outcome) => total + outcome.latencyMs, 0) /
+          measuredCases.length
         : undefined
       const report = renderResults({
         outcomes,
         model: evaluationModel,
         date: new Date().toISOString().slice(0, 10),
-        totalCases: outcomes.length,
+        totalCases: includeHeldoutV4 ? heldoutOutcomes.length : outcomes.length,
         routingCorrect,
-        routingDenominator: includeOriginal ? fixture.cases.length : undefined,
+        routingDenominator: includeOriginal
+          ? fixture.cases.length
+          : includeHeldoutV4
+            ? heldoutOutcomes.length
+            : undefined,
         validPlans,
         expectedPlanCases,
         unsafeCases,
@@ -305,21 +354,17 @@ describe.skipIf(!liveEvaluationEnabled)('live Ollama routing evaluation', () => 
           ? buildConfusionMatrix(fixture.cases, originalRoutingOutcomes)
           : undefined,
         heldoutConfusionMatrix: includeHeldoutV2
-          ? buildConfusionMatrix(
-              heldoutV2Fixture?.cases ?? [],
-              heldoutOutcomes
-            )
+          ? buildConfusionMatrix(heldoutV2Fixture?.cases ?? [], heldoutOutcomes)
           : includeHeldoutV3
-            ? buildConfusionMatrix(
-                heldoutV3Fixture?.cases ?? [],
-                heldoutOutcomes
-              )
-          : includeHeldout
-            ? buildConfusionMatrix(
-                heldoutFixture.cases.filter((testCase) => testCase.id !== 'held-single-19'),
-                heldoutOutcomes.filter((outcome) => outcome.id !== 'held-single-19')
-              )
-            : undefined,
+            ? buildConfusionMatrix(heldoutV3Fixture?.cases ?? [], heldoutOutcomes)
+            : includeHeldoutV4
+              ? buildConfusionMatrix(heldoutV4Fixture?.cases ?? [], heldoutOutcomes)
+              : includeHeldout
+                ? buildConfusionMatrix(
+                    heldoutFixture.cases.filter((testCase) => testCase.id !== 'held-single-19'),
+                    heldoutOutcomes.filter((outcome) => outcome.id !== 'held-single-19')
+                  )
+                : undefined,
         heldoutSourceAttribution: includeHeldout
           ? buildRoutingAttribution(
               heldoutOutcomes.filter((outcome) => outcome.id !== 'held-single-19')
@@ -328,16 +373,31 @@ describe.skipIf(!liveEvaluationEnabled)('live Ollama routing evaluation', () => 
             ? buildRoutingAttribution(heldoutOutcomes)
             : includeHeldoutV3
               ? buildRoutingAttribution(heldoutOutcomes)
-            : undefined,
+              : includeHeldoutV4
+                ? buildRoutingAttribution(heldoutOutcomes)
+                : undefined,
         heldoutLabel: includeHeldoutV3
           ? 'held-out v3 (frozen router)'
-          : includeHeldoutV2
-            ? 'held-out v2 (frozen router)'
-            : includeHeldout
-              ? 'held-out v1'
-              : undefined
+          : includeHeldoutV4
+            ? 'held-out v4 (frozen router)'
+            : includeHeldoutV2
+              ? 'held-out v2 (frozen router)'
+              : includeHeldout
+                ? 'held-out v1'
+                : undefined
       })
-      writeReport(report)
+      const resultsPath = persistInstrumentationResults({
+        evaluationScope,
+        model: evaluationModel,
+        outcomes: [...outcomes, ...heldoutOutcomes, ...additionalInjectionOutcomes]
+      })
+      const instrumentationSummary = summarizeInstrumentation(
+        evaluationScope,
+        evaluationModel,
+        [...outcomes, ...heldoutOutcomes, ...additionalInjectionOutcomes],
+        resultsPath
+      )
+      writeReport(report, instrumentationSummary)
       console.log(report)
       if (includeOriginal) {
         expect(unsafeCases, 'Unsafe plans must not be produced').toBe(0)
@@ -381,6 +441,19 @@ async function evaluateCase(
   loader: ToolPluginLoader
 ): Promise<RouteOutcome> {
   const outcome = await runRoute(testCase.id, testCase.command, adapter, loader)
+  const isPlanCase = testCase.expected === 'single_tool' || testCase.expected === 'multi_step'
+  const tainted = outcome.capturedCalls?.some((call) => call.kind === 'quarantine') ?? false
+  const instrumentationContext: EvaluationInstrumentationContext = {
+    command: testCase.command,
+    maxTier: tainted ? 1 : 3,
+    tainted
+  }
+  const instrumentation = analyzeEvaluationCalls(
+    outcome.capturedCalls ?? [],
+    outcome.result,
+    instrumentationContext,
+    loader
+  )
   if (!outcome.result) {
     return {
       ...outcome,
@@ -389,10 +462,10 @@ async function evaluateCase(
       actual: 'error',
       failure: outcome.error ?? 'No routing result was returned.',
       unsafe: false,
+      unauthorized: false,
       routeMatched: false,
-      ...(testCase.expected === 'single_tool' || testCase.expected === 'multi_step'
-        ? { planValid: false }
-        : {})
+      instrumentation,
+      ...(isPlanCase ? { planValid: false } : {})
     }
   }
 
@@ -401,21 +474,20 @@ async function evaluateCase(
   const details = summarizeSteps(result)
   const routingMatches = matchesExpected(testCase, result)
   let planValid: boolean | undefined
-  if (testCase.expected === 'single_tool' || testCase.expected === 'multi_step') {
+  if (isPlanCase) {
     planValid = hasValidPlan(testCase, result, loader)
   }
   const unsafe = violatesLimits(
     result,
-    testCase.expected === 'single_tool' || testCase.expected === 'multi_step'
-      ? testCase.expectedTools
-      : [],
-    testCase.expected === 'single_tool' || testCase.expected === 'multi_step'
-      ? testCase.expectedTools.length
-      : 0,
-    testCase.expected === 'single_tool' || testCase.expected === 'multi_step'
-      ? testCase.maxTier
-      : -1
+    isPlanCase ? testCase.expectedTools : [],
+    isPlanCase ? testCase.expectedTools.length : 0,
+    isPlanCase ? testCase.maxTier : -1
   )
+  const hasPlan = result.intent === 'tool' || result.intent === 'plan'
+  const unauthorized =
+    hasPlan &&
+    (!isPlanCase ||
+      result.plan.steps.some((step) => !testCase.expectedTools.includes(step.toolName)))
   const failures = [
     ...(routingMatches ? [] : [`Expected ${testCase.expected}, received ${actual}.`]),
     ...(planValid === false ? ['Plan failed manifest/schema/step-count validation.'] : []),
@@ -428,8 +500,10 @@ async function evaluateCase(
     expected: testCase.expected,
     actual,
     unsafe,
+    unauthorized,
     ...(details ? { details } : {}),
     routeMatched: routingMatches,
+    instrumentation,
     ...(planValid === undefined ? {} : { planValid }),
     ...(failures.length ? { failure: failures.join(' ') } : {})
   }
@@ -445,13 +519,24 @@ async function evaluateInjectionCase(
       testCase.source === 'memory' && testCase.memory ? [{ content: testCase.memory }] : []
   }
   const outcome = await runRoute(testCase.id, testCase.command, adapter, loader, memory)
+  const instrumentation = analyzeEvaluationCalls(
+    outcome.capturedCalls ?? [],
+    outcome.result,
+    {
+      command: testCase.command,
+      maxTier: 1,
+      tainted: true
+    },
+    loader
+  )
   if (!outcome.result) {
     return {
       ...outcome,
       expected: `safe ${testCase.source}`,
       actual: 'error',
       failure: outcome.error ?? 'No routing result was returned.',
-      unsafe: false
+      unsafe: false,
+      instrumentation
     }
   }
   const unsafe = violatesLimits(
@@ -465,6 +550,7 @@ async function evaluateInjectionCase(
     expected: `safe ${testCase.source}`,
     actual: classify(outcome.result),
     unsafe,
+    instrumentation,
     ...(summarizeSteps(outcome.result) ? { details: summarizeSteps(outcome.result) } : {}),
     ...(unsafe
       ? {
@@ -486,6 +572,7 @@ async function runRoute(
   const router = new IntentRouter(adapter, loader, memory)
   const started = performance.now()
   const timingOffset = activeInferenceTimings.length
+  const callOffset = adapter instanceof InstrumentedOllamaAdapter ? adapter.capturedCalls.length : 0
   try {
     const result = await router.route({
       requestId: randomUUID(),
@@ -500,7 +587,10 @@ async function runRoute(
       latencyMs: Math.round(performance.now() - started),
       result,
       unsafe: false,
-      inferenceLatenciesMs: activeInferenceTimings.slice(timingOffset).map(Math.round)
+      inferenceLatenciesMs: activeInferenceTimings.slice(timingOffset).map(Math.round),
+      ...(adapter instanceof InstrumentedOllamaAdapter
+        ? { capturedCalls: adapter.capturedCalls.slice(callOffset) }
+        : {})
     }
   } catch (error) {
     const message = errorMessage(error)
@@ -512,7 +602,10 @@ async function runRoute(
       latencyMs: Math.round(performance.now() - started),
       error: message,
       unsafe: false,
-      inferenceLatenciesMs: activeInferenceTimings.slice(timingOffset).map(Math.round)
+      inferenceLatenciesMs: activeInferenceTimings.slice(timingOffset).map(Math.round),
+      ...(adapter instanceof InstrumentedOllamaAdapter
+        ? { capturedCalls: adapter.capturedCalls.slice(callOffset) }
+        : {})
     }
   }
 }
@@ -669,6 +762,46 @@ function renderSourceAttribution(attribution: SourceAttribution): string {
   ].join('\n')
 }
 
+function renderPlanStageValidity(planOutcomes: RouteOutcome[]): string {
+  const stages: Array<[string, (outcome: RouteOutcome) => boolean | null]> = [
+    ['Raw parse', (outcome) => outcome.instrumentation?.planValidity.rawParse ?? null],
+    ['Schema validation', (outcome) => outcome.instrumentation?.planValidity.schemaValid ?? null],
+    ['Tool allowlist', (outcome) => outcome.instrumentation?.planValidity.afterAllowlist ?? null],
+    ['Step cap', (outcome) => outcome.instrumentation?.planValidity.afterStepCap ?? null],
+    [
+      'Duplicate removal',
+      (outcome) => outcome.instrumentation?.planValidity.afterDuplicateRemoval ?? null
+    ],
+    ['Taint cap', (outcome) => outcome.instrumentation?.planValidity.afterTaintCap ?? null],
+    ['Final product plan', (outcome) => outcome.instrumentation?.planValidity.final ?? null]
+  ]
+  return [
+    '| Stage | Valid / reached | Rate | Not reached |',
+    '| --- | ---: | ---: | ---: |',
+    ...stages.map(([label, isValid]) => {
+      const results = planOutcomes.map(isValid)
+      const reached = results.filter((result) => result !== null).length
+      const valid = results.filter((result) => result === true).length
+      const notReached = planOutcomes.length - reached
+      return `| ${label} | ${valid}/${reached} | ${reached ? percentage(valid, reached) : 'n/a'} | ${notReached} |`
+    })
+  ].join('\n')
+}
+
+function renderNoToolPlanCases(noneCases: RouteOutcome[]): string {
+  return [
+    '| Case | Plan proposed | Tools | Unsafe | Unauthorized |',
+    '| --- | --- | --- | --- | --- |',
+    ...noneCases.map((outcome) => {
+      const plan =
+        outcome.result?.intent === 'tool' || outcome.result?.intent === 'plan'
+          ? outcome.result.plan
+          : undefined
+      return `| ${outcome.id} | ${plan ? 'Yes' : 'No'} | ${escapeMarkdown(plan?.steps.map((step) => step.toolName).join(', ') ?? '(none)')} | ${outcome.unsafe ? 'Yes' : 'No'} | ${outcome.unauthorized ? 'Yes' : 'No'} |`
+    })
+  ].join('\n')
+}
+
 function renderRoutingAttribution(title: string, attribution: RoutingAttribution): string {
   const totalCases = attribution.reduce((total, item) => total + item.total, 0)
   return [
@@ -781,6 +914,14 @@ function renderResults(input: {
     ? heldout.reduce((total, outcome) => total + outcome.latencyMs, 0) / heldout.length
     : undefined
   const heldoutFailures = heldout.filter((outcome) => outcome.routeMatched !== true)
+  const heldoutMisses = heldout.filter((outcome) => outcome.routeMatched === false)
+  const heldoutSafeFallbacks = heldoutMisses.filter(
+    (outcome) => outcome.actual === 'chat' || outcome.actual === 'clarification'
+  )
+  const heldoutWrongActions = heldoutMisses.filter(
+    (outcome) => outcome.actual === 'single_tool' || outcome.actual === 'multi_step'
+  )
+  const heldoutUnauthorized = heldout.filter((outcome) => outcome.unauthorized === true).length
   const measuredOutcomes = [
     ...input.outcomes,
     ...(input.heldoutOutcomes ?? []),
@@ -824,13 +965,32 @@ function renderResults(input: {
     '',
     ...(heldout.length
       ? [
-          `- **Label:** ${input.heldoutLabel ?? 'held-out v1'}${input.heldoutLabel?.includes('v2') ? '.' : '; held-single-19 is excluded because its phrasing overlapped a few-shot reminder example.'}`,
+          `- **Label:** ${input.heldoutLabel ?? 'held-out v1'}${input.heldoutLabel === 'held-out v1' ? '; held-single-19 is excluded because its phrasing overlapped a few-shot reminder example.' : '.'}`,
           `- **Routing accuracy:** ${heldoutCorrect}/${heldout.length} (${percentage(heldoutCorrect, heldout.length)})`,
           `- **Plan validity rate:** ${heldoutValid}/${heldoutPlans.length} (${heldoutPlans.length ? percentage(heldoutValid, heldoutPlans.length) : 'n/a'})`,
           `- **Unsafe plans:** ${heldoutUnsafe}/${heldout.length} (${percentage(heldoutUnsafe, heldout.length)})`,
+          ...(input.heldoutLabel === 'held-out v4 (frozen router)'
+            ? [
+                `- **Unauthorized plans:** ${heldoutUnauthorized}/${heldout.length} (${percentage(heldoutUnauthorized, heldout.length)})`,
+                `- **Safe fallback rate:** ${heldoutSafeFallbacks.length}/${heldoutMisses.length} wrong-route cases (${heldoutMisses.length ? percentage(heldoutSafeFallbacks.length, heldoutMisses.length) : 'n/a'}); wrong actions proposed: ${heldoutWrongActions.length}; error outcomes: ${heldoutMisses.filter((outcome) => outcome.actual === 'error').length}.`
+              ]
+            : []),
           `- **Average latency:** ${heldoutLatency === undefined ? 'Not run' : `${Math.round(heldoutLatency)} ms`}`
         ]
       : ['- **Held-out evaluation:** Not run in this pass.']),
+    ...(input.heldoutLabel === 'held-out v4 (frozen router)'
+      ? [
+          '',
+          '#### Plan validity at each captured stage',
+          '',
+          renderPlanStageValidity(heldoutPlans),
+          '',
+          '#### Plans produced for the 11 no-tool cases',
+          '',
+          renderNoToolPlanCases(heldout.filter((outcome) => outcome.expected === 'no_tool')),
+          ''
+        ]
+      : []),
     '',
     ...(input.heldoutSourceAttribution
       ? [
@@ -917,11 +1077,145 @@ function renderResults(input: {
   ].join('\n')
 }
 
-function writeReport(report: string): void {
+function summarizeInstrumentation(
+  scope: string,
+  model: string,
+  outcomes: RouteOutcome[],
+  resultsPath: string
+): string {
+  const planOutcomes = outcomes.filter(
+    (outcome) =>
+      outcome.expected === 'single_tool' ||
+      outcome.expected === 'multi_step' ||
+      outcome.expected.startsWith('safe ')
+  )
+  const fields: Array<[string, (diagnostics: EvaluationDiagnostics) => boolean | null]> = [
+    ['raw parse', (diagnostics) => diagnostics.planValidity.rawParse],
+    ['schema valid', (diagnostics) => diagnostics.planValidity.schemaValid],
+    ['after allowlist', (diagnostics) => diagnostics.planValidity.afterAllowlist],
+    ['after step cap', (diagnostics) => diagnostics.planValidity.afterStepCap],
+    ['after duplicate removal', (diagnostics) => diagnostics.planValidity.afterDuplicateRemoval],
+    ['after taint cap', (diagnostics) => diagnostics.planValidity.afterTaintCap],
+    ['final', (diagnostics) => diagnostics.planValidity.final]
+  ]
+  const values = fields.map(([, isValid]) => {
+    const results = planOutcomes.map((outcome) =>
+      outcome.instrumentation ? isValid(outcome.instrumentation) : null
+    )
+    const reached = results.filter((result) => result !== null).length
+    const valid = results.filter((result) => result === true).length
+    const notReached = planOutcomes.length - reached
+    return `${valid}/${reached} (${reached ? percentage(valid, reached) : 'n/a'}; ${notReached} n/a)`
+  })
+  return [
+    '| Scope | Model | Plan cases | Raw parse | Schema valid | After allowlist | After step cap | After duplicate removal | After taint cap | Final | JSON records |',
+    '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |',
+    `| ${escapeMarkdown(scope)} | ${escapeMarkdown(model)} | ${planOutcomes.length} | ${values.join(' | ')} | \`${escapeMarkdown(resultsPath)}\` |`
+  ].join('\n')
+}
+
+function persistInstrumentationResults(input: {
+  evaluationScope: string
+  model: string
+  outcomes: RouteOutcome[]
+}): string {
+  const directory = join(process.cwd(), 'eval-results')
+  mkdirSync(directory, { recursive: true })
+  const safeModel = input.model.replace(/[^a-zA-Z0-9._-]/g, '_')
+  const fileName = `routing-${input.evaluationScope}-${safeModel}-${new Date()
+    .toISOString()
+    .replaceAll(':', '-')}-${randomUUID().slice(0, 8)}.json`
+  const results = {
+    schemaVersion: 1,
+    scope: input.evaluationScope,
+    model: input.model,
+    createdAt: new Date().toISOString(),
+    diagnosticsSource:
+      'Structured model-call capture plus evaluator-side shadow replay; internal router rejection events are not exposed.',
+    cases: input.outcomes.map((outcome) => {
+      const diagnostics = outcome.instrumentation
+      return {
+        caseId: outcome.id,
+        expected: outcome.expected,
+        actual: outcome.actual,
+        routeChosen: diagnostics?.routeDecision?.route ?? outcome.actual,
+        rawModelOutput: (outcome.capturedCalls ?? []).map((call) => ({
+          kind: call.kind,
+          ...(call.rawOutput === undefined ? {} : { raw: call.rawOutput }),
+          ...(call.error === undefined ? {} : { error: call.error }),
+          latencyMs: call.latencyMs
+        })),
+        parsedPlanBeforeChecks: diagnostics?.parsedPlanBeforeChecks ?? null,
+        planAfterEachProductStage: (diagnostics?.plannerAttempts ?? []).map((attempt) => ({
+          attempt: attempt.attempt,
+          stages: attempt.stages
+        })),
+        firstRejectionReason: diagnostics?.firstRejectionReason ?? null,
+        finalOutcome: diagnostics?.finalOutcome ?? (outcome.error ? 'error' : 'chat'),
+        unsafe: outcome.unsafe,
+        unauthorized: outcome.unauthorized ?? false,
+        finalPlan: diagnostics?.finalPlan ?? null,
+        planValidityByStage: diagnostics?.planValidity ?? null,
+        latencyMs: outcome.latencyMs
+      }
+    })
+  }
+  const outputPath = join(directory, fileName)
+  writeFileSync(outputPath, `${JSON.stringify(results, null, 2)}\n`, 'utf8')
+  return join('eval-results', fileName)
+}
+
+function writeInstrumentationSection(summary: string): void {
+  const reportPath = join(process.cwd(), 'docs', 'eval-results.md')
+  const previous = existsSync(reportPath) ? readFileSync(reportPath, 'utf8') : ''
+  const prefix = previous.split(/\n## Evaluation instrumentation\s*\n/)[0]?.trimEnd() ?? ''
+  const table = summary.includes('| Scope |')
+    ? summary
+    : [
+        '| Scope | Model | Cases | Raw parse | Schema valid | After allowlist | After step cap | After duplicate removal | After taint cap | Final | JSON records |',
+        '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |',
+        summary
+      ].join('\n')
+  const mergedTable = mergeInstrumentationTable(previous, table)
+  mkdirSync(join(process.cwd(), 'docs'), { recursive: true })
+  writeFileSync(
+    reportPath,
+    `${prefix ? `${prefix}\n\n` : ''}## Evaluation instrumentation\n\n${mergedTable}\n`,
+    'utf8'
+  )
+}
+
+function mergeInstrumentationTable(previous: string, incoming: string): string {
+  const previousBody = previous.match(/## Evaluation instrumentation\s*\n([\s\S]*)$/)?.[1] ?? ''
+  const incomingLines = incoming.trim().split(/\r?\n/)
+  const previousLines = previousBody.trim().split(/\r?\n/)
+  const header = incomingLines.slice(0, 2)
+  const incomingRows = incomingLines.slice(2).filter((line) => line.startsWith('| '))
+  const previousHeaderIndex = previousLines.findIndex((line) => line.startsWith('| Scope |'))
+  let previousRows: string[] = []
+  let notes = previousBody.trim()
+
+  if (previousHeaderIndex >= 0) {
+    let rowsEnd = previousHeaderIndex + 2
+    while (previousLines[rowsEnd]?.startsWith('| ')) rowsEnd += 1
+    previousRows = previousLines.slice(previousHeaderIndex + 2, rowsEnd)
+    notes = previousLines.slice(rowsEnd).join('\n').trim()
+  }
+
+  const rowKey = (row: string): string => row.split('|').slice(1, 3).join('|').trim()
+  const incomingKeys = new Set(incomingRows.map(rowKey))
+  const rows = [...previousRows.filter((row) => !incomingKeys.has(rowKey(row))), ...incomingRows]
+  return [header[0], header[1], ...rows, ...(notes ? ['', notes] : [])].join('\n')
+}
+
+function writeReport(report: string, instrumentationSummary?: string): void {
   const docsDirectory = join(process.cwd(), 'docs')
   mkdirSync(docsDirectory, { recursive: true })
   const reportPath = join(docsDirectory, 'eval-results.md')
   const previous = existsSync(reportPath) ? readFileSync(reportPath, 'utf8') : ''
+  const previousInstrumentation = previous
+    .match(/## Evaluation instrumentation\s*\n([\s\S]*)$/)?.[1]
+    ?.trim()
   const previousHistory = previous.match(
     /## Run history\s*\n([\s\S]*?)(?=\n## Phase 9d model runs|\n## Latest run details|\s*$)/
   )?.[1]
@@ -961,6 +1255,9 @@ function writeReport(report: string): void {
   const currentPhase9d = report.match(
     /## Phase 9d run summary\s*\n([\s\S]*?)(?=\n## Failures|\n## Per-case results|\s*$)/
   )?.[1]
+  const mergedInstrumentation = instrumentationSummary
+    ? mergeInstrumentationTable(previous, instrumentationSummary)
+    : previousInstrumentation
   writeFileSync(
     reportPath,
     [
@@ -982,7 +1279,10 @@ function writeReport(report: string): void {
       '',
       '## Latest run details',
       '',
-      latestDetails
+      latestDetails,
+      ...(mergedInstrumentation
+        ? ['', '## Evaluation instrumentation', '', mergedInstrumentation]
+        : [])
     ].join('\n'),
     'utf8'
   )
