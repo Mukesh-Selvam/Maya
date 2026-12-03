@@ -7,7 +7,8 @@ describe('voice settings safety', () => {
       startWithWindows: false,
       killSwitchHotkey: 'Alt+M',
       muteHotkey: 'Alt+Shift+M',
-      microphoneDeviceId: null
+      microphoneDeviceId: null,
+      rememberVoiceChatInMemory: false
     })
   })
 
@@ -16,7 +17,8 @@ describe('voice settings safety', () => {
       startWithWindows: false,
       killSwitchHotkey: 'Alt+M',
       muteHotkey: 'Alt+Shift+M',
-      microphoneDeviceId: null
+      microphoneDeviceId: null,
+      rememberVoiceChatInMemory: false
     }
     expect(() => SettingsSchema.parse({ ...base, muteHotkey: 'Alt+M' })).toThrow(
       'hotkeys must be different'
