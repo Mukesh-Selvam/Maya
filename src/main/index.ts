@@ -15,6 +15,7 @@ import {
 } from 'electron'
 import type { IpcMainInvokeEvent, MenuItemConstructorOptions } from 'electron'
 import { join } from 'path'
+import { mkdir } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { z } from 'zod'
@@ -90,6 +91,7 @@ import { ContentQuarantine } from './brain/content-quarantine'
 import { BrainMemoryService } from './brain/memory-service'
 import { IntentRouter } from './brain/intent-router'
 import { BrainService } from './brain/brain-service'
+import { CodeAgentProcessRunner } from './tools/code-agent/process-runner'
 
 let mainWindow: BrowserWindow | null = null
 let tray: Tray | null = null
@@ -104,8 +106,10 @@ let systemAdapter: SystemAdapter | null = null
 let undoJournal: InMemoryUndoJournal | null = null
 let timelineService: TimelineService | null = null
 let brainService: BrainService | null = null
+let codeAgentProcessRunner: CodeAgentProcessRunner | null = null
 let trustedAppUrl: string | null = null
 let isQuitting = false
+let codeAgentShutdownPending = false
 let isListeningPaused = false
 
 const noArgumentsSchema = z.tuple([])
@@ -148,6 +152,47 @@ const requireStore = (): LocalStore => {
 const requirePolicyEngine = (): PolicyEngine => {
   if (!policyEngine) throw new Error('The policy engine is not initialized.')
   return policyEngine
+}
+
+const initializeCodeAgentProcessRunner = async (): Promise<void> => {
+  const managedRoot = join(app.getPath('userData'), 'code-agent')
+  const workspaceRoot = join(managedRoot, 'tasks')
+  const stateRoot = join(managedRoot, 'state')
+  await Promise.all([
+    mkdir(workspaceRoot, { recursive: true }),
+    mkdir(stateRoot, { recursive: true })
+  ])
+  const launcherPath = app.isPackaged
+    ? join(process.resourcesPath, 'native', 'launcher', 'MayaLauncher.exe')
+    : join(process.cwd(), 'build', 'native', 'MayaLauncher.exe')
+  const runner = new CodeAgentProcessRunner({
+    managedRoot,
+    workspaceRoot,
+    stateRoot,
+    launcherPath,
+    killSwitch,
+    onAudit: (entry) => {
+      const payload: AuditPayload = {
+        taskId: entry.taskId,
+        action: entry.action
+      }
+      if (entry.adapterId) payload['adapterId'] = entry.adapterId
+      if (entry.outcome) payload['outcome'] = entry.outcome
+      if (entry.pid !== undefined) payload['pid'] = entry.pid
+      if (entry.creationTime) payload['creationTime'] = entry.creationTime
+      if (entry.exitCode !== undefined) payload['exitCode'] = entry.exitCode
+      if (entry.cleanupOk !== undefined) payload['cleanupOk'] = entry.cleanupOk
+      if (entry.reason) payload['reason'] = entry.reason
+      requireStore().appendAuditEntry(`code_agent.${entry.action}`, payload)
+    }
+  })
+  try {
+    await runner.sweepOrphans()
+    codeAgentProcessRunner = runner
+  } catch (error) {
+    await runner.dispose()
+    reportSafetyError('Code Agent launcher unavailable', error)
+  }
 }
 
 const requireGatewayService = (): GatewayService => {
@@ -905,7 +950,7 @@ if (!hasSingleInstanceLock) {
 
   app
     .whenReady()
-    .then(() => {
+    .then(async () => {
       electronApp.setAppUserModelId('com.electron')
 
       app.on('browser-window-created', (_, window) => {
@@ -913,6 +958,7 @@ if (!hasSingleInstanceLock) {
       })
 
       initializeLocalStore()
+      await initializeCodeAgentProcessRunner()
       initializeTools()
       initializePolicyEngine()
       requireToolPluginLoader().resumePendingJobs()
@@ -941,7 +987,22 @@ app.on('window-all-closed', () => {
   // Keep the process alive while the app is in the system tray.
 })
 
-app.on('before-quit', () => {
+app.on('before-quit', (event) => {
+  if (codeAgentProcessRunner && !codeAgentShutdownPending) {
+    event.preventDefault()
+    codeAgentShutdownPending = true
+    void codeAgentProcessRunner.dispose().then(() => {
+      codeAgentProcessRunner = null
+      isQuitting = true
+      app.quit()
+    }).catch((error: unknown) => {
+      reportSafetyError('Code Agent shutdown cleanup failed', error)
+      codeAgentProcessRunner = null
+      isQuitting = true
+      app.quit()
+    })
+    return
+  }
   brainService?.cancelAllPlans()
   brainService = null
   approvalCoordinator.cancelPending()
