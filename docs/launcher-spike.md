@@ -1,7 +1,9 @@
 # Native launcher spike proposal
 
-**Status:** proposal only. No native launcher or process runner is implemented
-in Phase 10a–b.
+**Status:** the production helper remains a proposal and is not wired into
+Maya. A standalone experiment now lives in
+[`spike/launcher`](../spike/launcher/README.md); its test results and limits
+are recorded in [the spike report](../spike/launcher/report.md).
 
 ## Goal
 
@@ -13,12 +15,17 @@ Use only a purpose-built fake executable and temporary test directories.
 ## Language and toolchain
 
 Use a minimal C++ helper built with the Visual Studio 2022 C++ Build Tools and
-the Windows 11 SDK. C++ is proposed because the required Job Object,
-`STARTUPINFOEX`, process creation, and AppContainer APIs are first-class Win32
-interfaces and have mature headers and diagnostics. Keep the helper small and
-out-of-process; define a versioned, length-bounded request/response protocol
-with explicit executable path, argv array, working directory, environment, and
-timeouts. Do not accept shell command strings.
+the Windows 11 SDK for a production helper. C++ is proposed because the
+required Job Object, `STARTUPINFOEX`, process creation, and AppContainer APIs
+are first-class Win32 interfaces and have mature headers and diagnostics. Keep
+the helper small and out-of-process; define a versioned, length-bounded
+request/response protocol with explicit executable path, argv array, working
+directory, environment, and timeouts. Do not accept shell command strings.
+
+The standalone experiment used C# with direct Win32 P/Invoke and the installed
+.NET Framework compiler because MSVC and the Windows SDK were absent on the
+test machine. This proves selected API behavior on that machine only; it does
+not replace the proposed C++ build or establish production readiness.
 
 ## What the spike must prove
 
