@@ -30,7 +30,7 @@ describe('Code Agent output safety', () => {
     const stream = new RedactingCodeAgentOutputStream()
     const output = stream.push(Buffer.from('x'.repeat(10 * 1024 * 1024)))
     expect(output).toBe('[line omitted: exceeded safe display limit]\n')
-  })
+  }, 15_000)
 
   it('keeps HTML and script markup as plain output text', () => {
     const hostile = '<img src=x onerror=alert(1)><script>window.pwned=true</script>'

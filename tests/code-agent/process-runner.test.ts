@@ -427,6 +427,48 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
     expect(existsSync(launcherStage)).toBe(false)
   })
 
+  it.each([
+    ['missing', undefined],
+    ['mismatched', 'another-managed-root']
+  ])(
+    'rejects a legacy cleanup marker with a %s managed root without deleting its profile',
+    async (_kind, managedRootValue) => {
+      const task = await createTask()
+      const taskId = randomUUID()
+      const profile = `${formerProductName()}-Code-Agent-${taskId}`
+      execFileSync(profileHelper, ['create', profile], { stdio: 'ignore', windowsHide: true })
+      createdProfiles.push(profile)
+      const workspace = join(task.managedRoot, 'tasks', taskId)
+      const cliRoot = join(task.managedRoot, 'adapters', task.adapterId, taskId)
+      mkdirSync(workspace, { recursive: true })
+      mkdirSync(cliRoot, { recursive: true })
+      const workspaceAclBefore = readDirectorySddl(workspace)
+      const cliAclBefore = readDirectorySddl(cliRoot)
+      const marker: Record<string, unknown> = {
+        profile,
+        workspace,
+        cliRoot,
+        workspaceSddl: workspaceAclBefore,
+        cliSddl: cliAclBefore,
+        pid: 0,
+        creationTime: 0
+      }
+      if (managedRootValue === 'another-managed-root') {
+        marker['managedRoot'] = task.workspaceRoot
+      } else if (managedRootValue !== undefined) {
+        marker['managedRoot'] = managedRootValue
+      }
+      const markerPath = join(task.stateRoot, `${taskId}.json`)
+      writeFileSync(markerPath, JSON.stringify(marker))
+
+      await expect(task.runner.sweepOrphans()).rejects.toThrow('Launcher orphan sweep failed:')
+      expect(existsSync(markerPath)).toBe(true)
+      expect(readProfileSid(profile)).toBeTruthy()
+      expect(readDirectorySddl(workspace)).toBe(workspaceAclBefore)
+      expect(readDirectorySddl(cliRoot)).toBe(cliAclBefore)
+    }
+  )
+
   it('sweeps an orphan marker after a simulated launcher crash', async () => {
     const task = await createTask()
     const taskId = randomUUID()
