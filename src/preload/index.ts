@@ -3,6 +3,15 @@ import type { IpcRendererEvent } from 'electron'
 import { z } from 'zod'
 import { AuditVerificationSchema, SettingsSchema, type MayaApi } from '../shared/settings'
 import {
+  CodeAgentOutputBatchSchema,
+  CodeAgentFakeModeSchema,
+  CodeAgentStartInputSchema,
+  CodeAgentStateSchema,
+  CodeAgentSummarySchema,
+  CodeAgentTaskIdSchema,
+  CodeAgentTaskSchema
+} from '../shared/code-agent'
+import {
   AddGatewayKeySchema,
   GatewayBudgetSchema,
   GatewayChatRequestSchema,
@@ -309,6 +318,63 @@ const mayaApi: MayaApi = {
       const input = BrainMemoryIdSchema.parse({ memoryId })
       const result: unknown = await ipcRenderer.invoke('brain:save-long-term', input)
       return BrainMemoryEntrySchema.parse(result)
+    }
+  },
+  codeAgent: {
+    getState: async () => {
+      const result: unknown = await ipcRenderer.invoke('code-agent:get-state')
+      return CodeAgentStateSchema.parse(result)
+    },
+    chooseSourceFolder: async () => {
+      const result: unknown = await ipcRenderer.invoke('code-agent:choose-source')
+      return z.string().min(1).max(32_000).nullable().parse(result)
+    },
+    start: async (input) => {
+      const validatedInput = CodeAgentStartInputSchema.parse(input)
+      const result: unknown = await ipcRenderer.invoke('code-agent:start', validatedInput)
+      return CodeAgentTaskSchema.parse(result)
+    },
+    runFake: async (mode) => {
+      const validatedMode = CodeAgentFakeModeSchema.parse(mode)
+      const result: unknown = await ipcRenderer.invoke('code-agent:run-fake', validatedMode)
+      return CodeAgentTaskSchema.parse(result)
+    },
+    cancel: async (taskId) => {
+      const input = CodeAgentTaskIdSchema.parse({ taskId })
+      const result: unknown = await ipcRenderer.invoke('code-agent:cancel', input)
+      z.undefined().parse(result)
+    },
+    killAll: async () => {
+      const result: unknown = await ipcRenderer.invoke('code-agent:kill-all')
+      z.undefined().parse(result)
+    },
+    summarize: async (taskId) => {
+      const input = CodeAgentTaskIdSchema.parse({ taskId })
+      const result: unknown = await ipcRenderer.invoke('code-agent:summarize', input)
+      return CodeAgentSummarySchema.parse(result)
+    },
+    deleteSavedOutput: async (taskId) => {
+      const input = CodeAgentTaskIdSchema.parse({ taskId })
+      const result: unknown = await ipcRenderer.invoke('code-agent:delete-saved-output', input)
+      z.undefined().parse(result)
+    },
+    clearHistory: async () => {
+      const result: unknown = await ipcRenderer.invoke('code-agent:clear-history')
+      z.undefined().parse(result)
+    },
+    onTaskChanged: (callback) => {
+      const listener = (_event: IpcRendererEvent, rawTask: unknown): void => {
+        callback(CodeAgentTaskSchema.parse(rawTask))
+      }
+      ipcRenderer.on('code-agent:task-changed', listener)
+      return () => ipcRenderer.removeListener('code-agent:task-changed', listener)
+    },
+    onOutput: (callback) => {
+      const listener = (_event: IpcRendererEvent, rawBatch: unknown): void => {
+        callback(CodeAgentOutputBatchSchema.parse(rawBatch))
+      }
+      ipcRenderer.on('code-agent:output', listener)
+      return () => ipcRenderer.removeListener('code-agent:output', listener)
     }
   }
 }

@@ -1,0 +1,617 @@
+import { randomUUID } from 'node:crypto'
+import { StringDecoder } from 'node:string_decoder'
+import { basename } from 'node:path'
+import { z } from 'zod'
+import {
+  CODE_AGENT_LIMITS,
+  CODE_AGENT_NETWORK_STATUS,
+  CodeAgentCliSchema,
+  CodeAgentFakeModeSchema,
+  CodeAgentStartInputSchema,
+  CodeAgentStateSchema,
+  CodeAgentTaskSchema,
+  type CodeAgentOutputBatch,
+  type CodeAgentStartInput,
+  type CodeAgentState,
+  type CodeAgentSummary,
+  type CodeAgentTask
+} from '../../../shared/code-agent'
+import { redactCodeAgentSecrets, TerminalOutputSanitizer } from '../../../shared/code-agent-output'
+import { ContentQuarantine } from '../../brain/content-quarantine'
+import { ApprovalCoordinator } from '../../policy/approval-coordinator'
+import { KillSwitch } from '../../policy/kill-switch'
+import { PolicyEngine } from '../../policy/policy-engine'
+import type { LocalStore } from '../../store/database'
+import { buildCodeCliInvocation, type CodeCliAdapter, type DetectedCodeCli } from './cli-adapter'
+import { DEFAULT_CODE_CLI_ADAPTERS, detectInstalledCodeClis } from './cli-detection'
+import {
+  createDetectedDevFakeCli,
+  DEV_FAKE_CLI_ADAPTER,
+  type DevFakeCliConfiguration
+} from './dev-fake-cli'
+import type { CodeAgentProcessEvent, CodeAgentProcessRunner } from './process-runner'
+import { CodeAgentWorkspaceManager } from './workspace-manager'
+
+const MAX_SAFE_LINE_CHARACTERS = 16_384
+const MAX_RETAINED_OUTPUT_BYTES = 512 * 1024
+const MAX_OUTPUT_BATCH_BYTES = 16 * 1024
+const OUTPUT_THROTTLE_MS = 50
+
+export const CodeAgentApprovalParamsSchema = CodeAgentTaskSchema.pick({
+  id: true,
+  adapterId: true,
+  cliName: true,
+  executablePath: true,
+  workspacePath: true,
+  timeoutMs: true,
+  maxOutputBytes: true,
+  maxMemoryBytes: true
+})
+  .extend({
+    arguments: z.array(z.string().max(32_000)).max(64),
+    message: z.string().min(1).max(32_000),
+    networkStatus: z.string().min(1).max(128),
+    sourcePath: z.string().min(1).max(32_000)
+  })
+  .strict()
+
+interface OutputStreamState {
+  decoder: StringDecoder
+  terminal: TerminalOutputSanitizer
+  line: string
+  discardingLine: boolean
+  inPrivateKey: boolean
+}
+
+export async function summarizeUntrustedCodeAgentOutput(
+  quarantine: Pick<ContentQuarantine, 'summarize'>,
+  output: string
+): Promise<CodeAgentSummary> {
+  const safeOutput = redactCodeAgentSecrets(new TerminalOutputSanitizer().push(output))
+  const quarantined = await quarantine.summarize('tool_output', safeOutput)
+  return {
+    label: 'AI summary of untrusted output',
+    summary: quarantined.summary,
+    truncated: quarantined.truncated
+  }
+}
+
+export class RedactingCodeAgentOutputStream {
+  private readonly state = createStreamState()
+
+  push(data: Buffer): string {
+    return processOutputChunk(this.state, data)
+  }
+
+  finish(): string {
+    return finishOutputStream(this.state)
+  }
+}
+
+interface TaskOutputState {
+  streams: Record<'stdout' | 'stderr', RedactingCodeAgentOutputStream>
+  retained: string
+  pending: Array<Pick<CodeAgentOutputBatch, 'stream' | 'text'>>
+  pendingBytes: number
+  timer?: ReturnType<typeof setTimeout>
+}
+
+export interface CodeAgentTaskServiceOptions {
+  runner: Pick<CodeAgentProcessRunner, 'run' | 'cancel'>
+  workspaceManager: CodeAgentWorkspaceManager
+  store: LocalStore
+  policyEngine: PolicyEngine
+  approvals: ApprovalCoordinator
+  killSwitch: KillSwitch
+  onTaskChanged: (task: CodeAgentTask) => void
+  onOutput: (batch: CodeAgentOutputBatch) => void
+  getQuarantine: () => ContentQuarantine
+  adapters?: readonly CodeCliAdapter[]
+  detectClis?: () => Promise<DetectedCodeCli[]>
+  devFakeCli?: DevFakeCliConfiguration
+  now?: () => Date
+  reportError?: (error: unknown) => void
+}
+
+export class CodeAgentTaskService {
+  private readonly tasks = new Map<string, CodeAgentTask>()
+  private readonly outputs = new Map<string, TaskOutputState>()
+  private readonly adapters: readonly CodeCliAdapter[]
+  private readonly now: () => Date
+  private readonly detectClis: () => Promise<DetectedCodeCli[]>
+  private readonly unsubscribeKillSwitch: () => void
+
+  constructor(private readonly options: CodeAgentTaskServiceOptions) {
+    this.adapters = options.adapters ?? DEFAULT_CODE_CLI_ADAPTERS
+    this.now = options.now ?? (() => new Date())
+    this.detectClis = options.detectClis ?? (() => detectInstalledCodeClis(this.adapters))
+    this.unsubscribeKillSwitch = options.killSwitch.subscribe((enabled) => {
+      if (enabled) void this.cancelAllForKillSwitch()
+    })
+  }
+
+  async initialize(): Promise<void> {
+    await this.options.workspaceManager.initialize()
+    for (const previous of this.options.store.listCodeAgentTasks()) {
+      if (
+        previous.status === 'queued' ||
+        previous.status === 'running' ||
+        previous.status === 'cancelling'
+      ) {
+        this.saveTask({
+          ...previous,
+          status: 'failed',
+          endedAt: this.now().toISOString(),
+          exitCode: null
+        })
+      } else {
+        this.tasks.set(previous.id, previous)
+      }
+    }
+  }
+
+  async getState(): Promise<CodeAgentState> {
+    const detected = await this.detectClis()
+    const clis = detected.map((cli) =>
+      CodeAgentCliSchema.parse({
+        adapterId: cli.adapterId,
+        displayName: cli.displayName,
+        executablePath: cli.executablePath,
+        version: cli.version,
+        networkMode: cli.networkMode,
+        launchable: cli.launchable
+      })
+    )
+    return CodeAgentStateSchema.parse({
+      clis,
+      tasks: [...this.tasks.values()].sort((left, right) =>
+        right.startedAt.localeCompare(left.startedAt)
+      ),
+      killSwitchEnabled: this.options.killSwitch.isEnabled,
+      devFakeCliAvailable: this.options.devFakeCli !== undefined
+    })
+  }
+
+  async start(input: CodeAgentStartInput): Promise<CodeAgentTask> {
+    const request = CodeAgentStartInputSchema.parse(input)
+    if (this.options.killSwitch.isEnabled) {
+      throw new Error('Code Agent tasks are blocked by the kill switch.')
+    }
+
+    const detected = await this.detectClis()
+    const adapter = this.adapters.find((candidate) => candidate.id === request.adapterId)
+    const cli = detected.find((candidate) => candidate.adapterId === request.adapterId)
+    if (!adapter || !cli || !cli.launchable) {
+      throw new Error('The selected coding CLI is not installed or launchable.')
+    }
+    if (adapter.networkMode !== 'offline-capable' || cli.networkMode !== 'offline-capable') {
+      throw new Error('Only offline-capable coding CLIs are available in this phase.')
+    }
+
+    return this.startWithCli(request, adapter, cli)
+  }
+
+  async runFake(mode: unknown): Promise<CodeAgentTask> {
+    const validatedMode = CodeAgentFakeModeSchema.parse(mode)
+    const devFakeCli = this.options.devFakeCli
+    if (!devFakeCli) {
+      throw new Error('The developer fake CLI is available only through npm run dev.')
+    }
+
+    return this.startWithCli(
+      CodeAgentStartInputSchema.parse({
+        adapterId: DEV_FAKE_CLI_ADAPTER.id,
+        sourcePath: devFakeCli.sourcePath,
+        message: validatedMode,
+        saveRedactedOutput: false
+      }),
+      DEV_FAKE_CLI_ADAPTER,
+      createDetectedDevFakeCli(devFakeCli.executablePath)
+    )
+  }
+
+  async deleteSavedOutput(taskId: string): Promise<void> {
+    const task = this.requireTask(taskId)
+    if (isActiveStatus(task.status)) {
+      throw new Error('Saved output cannot be deleted while the task is active.')
+    }
+    this.options.store.deleteCodeAgentSavedOutput(taskId)
+    const output = this.outputs.get(taskId)
+    if (output?.timer) clearTimeout(output.timer)
+    if (output) {
+      output.retained = ''
+      output.pending = []
+      output.pendingBytes = 0
+      output.timer = undefined
+    }
+    this.saveTask({ ...task, saveRedactedOutput: false })
+  }
+
+  clearHistory(): void {
+    if ([...this.tasks.values()].some((task) => isActiveStatus(task.status))) {
+      throw new Error('Task history cannot be cleared while a task is active.')
+    }
+    for (const output of this.outputs.values()) {
+      if (output.timer) clearTimeout(output.timer)
+    }
+    this.options.store.clearCodeAgentTaskHistory()
+    this.tasks.clear()
+    this.outputs.clear()
+  }
+
+  private startWithCli(
+    request: CodeAgentStartInput,
+    adapter: CodeCliAdapter,
+    cli: DetectedCodeCli
+  ): CodeAgentTask {
+    if (this.options.killSwitch.isEnabled) {
+      throw new Error('Code Agent tasks are blocked by the kill switch.')
+    }
+    if (!cli.launchable) {
+      throw new Error('The selected coding CLI is not installed or launchable.')
+    }
+    if (adapter.networkMode !== 'offline-capable' || cli.networkMode !== 'offline-capable') {
+      throw new Error('Only offline-capable coding CLIs are available in this phase.')
+    }
+
+    const id = randomUUID()
+    const invocation = buildCodeCliInvocation(adapter, cli, request.message)
+    const workspacePath = this.options.workspaceManager.workspacePathFor(id)
+    const task = CodeAgentTaskSchema.parse({
+      id,
+      adapterId: cli.adapterId,
+      cliName: cli.displayName,
+      workspaceName: basename(workspacePath),
+      workspacePath,
+      executablePath: cli.executablePath,
+      status: 'queued',
+      startedAt: this.now().toISOString(),
+      endedAt: null,
+      exitCode: null,
+      timeoutMs: CODE_AGENT_LIMITS.timeoutMs,
+      maxOutputBytes: CODE_AGENT_LIMITS.maxOutputBytes,
+      maxMemoryBytes: CODE_AGENT_LIMITS.maxMemoryBytes,
+      isolationVerified: false,
+      outputTruncated: false,
+      saveRedactedOutput: request.saveRedactedOutput
+    })
+    this.tasks.set(id, task)
+    this.outputs.set(id, createOutputState())
+    this.saveTask(task)
+
+    const parameters = CodeAgentApprovalParamsSchema.parse({
+      id,
+      adapterId: cli.adapterId,
+      cliName: cli.displayName,
+      executablePath: cli.executablePath,
+      workspacePath: task.workspacePath,
+      timeoutMs: CODE_AGENT_LIMITS.timeoutMs,
+      maxOutputBytes: CODE_AGENT_LIMITS.maxOutputBytes,
+      maxMemoryBytes: CODE_AGENT_LIMITS.maxMemoryBytes,
+      arguments: invocation.args,
+      message: request.message,
+      networkStatus: CODE_AGENT_NETWORK_STATUS,
+      sourcePath: request.sourcePath
+    })
+    const approvalDetails = makeApprovalDetails({
+      cli: cli.displayName,
+      verifiedExecutablePath: cli.executablePath,
+      exactArgumentList: invocation.args,
+      sourceFolder: request.sourcePath,
+      workspace: workspacePath,
+      limits: {
+        timeoutMs: task.timeoutMs,
+        outputBytesPerStream: task.maxOutputBytes,
+        memoryBytes: task.maxMemoryBytes
+      },
+      network: CODE_AGENT_NETWORK_STATUS,
+      taskText: request.message
+    })
+
+    void this.authorizeAndRun(
+      task,
+      request.sourcePath,
+      cli,
+      invocation,
+      approvalDetails,
+      parameters
+    )
+    return task
+  }
+
+  async cancel(taskId: string): Promise<void> {
+    const task = this.tasks.get(taskId)
+    if (!task || isTerminalStatus(task.status)) return
+    this.options.approvals.cancelTask(taskId)
+    this.saveTask({ ...task, status: 'cancelling' })
+    await this.options.runner.cancel(taskId, 'user')
+  }
+
+  async summarize(taskId: string): Promise<CodeAgentSummary> {
+    const output = this.outputs.get(taskId)?.retained ?? ''
+    if (!output.trim()) throw new Error('There is no retained output to summarize.')
+    return summarizeUntrustedCodeAgentOutput(this.options.getQuarantine(), output)
+  }
+
+  handleOutput(taskId: string, event: CodeAgentProcessEvent): void {
+    const state = this.outputs.get(taskId)
+    if (!state) return
+    this.queueSafeOutput(taskId, event.stream, state.streams[event.stream].push(event.data))
+  }
+
+  markIsolationVerified(taskId: string): void {
+    const task = this.tasks.get(taskId)
+    if (!task || task.isolationVerified) return
+    this.saveTask({ ...task, isolationVerified: true })
+  }
+
+  dispose(): void {
+    this.unsubscribeKillSwitch()
+    for (const state of this.outputs.values()) {
+      if (state.timer) clearTimeout(state.timer)
+    }
+  }
+
+  private async authorizeAndRun(
+    task: CodeAgentTask,
+    sourcePath: string,
+    detected: DetectedCodeCli,
+    invocation: ReturnType<typeof buildCodeCliInvocation>,
+    approvalDetails: string,
+    params: z.infer<typeof CodeAgentApprovalParamsSchema>
+  ): Promise<void> {
+    let workspaceCreated = false
+    try {
+      await this.options.policyEngine.execute({
+        toolId: 'code-agent',
+        actionId: 'run-task',
+        taskId: task.id,
+        params,
+        approvalDetails,
+        isCancelled: () => {
+          const current = this.tasks.get(task.id)
+          return !current || current.status === 'cancelling' || this.options.killSwitch.isEnabled
+        },
+        execute: async () => {
+          const workspace = await this.options.workspaceManager.createWorkspace(sourcePath, task.id)
+          workspaceCreated = true
+          if (workspace.path.toLowerCase() !== task.workspacePath.toLowerCase()) {
+            throw new Error('The task workspace path changed after approval.')
+          }
+          const current = this.requireTask(task.id)
+          if (current.status === 'cancelling' || this.options.killSwitch.isEnabled) {
+            throw new Error('Code Agent task cancelled before CLI start.')
+          }
+          this.saveTask({ ...current, status: 'running' })
+          const result = await this.options.runner.run({
+            taskId: task.id,
+            detectedCli: detected,
+            invocation,
+            prefixArguments: detected.prefixArguments,
+            workspacePath: task.workspacePath,
+            timeoutMs: task.timeoutMs,
+            maxStdoutBytes: task.maxOutputBytes,
+            maxStderrBytes: task.maxOutputBytes,
+            maxMemoryBytes: task.maxMemoryBytes
+          })
+          this.finishOutput(task.id)
+          const status =
+            result.outcome === 'cancelled'
+              ? 'killed'
+              : result.outcome === 'exited' && result.exitCode === 0
+                ? 'finished'
+                : 'failed'
+          this.saveTask({
+            ...this.requireTask(task.id),
+            status,
+            endedAt: this.now().toISOString(),
+            exitCode: result.exitCode,
+            outputTruncated: result.outcome === 'output_limit'
+          })
+          return result.outcome
+        }
+      })
+    } catch (error) {
+      const current = this.tasks.get(task.id)
+      if (current && !isTerminalStatus(current.status)) {
+        this.finishOutput(task.id)
+        this.saveTask({
+          ...current,
+          status:
+            current.status === 'cancelling' || this.options.killSwitch.isEnabled
+              ? 'killed'
+              : 'failed',
+          endedAt: this.now().toISOString(),
+          exitCode: null
+        })
+      }
+      this.options.reportError?.(error)
+    } finally {
+      if (workspaceCreated) {
+        try {
+          await this.options.workspaceManager.releaseTask(task.id)
+        } catch (error) {
+          this.options.reportError?.(error)
+          const current = this.tasks.get(task.id)
+          if (current && current.status === 'finished') {
+            this.saveTask({
+              ...current,
+              status: 'failed',
+              endedAt: this.now().toISOString()
+            })
+          }
+        }
+      }
+    }
+  }
+
+  private async cancelAllForKillSwitch(): Promise<void> {
+    const active = [...this.tasks.values()].filter((task) => !isTerminalStatus(task.status))
+    for (const task of active) {
+      this.options.approvals.cancelTask(task.id)
+      this.saveTask({ ...task, status: 'cancelling' })
+      await this.options.runner.cancel(task.id, 'kill-switch')
+    }
+  }
+
+  private finishOutput(taskId: string): void {
+    const state = this.outputs.get(taskId)
+    if (!state) return
+    for (const stream of ['stdout', 'stderr'] as const) {
+      this.queueSafeOutput(taskId, stream, state.streams[stream].finish())
+    }
+    const task = this.tasks.get(taskId)
+    if (task?.saveRedactedOutput) {
+      this.options.store.recordCodeAgentTask(task, state.retained)
+    }
+  }
+
+  private queueSafeOutput(taskId: string, stream: 'stdout' | 'stderr', text: string): void {
+    if (!text) return
+    const state = this.outputs.get(taskId)
+    if (!state) return
+    state.retained = appendBounded(
+      state.retained,
+      `${stream === 'stderr' ? '[stderr] ' : ''}${text}`
+    )
+    for (let offset = 0; offset < text.length;) {
+      const part = text.slice(offset, offset + MAX_OUTPUT_BATCH_BYTES)
+      offset += part.length
+      state.pending.push({ stream, text: part })
+      state.pendingBytes += Buffer.byteLength(part, 'utf8')
+    }
+    if (!state.timer) {
+      state.timer = setTimeout(() => this.flushOutput(taskId), OUTPUT_THROTTLE_MS)
+    }
+  }
+
+  private flushOutput(taskId: string): void {
+    const state = this.outputs.get(taskId)
+    if (!state) return
+    state.timer = undefined
+    const batch = state.pending.shift()
+    if (!batch) return
+    state.pendingBytes -= Buffer.byteLength(batch.text, 'utf8')
+    this.options.onOutput({ taskId, ...batch })
+    if (state.pending.length > 0) {
+      state.timer = setTimeout(() => this.flushOutput(taskId), OUTPUT_THROTTLE_MS)
+    }
+  }
+
+  private saveTask(task: CodeAgentTask): void {
+    const validated = CodeAgentTaskSchema.parse(task)
+    this.tasks.set(validated.id, validated)
+    this.options.store.recordCodeAgentTask(validated)
+    this.options.onTaskChanged(validated)
+  }
+
+  private requireTask(taskId: string): CodeAgentTask {
+    const task = this.tasks.get(taskId)
+    if (!task) throw new Error('The Code Agent task is no longer available.')
+    return task
+  }
+}
+
+function createOutputState(): TaskOutputState {
+  return {
+    streams: {
+      stdout: new RedactingCodeAgentOutputStream(),
+      stderr: new RedactingCodeAgentOutputStream()
+    },
+    retained: '',
+    pending: [],
+    pendingBytes: 0
+  }
+}
+
+function createStreamState(): OutputStreamState {
+  return {
+    decoder: new StringDecoder('utf8'),
+    terminal: new TerminalOutputSanitizer(),
+    line: '',
+    discardingLine: false,
+    inPrivateKey: false
+  }
+}
+
+function processOutputChunk(state: OutputStreamState, data: Buffer): string {
+  return consumeSanitizedText(state, state.terminal.push(state.decoder.write(data)))
+}
+
+function finishOutputStream(state: OutputStreamState): string {
+  const tail = state.terminal.push(state.decoder.end())
+  let output = consumeSanitizedText(state, tail)
+  if (state.inPrivateKey) {
+    state.inPrivateKey = false
+    state.line = ''
+  } else if (state.line && !state.discardingLine) {
+    output += `${redactCodeAgentSecrets(state.line)}\n`
+    state.line = ''
+  }
+  state.discardingLine = false
+  return output
+}
+
+function consumeSanitizedText(state: OutputStreamState, text: string): string {
+  let output = ''
+  for (const character of text) {
+    if (character === '\n') {
+      if (state.inPrivateKey) {
+        if (/-----END (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/.test(state.line)) {
+          state.inPrivateKey = false
+        }
+      } else if (!state.discardingLine) {
+        if (/-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/.test(state.line)) {
+          output += '[REDACTED PRIVATE KEY]'
+          state.inPrivateKey = true
+        } else {
+          output += redactCodeAgentSecrets(state.line)
+        }
+        output += '\n'
+      }
+      state.line = ''
+      state.discardingLine = false
+      continue
+    }
+    if (state.inPrivateKey || state.discardingLine) continue
+    state.line += character
+    if (state.line.length > MAX_SAFE_LINE_CHARACTERS) {
+      output += '[line omitted: exceeded safe display limit]\n'
+      state.line = ''
+      state.discardingLine = true
+    }
+  }
+  return output
+}
+
+function appendBounded(current: string, addition: string): string {
+  const combined = current + addition
+  if (Buffer.byteLength(combined, 'utf8') <= MAX_RETAINED_OUTPUT_BYTES) return combined
+  let start = combined.length - MAX_RETAINED_OUTPUT_BYTES
+  while (
+    start < combined.length &&
+    Buffer.byteLength(combined.slice(start), 'utf8') > MAX_RETAINED_OUTPUT_BYTES
+  ) {
+    start += Math.max(
+      1,
+      Math.ceil((Buffer.byteLength(combined.slice(start), 'utf8') - MAX_RETAINED_OUTPUT_BYTES) / 4)
+    )
+  }
+  const firstLineEnd = combined.indexOf('\n', start)
+  return `[earlier output omitted]\n${combined.slice(firstLineEnd >= 0 ? firstLineEnd + 1 : start)}`
+}
+
+function isTerminalStatus(status: CodeAgentTask['status']): boolean {
+  return status === 'finished' || status === 'failed' || status === 'killed'
+}
+
+function isActiveStatus(status: CodeAgentTask['status']): boolean {
+  return !isTerminalStatus(status)
+}
+
+function makeApprovalDetails(details: Record<string, unknown>): string {
+  return JSON.stringify(details, null, 2).replace(
+    /[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g,
+    (character) => `\\u${(character.codePointAt(0) ?? 0).toString(16).padStart(4, '0')}`
+  )
+}

@@ -17,7 +17,10 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { createServer } from 'node:net'
 import { createSocket } from 'node:dgram'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import type { CodeCliInvocation, DetectedCodeCli } from '../../src/main/tools/code-agent/cli-adapter'
+import type {
+  CodeCliInvocation,
+  DetectedCodeCli
+} from '../../src/main/tools/code-agent/cli-adapter'
 import { KillSwitch } from '../../src/main/policy/kill-switch'
 import {
   CodeAgentProcessRunner,
@@ -52,10 +55,14 @@ beforeAll(() => {
   mkdirSync(sourceCli)
   fakeCli = join(sourceCli, 'FakeCli.exe')
   profileHelper = join(root, 'AppContainerProfileHelper.exe')
-  execFileSync(compilerPath, ['/nologo', '/target:exe', '/platform:x64', `/out:${fakeCli}`, fakeSource], {
-    stdio: 'pipe',
-    windowsHide: true
-  })
+  execFileSync(
+    compilerPath,
+    ['/nologo', '/target:exe', '/platform:x64', `/out:${fakeCli}`, fakeSource],
+    {
+      stdio: 'pipe',
+      windowsHide: true
+    }
+  )
   execFileSync(
     compilerPath,
     ['/nologo', '/target:exe', '/platform:x64', `/out:${profileHelper}`, profileHelperSource],
@@ -93,10 +100,16 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
     }
 
     const cliTaskId = randomUUID()
-    const writeCli = await task.runner.run(makeRequest(task, [
-      'write-path',
-      join(task.managedRoot, 'adapters', task.adapterId, cliTaskId, 'runtime', 'blocked.txt')
-    ], { taskId: cliTaskId }))
+    const writeCli = await task.runner.run(
+      makeRequest(
+        task,
+        [
+          'write-path',
+          join(task.managedRoot, 'adapters', task.adapterId, cliTaskId, 'runtime', 'blocked.txt')
+        ],
+        { taskId: cliTaskId }
+      )
+    )
     expect(writeCli.stdout.toString()).toBe('write-denied')
   })
 
@@ -107,9 +120,11 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
       const secret = await task.runner.run(makeRequest(task, ['read-env', 'MAYA_TEST_ONLY_SECRET']))
       expect(secret.stdout.toString()).toBe('env-absent')
 
-      const flood = await task.runner.run(makeRequest(task, ['flood', '1000000'], {
-        maxStdoutBytes: 4096
-      }))
+      const flood = await task.runner.run(
+        makeRequest(task, ['flood', '1000000'], {
+          maxStdoutBytes: 4096
+        })
+      )
       expect(flood.outcome).toBe('output_limit')
       expect(flood.stdout.byteLength).toBe(4096)
     } finally {
@@ -150,7 +165,9 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
     const taskId = randomUUID()
     const workspaceAclBefore = readDirectorySddl(task.workspace)
     const laterMarker = join(task.workspace, 'grandchild-later.txt')
-    const running = task.runner.run(makeRequest(task, ['spawn-grandchild', laterMarker], { taskId }))
+    const running = task.runner.run(
+      makeRequest(task, ['spawn-grandchild', laterMarker], { taskId })
+    )
     const pidFile = `${laterMarker}.pid`
     await waitForFile(pidFile)
     const sid = await waitForProfileSid(taskId)
@@ -207,7 +224,9 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
     await waitForSidAce(cliRoot, sid)
     const permissions = readSidPermissions(cliRoot, sid)
     expect(permissions).toContain('Allow:ReadAndExecute')
-    expect(permissions).not.toMatch(/WriteData|WriteAttributes|Delete|ChangePermissions|TakeOwnership/)
+    expect(permissions).not.toMatch(
+      /WriteData|WriteAttributes|Delete|ChangePermissions|TakeOwnership/
+    )
     const result = await running
     expect(result.stdout.toString()).toBe('self-write-denied')
     expectNoTaskResidue(task, taskId, result.pid, sid, workspaceAclBefore)
@@ -259,11 +278,13 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
     ]
     for (const input of cases) {
       const result = await runRawLauncher(input)
-      expect(result.events).toContainEqual(expect.objectContaining({
-        type: 'result',
-        outcome: 'error',
-        code: 'REQUEST_INVALID'
-      }))
+      expect(result.events).toContainEqual(
+        expect.objectContaining({
+          type: 'result',
+          outcome: 'error',
+          code: 'REQUEST_INVALID'
+        })
+      )
     }
   })
 
@@ -281,9 +302,9 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
     const profile = `Maya-Code-Agent-${taskId}`
     execFileSync(profileHelper, ['create', profile], { stdio: 'ignore', windowsHide: true })
     createdProfiles.push(profile)
-    await expect(
-      task.runner.run(makeRequest(task, ['hang'], { taskId }))
-    ).rejects.toThrow('APPCONTAINER_CREATE_FAILED')
+    await expect(task.runner.run(makeRequest(task, ['hang'], { taskId }))).rejects.toThrow(
+      'APPCONTAINER_CREATE_FAILED'
+    )
     expect(task.audit.find((event) => event.action === 'cleanup')?.cleanupOk).toBe(true)
   })
 
@@ -295,12 +316,15 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
       server.listen(0, '127.0.0.1', resolve)
     })
     const address = server.address()
-    if (!address || typeof address === 'string') throw new Error('Loopback test server did not bind.')
+    if (!address || typeof address === 'string')
+      throw new Error('Loopback test server did not bind.')
     await new Promise<void>((resolve, reject) => {
       udpServer.once('error', reject)
       udpServer.bind(address.port, '127.0.0.1', resolve)
     })
-    udpServer.on('message', (message, remote) => udpServer.send(message, remote.port, remote.address))
+    udpServer.on('message', (message, remote) =>
+      udpServer.send(message, remote.port, remote.address)
+    )
     try {
       const task = await createTask()
       const result = await task.runner.run(
@@ -316,14 +340,12 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
   }, 15_000)
 
   it('uses process creation time to distinguish reused PIDs', () => {
-    expect(isProcessIdentityMatch(
-      { pid: 1234, creationTime: '100' },
-      { pid: 1234, creationTime: 100 }
-    )).toBe(true)
-    expect(isProcessIdentityMatch(
-      { pid: 1234, creationTime: '100' },
-      { pid: 1234, creationTime: '101' }
-    )).toBe(false)
+    expect(
+      isProcessIdentityMatch({ pid: 1234, creationTime: '100' }, { pid: 1234, creationTime: 100 })
+    ).toBe(true)
+    expect(
+      isProcessIdentityMatch({ pid: 1234, creationTime: '100' }, { pid: 1234, creationTime: '101' })
+    ).toBe(false)
   })
 
   it('does not terminate a different process when an orphan PID has been reused', async () => {
@@ -336,16 +358,19 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
     mkdirSync(workspace, { recursive: true })
     mkdirSync(cliRoot, { recursive: true })
     const markerPath = join(task.stateRoot, `${taskId}.json`)
-    writeFileSync(markerPath, JSON.stringify({
-      profile,
-      workspace,
-      cliRoot,
-      managedRoot: task.managedRoot,
-      workspaceSddl: readDirectorySddl(workspace),
-      cliSddl: readDirectorySddl(cliRoot),
-      pid: process.pid,
-      creationTime: 1
-    }))
+    writeFileSync(
+      markerPath,
+      JSON.stringify({
+        profile,
+        workspace,
+        cliRoot,
+        managedRoot: task.managedRoot,
+        workspaceSddl: readDirectorySddl(workspace),
+        cliSddl: readDirectorySddl(cliRoot),
+        pid: process.pid,
+        creationTime: 1
+      })
+    )
 
     await expect(task.runner.sweepOrphans()).resolves.toBe(1)
     expect(isWindowsProcessRunning(process.pid)).toBe(true)
@@ -385,7 +410,10 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
     const child = spawn(launcherPath, [], {
       shell: false,
       windowsHide: true,
-      env: { SystemRoot: process.env['SystemRoot'], PATH: `${process.env['SystemRoot']}\\System32` },
+      env: {
+        SystemRoot: process.env['SystemRoot'],
+        PATH: `${process.env['SystemRoot']}\\System32`
+      },
       stdio: ['pipe', 'pipe', 'ignore']
     })
     let pending = ''
@@ -401,7 +429,12 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
           const event: unknown = JSON.parse(line)
           if (typeof event === 'object' && event && 'type' in event && event.type === 'started') {
             resolveStarted()
-          } else if (typeof event === 'object' && event && 'type' in event && event.type === 'result') {
+          } else if (
+            typeof event === 'object' &&
+            event &&
+            'type' in event &&
+            event.type === 'result'
+          ) {
             rejectStarted(new Error(JSON.stringify(event)))
           }
         }
@@ -411,7 +444,9 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
     try {
       await Promise.race([
         started,
-        delay(7000).then(() => { throw new Error('Launcher did not start the fake CLI.') })
+        delay(7000).then(() => {
+          throw new Error('Launcher did not start the fake CLI.')
+        })
       ])
       await waitForFile(`${laterMarker}.pid`)
       const grandchildPid = Number(readFileSync(`${laterMarker}.pid`, 'utf8'))
@@ -567,10 +602,12 @@ async function waitForSidAce(path: string, sid: string): Promise<void> {
 }
 
 function hasSidAce(path: string, sid: string): boolean {
-  return execFileSync(profileHelper, ['has-ace', path, sid], {
-    encoding: 'utf8',
-    windowsHide: true
-  }).trim() === 'true'
+  return (
+    execFileSync(profileHelper, ['has-ace', path, sid], {
+      encoding: 'utf8',
+      windowsHide: true
+    }).trim() === 'true'
+  )
 }
 
 function readSidPermissions(path: string, sid: string): string {
@@ -602,7 +639,9 @@ function expectNoTaskResidue(
   expect(isWindowsProcessRunning(pid)).toBe(false)
 }
 
-async function runRawLauncher(input: string): Promise<{ events: unknown[]; exitCode: number | null }> {
+async function runRawLauncher(
+  input: string
+): Promise<{ events: unknown[]; exitCode: number | null }> {
   const child = spawn(launcherPath, [], {
     shell: false,
     windowsHide: true,
@@ -611,13 +650,18 @@ async function runRawLauncher(input: string): Promise<{ events: unknown[]; exitC
   })
   let output = ''
   child.stdout.setEncoding('utf8')
-  child.stdout.on('data', (chunk: string) => { output += chunk })
+  child.stdout.on('data', (chunk: string) => {
+    output += chunk
+  })
   child.stdin.end(input)
   const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
     child.once('error', rejectExit)
     child.once('close', (code) => resolveExit(code))
   })
-  const events = output.split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as unknown)
+  const events = output
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as unknown)
   return { events, exitCode }
 }
 

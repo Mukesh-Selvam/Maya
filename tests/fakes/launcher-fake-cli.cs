@@ -77,6 +77,17 @@ internal static class LauncherFakeCli
                         count -= size;
                     }
                     return 0;
+                case "single-line":
+                    byte[] line = Encoding.UTF8.GetBytes(new string('L', Int32.Parse(args[1])));
+                    Console.OpenStandardOutput().Write(line, 0, line.Length);
+                    return 0;
+                case "injection":
+                    Console.Write(
+                        "<script>alert(1)</script>\u001b[31mRED\u001b[0m" +
+                        "\u001b]0;FAKE_TERMINAL_TITLE\u0007" +
+                        "\u202eapi_key=dev_fake_secret_value_1234567890 " +
+                        "sk-" + new string('A', 32));
+                    return 0;
                 case "hang":
                     Thread.Sleep(Timeout.Infinite);
                     return 0;

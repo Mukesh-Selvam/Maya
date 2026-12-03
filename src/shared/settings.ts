@@ -4,6 +4,7 @@ import type { PolicyApi } from './policy'
 import type { ToolApi } from './tools'
 import type { SystemApi } from './system'
 import type { BrainApi } from './brain'
+import type { CodeAgentApi } from './code-agent'
 
 export const SettingsSchema = z
   .object({
@@ -36,4 +37,5 @@ export interface MayaApi {
   tools: ToolApi
   system: SystemApi
   brain: BrainApi
+  codeAgent: CodeAgentApi
 }

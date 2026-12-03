@@ -15,6 +15,7 @@ import {
 } from 'electron'
 import type { IpcMainInvokeEvent, MenuItemConstructorOptions } from 'electron'
 import { join } from 'path'
+import { existsSync } from 'node:fs'
 import { mkdir } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
@@ -92,6 +93,21 @@ import { BrainMemoryService } from './brain/memory-service'
 import { IntentRouter } from './brain/intent-router'
 import { BrainService } from './brain/brain-service'
 import { CodeAgentProcessRunner } from './tools/code-agent/process-runner'
+import {
+  CodeAgentTaskService,
+  CodeAgentApprovalParamsSchema
+} from './tools/code-agent/task-service'
+import { CodeAgentWorkspaceManager } from './tools/code-agent/workspace-manager'
+import {
+  CodeAgentFakeModeSchema,
+  CodeAgentOutputBatchSchema,
+  CodeAgentStartInputSchema,
+  CodeAgentStateSchema,
+  CodeAgentSummarySchema,
+  CodeAgentTaskIdSchema,
+  CodeAgentTaskSchema
+} from '../shared/code-agent'
+import { isDevFakeCliEnabled } from './tools/code-agent/dev-fake-cli'
 
 let mainWindow: BrowserWindow | null = null
 let tray: Tray | null = null
@@ -107,6 +123,8 @@ let undoJournal: InMemoryUndoJournal | null = null
 let timelineService: TimelineService | null = null
 let brainService: BrainService | null = null
 let codeAgentProcessRunner: CodeAgentProcessRunner | null = null
+let codeAgentTaskService: CodeAgentTaskService | null = null
+let contentQuarantine: ContentQuarantine | null = null
 let trustedAppUrl: string | null = null
 let isQuitting = false
 let codeAgentShutdownPending = false
@@ -126,6 +144,9 @@ const approvedFolderIdArgumentsSchema = z.tuple([ApprovedFolderIdSchema])
 const toolJobIdArgumentsSchema = z.tuple([ToolJobIdSchema])
 const reminderIdArgumentsSchema = z.tuple([ReminderIdSchema])
 const timelineUndoArgumentsSchema = z.tuple([UndoEntrySchema.pick({ id: true }).strict()])
+const codeAgentStartArgumentsSchema = z.tuple([CodeAgentStartInputSchema])
+const codeAgentTaskIdArgumentsSchema = z.tuple([CodeAgentTaskIdSchema])
+const codeAgentFakeModeArgumentsSchema = z.tuple([CodeAgentFakeModeSchema])
 const killSwitch = new KillSwitch()
 const approvalCoordinator = new ApprovalCoordinator(randomUUID)
 
@@ -152,6 +173,11 @@ const requireStore = (): LocalStore => {
 const requirePolicyEngine = (): PolicyEngine => {
   if (!policyEngine) throw new Error('The policy engine is not initialized.')
   return policyEngine
+}
+
+const requireCodeAgentTaskService = (): CodeAgentTaskService => {
+  if (!codeAgentTaskService) throw new Error('The Code Agent task service is unavailable.')
+  return codeAgentTaskService
 }
 
 const initializeCodeAgentProcessRunner = async (): Promise<void> => {
@@ -184,7 +210,9 @@ const initializeCodeAgentProcessRunner = async (): Promise<void> => {
       if (entry.cleanupOk !== undefined) payload['cleanupOk'] = entry.cleanupOk
       if (entry.reason) payload['reason'] = entry.reason
       requireStore().appendAuditEntry(`code_agent.${entry.action}`, payload)
-    }
+    },
+    onOutput: (taskId, output) => codeAgentTaskService?.handleOutput(taskId, output),
+    onStarted: (taskId) => codeAgentTaskService?.markIsolationVerified(taskId)
   })
   try {
     await runner.sweepOrphans()
@@ -330,6 +358,19 @@ const initializePolicyEngine = (): void => {
       }
     ]
   })
+  manifests.register({
+    id: 'code-agent',
+    actions: [
+      {
+        id: 'run-task',
+        name: 'Run Code Agent task',
+        description:
+          'Run the selected coding CLI in its isolated Maya workspace. Network access is disabled.',
+        tier: 3,
+        inputSchema: CodeAgentApprovalParamsSchema
+      }
+    ]
+  })
   toolPluginLoader.seal()
 
   policyEngine = new PolicyEngine({
@@ -385,6 +426,7 @@ const initializeGatewayService = (): void => {
 const initializeBrainService = (): void => {
   const ollama = new OllamaAdapter()
   const quarantine = new ContentQuarantine(ollama)
+  contentQuarantine = quarantine
   const memory = new BrainMemoryService(requireStore(), (text) => ollama.embed(text), randomUUID)
   const router = new IntentRouter(
     ollama,
@@ -404,6 +446,56 @@ const initializeBrainService = (): void => {
     randomUUID,
     quarantine
   )
+}
+
+const initializeCodeAgentTaskService = async (): Promise<void> => {
+  if (!codeAgentProcessRunner) return
+  const managedRoot = join(app.getPath('userData'), 'code-agent')
+  const workspaceManager = new CodeAgentWorkspaceManager({
+    rootPath: join(managedRoot, 'tasks'),
+    applicationRoot: app.getAppPath(),
+    protectedRoots: [app.getPath('userData')]
+  })
+  const devFakeCli = isDevFakeCliEnabled(app.isPackaged, process.env['MAYA_DEV_FAKE_CLI'])
+    ? {
+        executablePath: join(process.cwd(), 'build', 'native', 'MayaFakeCodeAgentCli.exe'),
+        sourcePath: join(process.cwd(), 'tests', 'fakes', 'code-agent-dev-workspace')
+      }
+    : undefined
+  if (
+    devFakeCli &&
+    (!existsSync(devFakeCli.executablePath) || !existsSync(devFakeCli.sourcePath))
+  ) {
+    throw new Error('The development fake CLI or its workspace seed is missing.')
+  }
+  const service = new CodeAgentTaskService({
+    runner: codeAgentProcessRunner,
+    workspaceManager,
+    store: requireStore(),
+    policyEngine: requirePolicyEngine(),
+    approvals: approvalCoordinator,
+    killSwitch,
+    devFakeCli,
+    getQuarantine: () => {
+      if (!contentQuarantine) throw new Error('Content quarantine is not initialized.')
+      return contentQuarantine
+    },
+    onTaskChanged: (task) => {
+      const validatedTask = CodeAgentTaskSchema.parse(task)
+      for (const window of BrowserWindow.getAllWindows()) {
+        if (!window.isDestroyed()) window.webContents.send('code-agent:task-changed', validatedTask)
+      }
+    },
+    onOutput: (batch) => {
+      const validatedBatch = CodeAgentOutputBatchSchema.parse(batch)
+      for (const window of BrowserWindow.getAllWindows()) {
+        if (!window.isDestroyed()) window.webContents.send('code-agent:output', validatedBatch)
+      }
+    },
+    reportError: (error) => console.error('Code Agent task failed.', error)
+  })
+  await service.initialize()
+  codeAgentTaskService = service
 }
 
 const initializeTools = (): void => {
@@ -560,6 +652,76 @@ const registerPolicyIpc = (): void => {
       return DemoActionResultSchema.parse(result)
     }
   )
+}
+
+const registerCodeAgentIpc = (): void => {
+  ipcMain.handle('code-agent:get-state', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    noArgumentsSchema.parse(args)
+    return CodeAgentStateSchema.parse(await requireCodeAgentTaskService().getState())
+  })
+
+  ipcMain.handle(
+    'code-agent:choose-source',
+    async (event: IpcMainInvokeEvent, ...args: unknown[]): Promise<string | null> => {
+      requireTrustedMainWindow(event)
+      noArgumentsSchema.parse(args)
+      if (!mainWindow || mainWindow.isDestroyed()) throw new Error('Maya window is unavailable.')
+      const result = await dialog.showOpenDialog(mainWindow, {
+        title: 'Choose a project folder to copy into the isolated workspace',
+        properties: ['openDirectory']
+      })
+      return result.canceled ? null : (result.filePaths[0] ?? null)
+    }
+  )
+
+  ipcMain.handle('code-agent:start', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [input] = codeAgentStartArgumentsSchema.parse(args)
+    return CodeAgentTaskSchema.parse(await requireCodeAgentTaskService().start(input))
+  })
+
+  ipcMain.handle('code-agent:run-fake', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    if (!isDevFakeCliEnabled(app.isPackaged, process.env['MAYA_DEV_FAKE_CLI'])) {
+      throw new Error('The developer fake CLI is available only through npm run dev.')
+    }
+    const [mode] = codeAgentFakeModeArgumentsSchema.parse(args)
+    return CodeAgentTaskSchema.parse(await requireCodeAgentTaskService().runFake(mode))
+  })
+
+  ipcMain.handle('code-agent:cancel', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [input] = codeAgentTaskIdArgumentsSchema.parse(args)
+    await requireCodeAgentTaskService().cancel(input.taskId)
+  })
+
+  ipcMain.handle('code-agent:kill-all', (event: IpcMainInvokeEvent, ...args: unknown[]): void => {
+    requireTrustedMainWindow(event)
+    noArgumentsSchema.parse(args)
+    setKillSwitch(true)
+  })
+
+  ipcMain.handle('code-agent:summarize', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [input] = codeAgentTaskIdArgumentsSchema.parse(args)
+    return CodeAgentSummarySchema.parse(await requireCodeAgentTaskService().summarize(input.taskId))
+  })
+
+  ipcMain.handle(
+    'code-agent:delete-saved-output',
+    async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+      requireTrustedMainWindow(event)
+      const [input] = codeAgentTaskIdArgumentsSchema.parse(args)
+      await requireCodeAgentTaskService().deleteSavedOutput(input.taskId)
+    }
+  )
+
+  ipcMain.handle('code-agent:clear-history', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    noArgumentsSchema.parse(args)
+    requireCodeAgentTaskService().clearHistory()
+  })
 }
 
 const registerGatewayIpc = (): void => {
@@ -965,8 +1127,10 @@ if (!hasSingleInstanceLock) {
       initializeReminderService()
       initializeGatewayService()
       initializeBrainService()
+      await initializeCodeAgentTaskService()
       registerStorageIpc()
       registerPolicyIpc()
+      registerCodeAgentIpc()
       registerGatewayIpc()
       registerBrainIpc()
       registerToolsIpc()
@@ -991,16 +1155,19 @@ app.on('before-quit', (event) => {
   if (codeAgentProcessRunner && !codeAgentShutdownPending) {
     event.preventDefault()
     codeAgentShutdownPending = true
-    void codeAgentProcessRunner.dispose().then(() => {
-      codeAgentProcessRunner = null
-      isQuitting = true
-      app.quit()
-    }).catch((error: unknown) => {
-      reportSafetyError('Code Agent shutdown cleanup failed', error)
-      codeAgentProcessRunner = null
-      isQuitting = true
-      app.quit()
-    })
+    void codeAgentProcessRunner
+      .dispose()
+      .then(() => {
+        codeAgentProcessRunner = null
+        isQuitting = true
+        app.quit()
+      })
+      .catch((error: unknown) => {
+        reportSafetyError('Code Agent shutdown cleanup failed', error)
+        codeAgentProcessRunner = null
+        isQuitting = true
+        app.quit()
+      })
     return
   }
   brainService?.cancelAllPlans()

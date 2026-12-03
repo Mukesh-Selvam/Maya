@@ -1,0 +1,277 @@
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ContentQuarantine } from '../../src/main/brain/content-quarantine'
+import { ApprovalCoordinator } from '../../src/main/policy/approval-coordinator'
+import { InMemoryUndoJournal } from '../../src/main/policy/undo-journal'
+import { KillSwitch } from '../../src/main/policy/kill-switch'
+import { PolicyEngine } from '../../src/main/policy/policy-engine'
+import { ToolManifestRegistry } from '../../src/main/policy/tool-manifest'
+import { LocalStore } from '../../src/main/store/database'
+import type { CodeCliAdapter, DetectedCodeCli } from '../../src/main/tools/code-agent/cli-adapter'
+import {
+  CodeAgentApprovalParamsSchema,
+  CodeAgentTaskService
+} from '../../src/main/tools/code-agent/task-service'
+import { CodeAgentWorkspaceManager } from '../../src/main/tools/code-agent/workspace-manager'
+import { CODE_AGENT_NETWORK_STATUS } from '../../src/shared/code-agent'
+
+const isWindows = process.platform === 'win32'
+const createdRoots: string[] = []
+
+afterEach(() => {
+  for (const root of createdRoots.splice(0)) rmSync(root, { recursive: true, force: true })
+})
+
+describe.skipIf(!isWindows)('Code Agent task service', () => {
+  it('requires Tier 3 approval and forwards only redacted output to the renderer', async () => {
+    const root = mkdtempSync(join(process.cwd(), 'maya-code-agent-service-'))
+    createdRoots.push(root)
+    const sourcePath = join(root, 'source-project')
+    const managedRoot = join(root, 'managed')
+    mkdirSync(sourcePath)
+    writeFileSync(join(sourcePath, 'readme.txt'), 'safe project text')
+    const store = new LocalStore(join(root, 'maya.sqlite'))
+    const approvals = new ApprovalCoordinator()
+    const killSwitch = new KillSwitch()
+    const manifests = new ToolManifestRegistry()
+    manifests.register({
+      id: 'code-agent',
+      actions: [
+        {
+          id: 'run-task',
+          name: 'Run Code Agent task',
+          description: 'Run in a restricted offline workspace.',
+          tier: 3,
+          inputSchema: CodeAgentApprovalParamsSchema
+        }
+      ]
+    })
+    manifests.seal()
+    const policyEngine = new PolicyEngine({
+      approvals,
+      audit: { record: () => undefined },
+      undoJournal: new InMemoryUndoJournal(),
+      killSwitch,
+      manifests,
+      createId: randomUUID
+    })
+    const adapter: CodeCliAdapter = {
+      id: 'offline-fake',
+      displayName: 'Offline fake CLI',
+      commandNames: ['offline-fake'],
+      networkMode: 'offline-capable',
+      buildArguments: (message) => ['--task', message]
+    }
+    const detectedCli: DetectedCodeCli = {
+      adapterId: adapter.id,
+      displayName: adapter.displayName,
+      commandPath: 'C:\\Maya\\offline-fake.exe',
+      executablePath: 'C:\\Maya\\offline-fake.exe',
+      prefixArguments: [],
+      version: 'test',
+      versionSource: 'unavailable-without-execution',
+      networkMode: 'offline-capable',
+      launchable: true
+    }
+    const tasks: Array<{ id: string; status: string }> = []
+    const outputBatches: Array<{ taskId: string; text: string }> = []
+    const serviceRef: { current: CodeAgentTaskService | undefined } = { current: undefined }
+    const rawOutput = 'completed api_key=raw_secret_value_1234567890\n'
+    const runner = {
+      run: vi.fn(async (request: { taskId: string }) => {
+        serviceRef.current?.markIsolationVerified(request.taskId)
+        serviceRef.current?.handleOutput(request.taskId, {
+          stream: 'stdout',
+          data: Buffer.from(rawOutput)
+        })
+        return {
+          taskId: request.taskId,
+          outcome: 'exited' as const,
+          exitCode: 0,
+          pid: 100,
+          creationTime: '1000',
+          stdout: Buffer.from(rawOutput),
+          stderr: Buffer.alloc(0)
+        }
+      }),
+      cancel: vi.fn(async () => undefined)
+    }
+    const route = vi.fn()
+    const planner = vi.fn()
+    const chat = vi.fn()
+    const quarantine = new ContentQuarantine({
+      structuredChat: async () => JSON.stringify({ summaries: [{ summary: 'Safe summary.' }] })
+    })
+    const service = new CodeAgentTaskService({
+      runner,
+      workspaceManager: new CodeAgentWorkspaceManager({
+        rootPath: join(managedRoot, 'tasks'),
+        applicationRoot: join(root, 'maya-app'),
+        protectedRoots: [join(root, 'maya-app')]
+      }),
+      store,
+      policyEngine,
+      approvals,
+      killSwitch,
+      adapters: [adapter],
+      detectClis: async () => [detectedCli],
+      onTaskChanged: (task) => tasks.push({ id: task.id, status: task.status }),
+      onOutput: (batch) => outputBatches.push({ taskId: batch.taskId, text: batch.text }),
+      getQuarantine: () => quarantine
+    })
+    serviceRef.current = service
+
+    try {
+      await service.initialize()
+      const task = await service.start({
+        adapterId: adapter.id,
+        sourcePath,
+        message: 'Fix the test suite',
+        saveRedactedOutput: false
+      })
+      expect(task.status).toBe('queued')
+      expect(existsSync(task.workspacePath)).toBe(false)
+      expect(runner.run).not.toHaveBeenCalled()
+
+      await waitFor(() => approvals.listPending().length === 1)
+      const approval = approvals.listPending()[0]
+      expect(approval?.tier).toBe(3)
+      const details = JSON.parse(approval?.details ?? '{}') as {
+        exactArgumentList: string[]
+        network: string
+        workspace: string
+      }
+      expect(details.exactArgumentList).toEqual(['--task', 'Fix the test suite'])
+      expect(details.workspace).toBe(task.workspacePath)
+      expect(details.network).toBe(CODE_AGENT_NETWORK_STATUS)
+
+      approvals.respond(approval!.id, approval!.actionHash, true)
+      await waitFor(() =>
+        tasks.some((entry) => entry.id === task.id && entry.status === 'finished')
+      )
+      await waitFor(() => outputBatches.some((batch) => batch.taskId === task.id))
+
+      const visibleOutput = outputBatches
+        .filter((batch) => batch.taskId === task.id)
+        .map((batch) => batch.text)
+        .join('')
+      expect(visibleOutput).toContain('[REDACTED]')
+      expect(visibleOutput).not.toContain('raw_secret_value_1234567890')
+      expect(store.listCodeAgentTasks()[0]?.saveRedactedOutput).toBe(false)
+      expect(store.listCodeAgentTasks()[0]?.status).toBe('finished')
+      expect(route).not.toHaveBeenCalled()
+      expect(planner).not.toHaveBeenCalled()
+      expect(chat).not.toHaveBeenCalled()
+
+      const summary = await service.summarize(task.id)
+      expect(summary.label).toBe('AI summary of untrusted output')
+    } finally {
+      service.dispose()
+      store.close()
+    }
+  })
+
+  it('cancels a queued approval without creating the workspace or starting the CLI', async () => {
+    const root = mkdtempSync(join(process.cwd(), 'maya-code-agent-cancel-'))
+    createdRoots.push(root)
+    const sourcePath = join(root, 'source-project')
+    mkdirSync(sourcePath)
+    writeFileSync(join(sourcePath, 'readme.txt'), 'safe project text')
+    const store = new LocalStore(join(root, 'maya.sqlite'))
+    const approvals = new ApprovalCoordinator()
+    const killSwitch = new KillSwitch()
+    const adapter: CodeCliAdapter = {
+      id: 'offline-fake',
+      displayName: 'Offline fake CLI',
+      commandNames: ['offline-fake'],
+      networkMode: 'offline-capable',
+      buildArguments: (message) => ['--task', message]
+    }
+    const detectedCli: DetectedCodeCli = {
+      adapterId: adapter.id,
+      displayName: adapter.displayName,
+      commandPath: 'C:\\Maya\\offline-fake.exe',
+      executablePath: 'C:\\Maya\\offline-fake.exe',
+      prefixArguments: [],
+      version: 'test',
+      versionSource: 'unavailable-without-execution',
+      networkMode: 'offline-capable',
+      launchable: true
+    }
+    const manifests = new ToolManifestRegistry()
+    manifests.register({
+      id: 'code-agent',
+      actions: [
+        {
+          id: 'run-task',
+          name: 'Run Code Agent task',
+          description: 'Run in a restricted offline workspace.',
+          tier: 3,
+          inputSchema: CodeAgentApprovalParamsSchema
+        }
+      ]
+    })
+    manifests.seal()
+    const runner = { run: vi.fn(), cancel: vi.fn(async () => undefined) }
+    const service = new CodeAgentTaskService({
+      runner,
+      workspaceManager: new CodeAgentWorkspaceManager({
+        rootPath: join(root, 'managed', 'tasks'),
+        applicationRoot: join(root, 'maya-app'),
+        protectedRoots: [join(root, 'maya-app')]
+      }),
+      store,
+      policyEngine: new PolicyEngine({
+        approvals,
+        audit: { record: () => undefined },
+        undoJournal: new InMemoryUndoJournal(),
+        killSwitch,
+        manifests,
+        createId: randomUUID
+      }),
+      approvals,
+      killSwitch,
+      adapters: [adapter],
+      detectClis: async () => [detectedCli],
+      onTaskChanged: () => undefined,
+      onOutput: () => undefined,
+      getQuarantine: () =>
+        new ContentQuarantine({
+          structuredChat: async () => JSON.stringify({ summaries: [{ summary: 'unused' }] })
+        })
+    })
+    try {
+      await service.initialize()
+      const task = await service.start({
+        adapterId: adapter.id,
+        sourcePath,
+        message: 'Stop before execution',
+        saveRedactedOutput: false
+      })
+      await service.cancel(task.id)
+      await waitFor(() =>
+        service
+          .getState()
+          .then((state) =>
+            state.tasks.some((entry) => entry.id === task.id && entry.status === 'killed')
+          )
+      )
+      expect(approvals.listPending()).toHaveLength(0)
+      expect(runner.run).not.toHaveBeenCalled()
+      expect(existsSync(task.workspacePath)).toBe(false)
+    } finally {
+      service.dispose()
+      store.close()
+    }
+  })
+})
+
+async function waitFor(check: () => boolean | Promise<boolean>): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (await check()) return
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  throw new Error('Timed out waiting for the Code Agent task state.')
+}

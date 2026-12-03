@@ -233,7 +233,21 @@ export class CodeAgentWorkspaceManager {
     this.initialized = true
   }
 
-  async createWorkspace(sourceRoot: string, taskId = randomUUID()): Promise<CodeAgentWorkspace> {
+  workspacePathFor(taskId: string): string {
+    if (!isUuid(taskId)) {
+      throw new CodeAgentWorkspaceError('invalid_task', 'Task identifiers must be UUIDs.')
+    }
+    const taskPath = normalizeWindowsPath(join(this.rootPath, taskId))
+    if (!isWindowsPathInside(this.rootPath, taskPath)) {
+      throw new CodeAgentWorkspaceError('workspace_invalid', 'The task path escaped the Maya root.')
+    }
+    return taskPath
+  }
+
+  async createWorkspace(
+    sourceRoot: string,
+    taskId: string = randomUUID()
+  ): Promise<CodeAgentWorkspace> {
     await this.initialize()
     if (!isUuid(taskId)) {
       throw new CodeAgentWorkspaceError('invalid_task', 'Task identifiers must be UUIDs.')
@@ -276,13 +290,7 @@ export class CodeAgentWorkspaceManager {
         throw new CodeAgentWorkspaceError('workspace_invalid', 'The source must be a directory.')
       }
 
-      taskPath = normalizeWindowsPath(join(this.rootPath, taskId))
-      if (!isWindowsPathInside(this.rootPath, taskPath)) {
-        throw new CodeAgentWorkspaceError(
-          'workspace_invalid',
-          'The task path escaped the Maya root.'
-        )
-      }
+      taskPath = this.workspacePathFor(taskId)
       try {
         await mkdir(taskPath)
       } catch (error) {

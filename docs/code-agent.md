@@ -203,12 +203,12 @@ avoid killing a different process after PID reuse.
 
 Alt+M is connected to the shared kill switch; the runner subscribes to it,
 cancels active jobs, and rejects new starts while the switch is engaged. The
-runner is initialized and swept on application startup, but this phase does
-not add a renderer task card, a user-facing launch flow, diff review/copy-out,
-approval UI, or output-to-planner integration. CLI output remains untrusted
-bytes delivered only through the runner callback; no model/planner path is
-wired in this phase. Audit events record lifecycle metadata and process
-identity, not output or file contents.
+runner is initialized and swept on application startup. Phase 10d adds the
+renderer task card, launch flow, and approval UI, but not diff review or
+copy-out. CLI output remains untrusted and is delivered to the renderer only
+after main-process sanitization and redaction. No planner or chat-context path
+is wired to task output; an explicitly requested summary is the sole model
+path and goes through `ContentQuarantine`.
 
 ### Isolation setup failure handling
 
@@ -274,13 +274,112 @@ model request, or paid API was used. All 17 Windows process-runner tests passed:
 | Native orphan sweep preserves a process with a reused PID | Pass |
 | Simulated crash cleanup removes profile and SID ACEs and kills processes | Pass |
 
-`npm run typecheck`, `npm run build`, and `npm test` passed. The full suite
-reported 17 files and 143 tests passed, with one intentional skip:
+`npm run typecheck`, `npm run build`, and `npm test` passed in the Phase 10c
+validation. The then-current full suite reported 17 files and 143 tests
+passed, with one intentional skip:
 `live Ollama routing evaluation` is guarded by `MAYA_ROUTING_EVAL=1`; it was
 not enabled, so no model was called. The Windows-only process-runner suite did
 not skip any cases on the tested host.
 
 `npm run lint` still exits nonzero because the frozen
 `src/main/brain/intent-router.ts` has an existing unused `_allowedToolNames`
-error at line 376. The run also reports 104 Prettier warnings. The frozen
+error at line 376. The then-current run also reported 104 Prettier warnings. The frozen
 router was not changed to clear its error.
+
+## Phase 10d: Code Agent task card and output
+
+The Code Agent screen detects CLIs but enables starts only for an
+`offline-capable` adapter. In this phase the registered CLIs are
+network-required or configuration-dependent, so the real start button stays
+disabled until an offline adapter is available. Tests use a fake adapter and
+runner; no real CLI, model request, or paid API is used.
+
+Starting a task takes the project folder and task text from the user's own
+form. The Tier 3 approval card shows the CLI name, verified executable path,
+exact argument list, source folder, task workspace, limits, and current network
+status. Workspace copying and CLI execution occur only after approval. The
+task card reports queued, running, cancelling, finished, failed, or killed,
+elapsed time, timeout, output cap, memory cap, AppContainer status, workspace,
+and network status. Cancel acts on one task. Kill All calls the same main
+process kill-switch path as Alt+M.
+
+Each output stream is decoded and sanitized in the main process before it can
+cross IPC. ANSI/CSI and OSC terminal sequences, terminal-title sequences,
+control characters, bidi overrides, and zero-width characters are removed;
+key-shaped strings and private-key blocks are redacted. Lines exceeding
+16,384 characters are omitted. The main process batches output at no more than
+16 KiB every 50 ms and retains at most 512 KiB per task. The renderer applies
+defensive sanitization/redaction again, then keeps at most 1,000 lines and
+512 KiB and virtualizes the visible list. React renders the output as text
+nodes only; it does not interpret Markdown or HTML or create clickable links.
+The card labels all output untrusted and reports launcher-cap truncation.
+
+The normal task-history table stores metadata only. Output persistence is off
+by default; when the user explicitly opts in, only redacted output is stored.
+An explicit summary request sanitizes and redacts the retained output again,
+then sends it to `ContentQuarantine`; the displayed result is labelled
+**“AI summary of untrusted output”**. Raw output is never sent to the router,
+planner, or conversation history.
+
+Policy rechecks kill-switch state immediately after an approval resolves and
+again after the `started` audit entry, immediately before executing the action.
+The task cancellation predicate is checked at both points as well; the final
+kill-switch check takes precedence. If the task is cancelled before the
+approval card is created, the policy audit records `outcome:
+approval-denied`, `denialReason: cancelled` (and may include the preceding
+`approval-requested` entry if cancellation races card creation). These entries
+contain action/task metadata and the action hash, never parameters. If a
+cancellation predicate throws, execution is denied with `policy_error`.
+
+Focused tests cover ANSI/OSC and title stripping, bidi/zero-width/control
+characters, key redaction, 10 MiB output and overlong lines, HTML/script text,
+bounded virtualized rendering, component status and cancellation behavior,
+Tier 3 approval before workspace creation, cancellation before approval,
+redacted IPC output, metadata-only persistence, explicit quarantined summary,
+and the task-service boundary from router/planner/chat APIs.
+
+Not implemented in this phase: diff review, exact-diff approval, copy-out,
+one-click revert, and a production offline CLI adapter. Task output is
+in-memory unless the user opts in to redacted persistence. A real offline CLI
+start has therefore not been verified by this UI phase; the restricted
+launcher is separately covered by the Phase 10c fake-CLI report above.
+
+### Phase 10d validation
+
+On the same Windows 11 build described above, `npm run typecheck`, `npm run
+build`, and `npm test` passed. `npm run dev` built the main and preload
+processes, started the renderer server, and returned HTTP 200; the temporary
+dev process was stopped afterward. The UI was not manually exercised. The
+final full suite reported 21 test files and
+160 tests passed, with one intentional skip: `live Ollama routing evaluation`
+requires `MAYA_ROUTING_EVAL=1` and was not run. The new Code Agent tests have
+no skips. Targeted ESLint over the changed Code Agent and policy files passed.
+Full `npm run lint` remains nonzero only for the existing frozen-router
+`_allowedToolNames` error at line 376; it reported 109 Prettier warnings. The
+router was not edited.
+
+## Development fake CLI and saved-output deletion
+
+`npm run dev` compiles the local fake CLI and sets `MAYA_DEV_FAKE_CLI=1`.
+The development-only button is exposed only when the app is unpackaged and that
+explicit flag is present; packaged builds reject the IPC request as well. Its
+fixed modes cover injection-like output, 10 MiB output, one long line, hangs,
+detached children, and writes during cancellation. Every mode goes through the
+normal Tier 3 approval, restricted runner, sanitization, output buffer, and
+cleanup path. It makes no model or paid API calls and accepts no renderer-built
+CLI arguments.
+
+The Code Agent screen can delete saved output for a finished task or clear all
+task history. Both operations use trusted-sender IPC; clearing history is
+refused while any task is active. Turning output persistence off writes
+`NULL`, not the previous value. Before a successful deletion returns, the
+store enables SQLite `secure_delete`, truncates the WAL checkpoint, runs
+`VACUUM`, and checkpoints again. Tests reopen and scan the database and any
+sidecar files to confirm deleted output bytes are absent.
+
+### Latest validation
+
+On this Windows 11 machine, `npm run build:fake-cli`, `npm run build`,
+`npm test`, changed-file ESLint, and changed-file Prettier checks passed.
+The full suite reported 22 test files, 164 passed, and one existing intentional
+skip for live Ollama routing. The renderer was not manually exercised.

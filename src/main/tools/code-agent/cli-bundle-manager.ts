@@ -4,7 +4,8 @@ import { createReadStream } from 'node:fs'
 import { copyFile, lstat, mkdir, readdir, realpath, rm, stat } from 'node:fs/promises'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
-const SECRET_NAME = /(^|[\\/])(?:\.env[^\\/]*|\.npmrc|\.git|\.aws|\.azure|\.gcloud|\.ssh|\.gnupg|\.kube|\.docker|credentials?|secrets?)(?:[\\/]|$)|\.(?:key|pem|crt|cer|p12|pfx|p8|der|jks|keystore)$/i
+const SECRET_NAME =
+  /(^|[\\/])(?:\.env[^\\/]*|\.npmrc|\.git|\.aws|\.azure|\.gcloud|\.ssh|\.gnupg|\.kube|\.docker|credentials?|secrets?)(?:[\\/]|$)|\.(?:key|pem|crt|cer|p12|pfx|p8|der|jks|keystore)$/i
 const RUNTIME_EXTENSIONS = new Set(['.dll', '.dat', '.bin', '.json', '.node'])
 const MAX_FILES = 20_000
 const MAX_BYTES = 1024 * 1024 * 1024
@@ -31,7 +32,11 @@ export class CodeAgentCliBundleManager {
     if (!/^[a-z0-9][a-z0-9-]{0,63}$/i.test(request.adapterId)) {
       throw new Error('Invalid Code Agent adapter identifier.')
     }
-    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(request.taskId)) {
+    if (
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+        request.taskId
+      )
+    ) {
       throw new Error('Invalid Code Agent task identifier.')
     }
 
@@ -67,7 +72,9 @@ export class CodeAgentCliBundleManager {
         const source = await assertRegularFile(argument)
         const packageRoot = await findPackageRoot(dirname(source))
         if (!packageRoot) {
-          throw new Error('An absolute CLI prefix argument is not inside a package with a manifest.')
+          throw new Error(
+            'An absolute CLI prefix argument is not inside a package with a manifest.'
+          )
         }
         const packageName = `package-${index}`
         const targetRoot = join(rootPath, packageName)
@@ -159,7 +166,8 @@ async function copyTree(sourceRoot: string, targetRoot: string): Promise<void> {
         throw new Error('CLI bundle contains a link or special file.')
       }
       const resolved = await realpath(source)
-      if (!isInside(resolvedRoot, resolved)) throw new Error('CLI package escapes its resolved root.')
+      if (!isInside(resolvedRoot, resolved))
+        throw new Error('CLI package escapes its resolved root.')
       if (metadata.isDirectory()) {
         await mkdir(target)
         await visit(source, target)

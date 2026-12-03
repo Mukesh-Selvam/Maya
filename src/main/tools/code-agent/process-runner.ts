@@ -6,14 +6,16 @@ import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import type { CodeCliInvocation, DetectedCodeCli } from './cli-adapter'
 import { CodeAgentCliBundleManager, type CodeAgentCliBundle } from './cli-bundle-manager'
 import type { KillSwitch } from '../../policy/kill-switch'
+import { CODE_AGENT_LIMITS } from '../../../shared/code-agent'
 
-export const PINNED_LAUNCHER_SHA256 = '6861c1ea06ffcd01c9293a2d35acb56c78d15cdc6c71d0a9d692d90a5e0ff1c7'
+export const PINNED_LAUNCHER_SHA256 =
+  '6861c1ea06ffcd01c9293a2d35acb56c78d15cdc6c71d0a9d692d90a5e0ff1c7'
 
 const DEFAULT_LIMITS = Object.freeze({
-  timeoutMs: 10 * 60 * 1000,
-  maxStdoutBytes: 1024 * 1024,
-  maxStderrBytes: 1024 * 1024,
-  maxMemoryBytes: 512 * 1024 * 1024,
+  timeoutMs: CODE_AGENT_LIMITS.timeoutMs,
+  maxStdoutBytes: CODE_AGENT_LIMITS.maxOutputBytes,
+  maxStderrBytes: CODE_AGENT_LIMITS.maxOutputBytes,
+  maxMemoryBytes: CODE_AGENT_LIMITS.maxMemoryBytes,
   maxProcesses: 16
 })
 
@@ -67,6 +69,7 @@ export interface CodeAgentProcessRunnerOptions {
   expectedLauncherSha256?: string
   onAudit: (event: CodeAgentAuditEvent) => void | Promise<void>
   onOutput?: (taskId: string, event: CodeAgentProcessEvent) => void
+  onStarted?: (taskId: string, process: LauncherStartedEvent) => void
   killSwitch?: KillSwitch
   launcherSpawn?: typeof spawn
   beforeLauncherSpawn?: (stagedPath: string) => void
@@ -133,10 +136,12 @@ export class CodeAgentProcessRunner {
 
   async run(request: CodeAgentTaskRequest): Promise<CodeAgentProcessResult> {
     if (this.shuttingDown) throw new Error('Code Agent process runner is shutting down.')
-    if (this.options.killSwitch?.isEnabled) throw new Error('Code Agent tasks are blocked by the kill switch.')
+    if (this.options.killSwitch?.isEnabled)
+      throw new Error('Code Agent tasks are blocked by the kill switch.')
     const taskId = request.taskId ?? randomUUID()
     validateTaskId(taskId)
-    if (this.tasks.has(taskId)) throw new Error('A Code Agent task with this identifier is already running.')
+    if (this.tasks.has(taskId))
+      throw new Error('A Code Agent task with this identifier is already running.')
 
     let resolveTask!: (result: CodeAgentProcessResult) => void
     let rejectTask!: (error: Error) => void
@@ -146,9 +151,11 @@ export class CodeAgentProcessRunner {
     })
     const state: TaskState = { promise }
     this.tasks.set(taskId, state)
-    void this.execute(taskId, request, state).then(resolveTask, rejectTask).finally(() => {
-      if (this.tasks.get(taskId) === state) this.tasks.delete(taskId)
-    })
+    void this.execute(taskId, request, state)
+      .then(resolveTask, rejectTask)
+      .finally(() => {
+        if (this.tasks.get(taskId) === state) this.tasks.delete(taskId)
+      })
     return promise
   }
 
@@ -197,8 +204,12 @@ export class CodeAgentProcessRunner {
     }
     const output = await this.runLauncherRequest(request)
     const result = output.find((event) => isRecord(event) && event['type'] === 'result')
-    if (!result || !isRecord(result) || result['outcome'] !== 'swept' ||
-      typeof result['removed'] !== 'number') {
+    if (
+      !result ||
+      !isRecord(result) ||
+      result['outcome'] !== 'swept' ||
+      typeof result['removed'] !== 'number'
+    ) {
       throw new Error('Launcher orphan sweep returned an invalid result.')
     }
     await this.options.onAudit({
@@ -245,8 +256,11 @@ export class CodeAgentProcessRunner {
         executablePath: request.detectedCli.executablePath,
         prefixArguments: request.prefixArguments
       })
-      if (!request.prefixArguments.every((argument, index) =>
-        request.invocation.args[index] === argument)) {
+      if (
+        !request.prefixArguments.every(
+          (argument, index) => request.invocation.args[index] === argument
+        )
+      ) {
         throw new Error('CLI arguments do not match the detected adapter prefix.')
       }
       if (state.cancelReason) throw new Error('Code Agent task cancelled before launch.')
@@ -255,7 +269,10 @@ export class CodeAgentProcessRunner {
         operation: 'run',
         taskId,
         executable: bundle.executablePath,
-        args: [...bundle.prefixArguments, ...request.invocation.args.slice(request.prefixArguments.length)],
+        args: [
+          ...bundle.prefixArguments,
+          ...request.invocation.args.slice(request.prefixArguments.length)
+        ],
         workspace: await realpath(request.workspacePath),
         cliRoot: await realpath(bundle.rootPath),
         managedRoot,
@@ -293,10 +310,13 @@ export class CodeAgentProcessRunner {
           child.once('close', (code, signal) => resolveClose({ code, signal }))
         }
       )
-      const taskTimeout = setTimeout(() => {
-        state.cancelReason = 'timeout'
-        if (state.child && !state.child.killed) state.child.kill()
-      }, (request.timeoutMs ?? DEFAULT_LIMITS.timeoutMs) + 5000)
+      const taskTimeout = setTimeout(
+        () => {
+          state.cancelReason = 'timeout'
+          if (state.child && !state.child.killed) state.child.kill()
+        },
+        (request.timeoutMs ?? DEFAULT_LIMITS.timeoutMs) + 5000
+      )
       let protocolResult: { events: unknown[]; stdout: Buffer; stderr: Buffer }
       let closeResult: { code: number | null; signal: NodeJS.Signals | null }
       try {
@@ -397,12 +417,19 @@ export class CodeAgentProcessRunner {
             const event: unknown = JSON.parse(line)
             events.push(event)
             if (isRecord(event) && event['type'] === 'started') {
-              if (!isStartedEvent(event)) throw new Error('Launcher supplied an invalid process identity.')
+              if (!isStartedEvent(event))
+                throw new Error('Launcher supplied an invalid process identity.')
+              this.options.onStarted?.(taskId, event)
             } else if (isRecord(event) && event['type'] === 'cleanup') {
-              if (typeof event['ok'] !== 'boolean') throw new Error('Launcher cleanup frame is malformed.')
+              if (typeof event['ok'] !== 'boolean')
+                throw new Error('Launcher cleanup frame is malformed.')
               state.cleanupOk = event['ok']
-            } else if (isRecord(event) && (event['type'] === 'stdout' || event['type'] === 'stderr')) {
-              if (typeof event['data'] !== 'string') throw new Error('Launcher output frame is malformed.')
+            } else if (
+              isRecord(event) &&
+              (event['type'] === 'stdout' || event['type'] === 'stderr')
+            ) {
+              if (typeof event['data'] !== 'string')
+                throw new Error('Launcher output frame is malformed.')
               const bytes = Buffer.from(event['data'], 'base64')
               if (bytes.toString('base64') !== event['data']) {
                 throw new Error('Launcher output frame is not canonical base64.')
@@ -427,7 +454,9 @@ export class CodeAgentProcessRunner {
               this.options.onOutput?.(taskId, { stream: event['type'], data: bytes })
             }
           } catch (error) {
-            rejectProtocol(error instanceof Error ? error : new Error('Launcher protocol is invalid.'))
+            rejectProtocol(
+              error instanceof Error ? error : new Error('Launcher protocol is invalid.')
+            )
             child.kill()
             return
           }
@@ -450,11 +479,13 @@ export class CodeAgentProcessRunner {
 
     const protocolComplete = new Promise<{ events: unknown[]; stdout: Buffer; stderr: Buffer }>(
       (resolveProtocol) => {
-        child.once('close', () => resolveProtocol({
-          events,
-          stdout: Buffer.concat(stdoutChunks),
-          stderr: Buffer.concat(stderrChunks)
-        }))
+        child.once('close', () =>
+          resolveProtocol({
+            events,
+            stdout: Buffer.concat(stdoutChunks),
+            stderr: Buffer.concat(stderrChunks)
+          })
+        )
       }
     )
     return Promise.race([protocolComplete, protocolFailure])
@@ -517,7 +548,7 @@ export class CodeAgentProcessRunner {
       await copyFile(sourcePath, stagedPath, fsConstants.COPYFILE_EXCL)
       await chmod(stagedPath, 0o444)
       restrictDirectoryToReadExecute(stagingDirectory)
-      if (await hashFile(stagedPath) !== this.launcherHash) {
+      if ((await hashFile(stagedPath)) !== this.launcherHash) {
         throw new Error('The restricted launcher integrity check failed.')
       }
       stagingComplete = true
@@ -550,18 +581,20 @@ async function removeLauncherStage(directory: string, executable: string): Promi
     errors.push(error)
   }
   if (errors.length > 0) {
-    throw new AggregateError(errors, 'Could not fully remove the verified launcher staging directory.')
+    throw new AggregateError(
+      errors,
+      'Could not fully remove the verified launcher staging directory.'
+    )
   }
 }
 
 function restrictDirectoryToReadExecute(path: string): void {
   const identity = getCurrentUserSid()
-  execFileSync(getSystemToolPath('icacls.exe'), [
-    path,
-    '/inheritance:r',
-    '/grant:r',
-    `*${identity}:(OI)(CI)RX`
-  ], { stdio: 'ignore', windowsHide: true })
+  execFileSync(
+    getSystemToolPath('icacls.exe'),
+    [path, '/inheritance:r', '/grant:r', `*${identity}:(OI)(CI)RX`],
+    { stdio: 'ignore', windowsHide: true }
+  )
 }
 
 function restoreStagingDirectoryAccess(path: string): void {
@@ -609,14 +642,20 @@ function verifyLauncherResult(
   if (result.outcome === 'error') {
     throw new Error(`Restricted process refused to start (${result.code ?? 'unknown'}).`)
   }
-  if (launcherExitCode !== 0 || !started ||
-      result.pid !== started.pid || result.creationTime !== started.creationTime ||
-      typeof result.exitCode !== 'number') {
+  if (
+    launcherExitCode !== 0 ||
+    !started ||
+    result.pid !== started.pid ||
+    result.creationTime !== started.creationTime ||
+    typeof result.exitCode !== 'number'
+  ) {
     throw new Error('Launcher exit result did not match the started process identity.')
   }
   if (
-    (result.outcome !== 'exited' && result.outcome !== 'timeout' &&
-      result.outcome !== 'cancelled' && result.outcome !== 'output_limit') ||
+    (result.outcome !== 'exited' &&
+      result.outcome !== 'timeout' &&
+      result.outcome !== 'cancelled' &&
+      result.outcome !== 'output_limit') ||
     result.timedOut !== (result.outcome === 'timeout') ||
     result.cancelled !== (result.outcome === 'cancelled') ||
     result.outputLimited !== (result.outcome === 'output_limit')
@@ -635,13 +674,16 @@ export function isProcessIdentityMatch(
   expected: { pid: number; creationTime: string | number },
   actual: { pid: number; creationTime: string | number }
 ): boolean {
-  return expected.pid === actual.pid && String(expected.creationTime) === String(actual.creationTime)
+  return (
+    expected.pid === actual.pid && String(expected.creationTime) === String(actual.creationTime)
+  )
 }
 
 async function assertWorkspace(path: string, workspaceRoot: string): Promise<void> {
   const root = await realpath(workspaceRoot)
   const workspace = await realpath(path)
-  if (!isInsidePath(root, workspace)) throw new Error('Task workspace is outside the Maya workspace root.')
+  if (!isInsidePath(root, workspace))
+    throw new Error('Task workspace is outside the Maya workspace root.')
   const metadata = await lstat(workspace)
   if (!metadata.isDirectory() || metadata.isSymbolicLink()) {
     throw new Error('Task workspace must be a regular directory.')
@@ -654,9 +696,10 @@ async function hashFile(path: string): Promise<string> {
   return hash.digest('hex')
 }
 
-function buildRequestEnvironment(
-  request: CodeAgentTaskRequest
-): { allowlist: readonly string[]; values: Record<string, string> } {
+function buildRequestEnvironment(request: CodeAgentTaskRequest): {
+  allowlist: readonly string[]
+  values: Record<string, string>
+} {
   if (request.detectedCli.networkMode !== 'offline-capable') {
     throw new Error('Only offline-capable coding CLIs may run in the restricted launcher.')
   }
@@ -682,9 +725,15 @@ function validateTaskId(taskId: string): void {
 }
 
 function isStartedEvent(value: unknown): value is LauncherStartedEvent {
-  return isRecord(value) && value['type'] === 'started' &&
-    typeof value['pid'] === 'number' && Number.isSafeInteger(value['pid']) && value['pid'] > 0 &&
-    typeof value['creationTime'] === 'string' && /^\d+$/.test(value['creationTime'])
+  return (
+    isRecord(value) &&
+    value['type'] === 'started' &&
+    typeof value['pid'] === 'number' &&
+    Number.isSafeInteger(value['pid']) &&
+    value['pid'] > 0 &&
+    typeof value['creationTime'] === 'string' &&
+    /^\d+$/.test(value['creationTime'])
+  )
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
