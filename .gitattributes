@@ -1,1 +1,21 @@
 * text=auto eol=lf
+
+*.bmp binary
+*.db binary
+*.dll binary
+*.exe binary
+*.gif binary
+*.ico binary
+*.jpeg binary
+*.jpg binary
+*.mp3 binary
+*.otf binary
+*.pdf binary
+*.png binary
+*.sqlite binary
+*.ttf binary
+*.wav binary
+*.webp binary
+*.woff binary
+*.woff2 binary
+*.zip binary
