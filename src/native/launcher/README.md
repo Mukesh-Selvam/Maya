@@ -22,13 +22,26 @@ From the ORBIT project root, run:
 npm run build:launcher
 ```
 
-The script compiles `OrbitLauncher.cs` to `build/native/OrbitLauncher.exe`,
-normalizes the PE timestamp and compiler-generated module identifier, then
-checks the SHA-256 against both `src/native/launcher/pinned.sha256` and
+The script compiles `OrbitLauncher.cs` to `build/native/OrbitLauncher.exe`.
+This inbox compiler rejects `/deterministic` and `/pathmap`; the script instead
+normalizes the emitted PE timestamp, module ID, and compiler-generated
+`PrivateImplementationDetails` ID. It zeros the four-byte COFF timestamp, then
+sets the module ID from the first 16 bytes of SHA-256 over the compiler version,
+a newline, and the exact source bytes. It replaces the sole
+`<PrivateImplementationDetails>{GUID}` string with a GUID derived from the
+first 16 bytes of SHA-256 over the compiler version, a domain-separation line,
+and those same source bytes. The GUID version/variant bits are set before
+writing. The script reloads the resulting assembly, checks its entry point,
+module ID, and implementation-details type, and only then hashes the exact
+output executable. That hash is checked against both
+`src/native/launcher/pinned.sha256` and
 `PINNED_LAUNCHER_SHA256` in `src/main/tools/code-agent/process-runner.ts`. The
 constant is compiled into the Electron main-process bundle. A missing or
-different compiler, unexpected PE layout, or hash mismatch stops the build.
-Changing the pin requires updating both locations and rebuilding ORBIT.
+different compiler, unexpected PE layout, invalid patched assembly, or hash
+mismatch stops the build. Windows packaging copies this same
+`build/native/OrbitLauncher.exe` file to `resources/native/launcher/OrbitLauncher.exe`;
+no separate launcher binary is generated for packaging. Changing the pin
+requires updating both locations and rebuilding ORBIT.
 
 The currently reviewed digest is
 `02c02691e267345c737d6be32003fa821324eb7d27d768c9318d40bec77abf23`.

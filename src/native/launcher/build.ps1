@@ -103,6 +103,18 @@ $privateGuidOffset = $privateDetailsMatches[0].Index + $privateDetailsPrefix.Len
 [Array]::Copy($privateGuidBytes, 0, $bytes, $privateGuidOffset, $privateGuidBytes.Length)
 
 [System.IO.File]::WriteAllBytes($output, $bytes)
+$verifiedAssembly = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($output))
+if (
+    $verifiedAssembly.EntryPoint -eq $null -or
+    $verifiedAssembly.ManifestModule.ModuleVersionId -ne [System.Guid]::new($moduleId)
+) {
+    throw 'Normalized launcher failed its assembly metadata validation.'
+}
+$privateType = $verifiedAssembly.GetTypes() |
+    Where-Object { $_.FullName -ceq "$privateDetailsPrefix$privateGuid}" }
+if (-not $privateType) {
+    throw 'Normalized launcher private implementation metadata did not load as expected.'
+}
 
 $sha = [System.Security.Cryptography.SHA256]::Create()
 try {
