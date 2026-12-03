@@ -278,6 +278,293 @@ input:focus-visible {
   text-transform: capitalize;
 }
 
+.code-agent-page {
+  max-width: 1040px;
+}
+
+.code-agent-start form {
+  display: grid;
+  gap: 18px;
+  margin-top: 22px;
+}
+
+.code-agent-field {
+  display: grid;
+  gap: 8px;
+}
+
+.code-agent-field select,
+.code-agent-field textarea {
+  width: 100%;
+  padding: 11px 12px;
+  border: 1px solid #363943;
+  border-radius: 7px;
+  background: #17181e;
+  color: #f0f1f7;
+  font: inherit;
+}
+
+.code-agent-field select:focus-visible,
+.code-agent-field textarea:focus-visible {
+  outline: 2px solid #aeb8ff;
+  outline-offset: 2px;
+}
+
+.code-agent-field textarea {
+  min-height: 120px;
+  resize: vertical;
+  line-height: 1.5;
+}
+
+.code-agent-source-picker {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 15px;
+  border: 1px solid #30323b;
+  border-radius: 8px;
+  background: #1a1b21;
+}
+
+.code-agent-source-picker .setting-description {
+  margin-top: 5px;
+  overflow-wrap: anywhere;
+}
+
+.code-agent-opt-in {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  color: #e4e5eb;
+  cursor: pointer;
+}
+
+.code-agent-opt-in input {
+  width: 17px;
+  height: 17px;
+  margin-top: 2px;
+  accent-color: #9aa8ff;
+}
+
+.code-agent-opt-in span {
+  display: grid;
+  gap: 3px;
+}
+
+.code-agent-opt-in small,
+.code-agent-network-notice,
+.code-agent-empty-notice {
+  color: #a4a6b0;
+  font-size: 12px;
+}
+
+.code-agent-network-notice {
+  padding: 10px 12px;
+  border-left: 2px solid #7487c6;
+  background: #1b1e28;
+}
+
+.code-agent-empty-notice {
+  padding: 12px;
+  border: 1px solid #51452f;
+  border-radius: 7px;
+  background: #24211b;
+  color: #e5c992;
+}
+
+.code-agent-start-actions,
+.code-agent-task-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 9px;
+}
+
+.code-agent-history {
+  margin-top: 30px;
+}
+
+.code-agent-no-tasks {
+  margin-top: 15px;
+  padding: 24px;
+  border: 1px dashed #353741;
+  border-radius: 9px;
+  text-align: center;
+}
+
+.code-agent-task-card {
+  margin-top: 14px;
+  padding: 20px;
+  border: 1px solid #30323b;
+  border-radius: 11px;
+  background: rgba(25, 26, 32, 0.9);
+}
+
+.code-agent-task-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.code-agent-task-heading h3 {
+  margin-top: 4px;
+  color: #f0f1f7;
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.code-agent-path {
+  margin-top: 4px;
+  color: #898c99;
+  font-family: 'Cascadia Code', Consolas, monospace;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.code-agent-status {
+  padding: 5px 9px;
+  border: 1px solid #4a4b56;
+  border-radius: 999px;
+  color: #c8c9d2;
+  font-size: 11px;
+  font-weight: 650;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.code-agent-status.status-running {
+  border-color: #44634d;
+  color: #a8d7b1;
+}
+
+.code-agent-status.status-queued,
+.code-agent-status.status-cancelling {
+  border-color: #695532;
+  color: #e8c98d;
+}
+
+.code-agent-status.status-failed,
+.code-agent-status.status-killed {
+  border-color: #78454c;
+  color: #ffb7bd;
+}
+
+.code-agent-status.status-finished {
+  border-color: #394d55;
+  color: #a9d8e2;
+}
+
+.code-agent-task-metadata {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 13px 20px;
+  margin: 20px 0;
+  padding: 15px 0;
+  border-top: 1px solid #2c2e36;
+  border-bottom: 1px solid #2c2e36;
+}
+
+.code-agent-task-metadata div {
+  min-width: 0;
+}
+
+.code-agent-task-metadata dt {
+  color: #858894;
+  font-size: 11px;
+}
+
+.code-agent-task-metadata dd {
+  margin-top: 3px;
+  color: #e0e1e8;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.code-agent-output-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+  color: #e7e8ee;
+  font-size: 12px;
+}
+
+.code-agent-untrusted-label {
+  padding: 3px 7px;
+  border: 1px solid #77574b;
+  border-radius: 999px;
+  color: #efb9a2;
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.code-agent-output-viewport {
+  height: 320px;
+  overflow: auto;
+  border: 1px solid #2c2e36;
+  border-radius: 7px;
+  background: #101115;
+  color: #d3d5df;
+  contain: strict;
+  font-family: 'Cascadia Code', Consolas, monospace;
+  font-size: 11px;
+}
+
+.code-agent-output-lines {
+  position: absolute;
+  inset: 0 0 auto;
+  padding: 4px 10px;
+}
+
+.code-agent-output-line {
+  height: 21px;
+  overflow: hidden;
+  line-height: 21px;
+  white-space: pre;
+}
+
+.code-agent-truncated {
+  margin: 6px 0;
+  color: #e6c27f;
+  font-size: 11px;
+}
+
+.code-agent-summary {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid #394357;
+  border-radius: 7px;
+  background: #1b1e27;
+  color: #dfe1e9;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.code-agent-summary > p:last-child {
+  margin-top: 7px;
+}
+
+.code-agent-task-actions {
+  margin-top: 14px;
+}
+
+@media (max-width: 720px) {
+  .code-agent-task-metadata {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .code-agent-task-heading,
+  .code-agent-source-picker {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}
+
 .health-pill.invalid,
 .health-pill.unavailable {
   border-color: #704249;

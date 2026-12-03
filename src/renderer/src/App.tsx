@@ -5,10 +5,11 @@ import Tools from './components/Tools'
 import Timeline from './components/Timeline'
 import Brain from './components/Brain'
 import Memory from './components/Memory'
+import CodeAgent from './components/CodeAgent'
 
 function App(): React.JSX.Element {
   const [page, setPage] = useState<
-    'brain' | 'memory' | 'gateway' | 'tools' | 'timeline' | 'settings'
+    'brain' | 'memory' | 'gateway' | 'tools' | 'timeline' | 'settings' | 'code-agent'
   >('gateway')
   return (
     <>
@@ -37,6 +38,14 @@ function App(): React.JSX.Element {
           onClick={() => setPage('tools')}
         >
           Tools
+        </button>
+        <button
+          type="button"
+          className={page === 'code-agent' ? 'active' : ''}
+          aria-current={page === 'code-agent' ? 'page' : undefined}
+          onClick={() => setPage('code-agent')}
+        >
+          Code Agent
         </button>
         <button
           type="button"
@@ -77,6 +86,9 @@ function App(): React.JSX.Element {
       </div>
       <div hidden={page !== 'tools'}>
         <Tools />
+      </div>
+      <div hidden={page !== 'code-agent'}>
+        <CodeAgent />
       </div>
       <div hidden={page !== 'timeline'}>
         <Timeline />
