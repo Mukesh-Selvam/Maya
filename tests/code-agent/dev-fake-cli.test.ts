@@ -14,7 +14,7 @@ describe('development fake CLI', () => {
   })
 
   it('maps every selectable mode to fixed argument-array entries', () => {
-    const detected = createDetectedDevFakeCli('C:\\Maya\\MayaFakeCodeAgentCli.exe')
+    const detected = createDetectedDevFakeCli('C:\\Orbit\\OrbitFakeCodeAgentCli.exe')
     const invocationFor = (mode: string): string[] =>
       buildCodeCliInvocation(DEV_FAKE_CLI_ADAPTER, detected, mode).args
 

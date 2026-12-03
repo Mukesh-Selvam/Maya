@@ -12,7 +12,7 @@ import {
 } from '../../shared/voice'
 
 export const PINNED_VOICE_HELPER_SHA256 =
-  'd06eb858a272b9c28c453a73cc4bf381503b7eb90573cee57da0876ae90490a0'
+  'aef13d1018e8aedf70894f2ca3f466cf55dc7c2742ee76b148ca7fba8b45d46a'
 
 const WATCHDOG_INTERVAL_MS = 500
 const FRAME_TIMEOUT_MS = 1_500

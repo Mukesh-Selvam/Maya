@@ -28,8 +28,8 @@ describe('Gateway key vault and pipeline', () => {
   }
 
   beforeEach(() => {
-    directory = mkdtempSync(join(tmpdir(), 'maya-gateway-'))
-    store = new LocalStore(join(directory, 'maya.sqlite'))
+    directory = mkdtempSync(join(tmpdir(), 'orbit-gateway-'))
+    store = new LocalStore(join(directory, 'orbit.sqlite'))
     store.initializeSettings({ startWithWindows: false })
     vault = new GatewayKeyVault(store, safeStorage)
   })

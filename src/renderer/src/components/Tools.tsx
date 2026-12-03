@@ -15,9 +15,9 @@ function Tools(): React.JSX.Element {
   const refresh = useCallback(async (): Promise<void> => {
     try {
       const [nextFolders, nextJobs, nextReminders] = await Promise.all([
-        window.maya.tools.listApprovedFolders(),
-        window.maya.tools.listJobs(),
-        window.maya.tools.listReminders()
+        window.orbit.tools.listApprovedFolders(),
+        window.orbit.tools.listJobs(),
+        window.orbit.tools.listReminders()
       ])
       setFolders(nextFolders)
       setJobs(nextJobs)
@@ -31,7 +31,7 @@ function Tools(): React.JSX.Element {
     const refreshTimer = window.setTimeout(() => {
       void refresh()
     }, 0)
-    const unsubscribe = window.maya.tools.onJobChanged((job) => {
+    const unsubscribe = window.orbit.tools.onJobChanged((job) => {
       setJobs((current) => [job, ...current.filter((item) => item.id !== job.id)].slice(0, 100))
     })
     return () => {
@@ -44,7 +44,7 @@ function Tools(): React.JSX.Element {
     setBusy('folder')
     setError('')
     try {
-      const folder = await window.maya.tools.addApprovedFolder()
+      const folder = await window.orbit.tools.addApprovedFolder()
       if (folder)
         setFolders((current) => [folder, ...current.filter((item) => item.id !== folder.id)])
     } catch (addError: unknown) {
@@ -55,11 +55,11 @@ function Tools(): React.JSX.Element {
   }
 
   const removeFolder = async (folder: ApprovedFolder): Promise<void> => {
-    if (!window.confirm(`Remove Maya’s read access to ${folder.path}?`)) return
+    if (!window.confirm(`Remove ORBIT’s read access to ${folder.path}?`)) return
     setBusy(folder.id)
     setError('')
     try {
-      await window.maya.tools.removeApprovedFolder(folder.id)
+      await window.orbit.tools.removeApprovedFolder(folder.id)
       setFolders((current) => current.filter((item) => item.id !== folder.id))
     } catch (removeError: unknown) {
       setError(message(removeError))
@@ -72,7 +72,7 @@ function Tools(): React.JSX.Element {
     setBusy(job.id)
     setError('')
     try {
-      const updated = await window.maya.tools.cancelJob(job.id)
+      const updated = await window.orbit.tools.cancelJob(job.id)
       setJobs((current) => current.map((item) => (item.id === updated.id ? updated : item)))
     } catch (cancelError: unknown) {
       setError(message(cancelError))
@@ -85,7 +85,7 @@ function Tools(): React.JSX.Element {
     setBusy(reminder.id)
     setError('')
     try {
-      const updated = await window.maya.tools.cancelReminder(reminder.id)
+      const updated = await window.orbit.tools.cancelReminder(reminder.id)
       setReminders((current) => current.map((item) => (item.id === updated.id ? updated : item)))
     } catch (cancelError: unknown) {
       setError(message(cancelError))
@@ -97,10 +97,10 @@ function Tools(): React.JSX.Element {
   return (
     <main className="settings-page gateway-page">
       <header className="page-header">
-        <p className="eyebrow">MAYA DESKTOP / CAPABILITIES</p>
+        <p className="eyebrow">ORBIT DESKTOP / CAPABILITIES</p>
         <h1>Tools</h1>
         <p className="page-description">
-          Maya’s built-in tools run in the main process. File access is restricted to folders you
+          ORBIT’s built-in tools run in the main process. File access is restricted to folders you
           explicitly approve.
         </p>
       </header>
@@ -197,7 +197,7 @@ function Tools(): React.JSX.Element {
           </button>
         </div>
         <p className="setting-description tool-section-description">
-          Ask Maya in chat to create a reminder. Scheduled reminders are stored locally and can be
+          Ask ORBIT in chat to create a reminder. Scheduled reminders are stored locally and can be
           cancelled here.
         </p>
         <div className="tool-list">

@@ -31,7 +31,7 @@ function Settings(): React.JSX.Element {
   useEffect(() => {
     let isMounted = true
 
-    window.maya.settings
+    window.orbit.settings
       .get()
       .then((loadedSettings) => {
         if (isMounted) setSettings(loadedSettings)
@@ -48,12 +48,12 @@ function Settings(): React.JSX.Element {
   useEffect(() => {
     let isMounted = true
     let receivedUpdate = false
-    const unsubscribe = window.maya.policy.onStateChanged((state) => {
+    const unsubscribe = window.orbit.policy.onStateChanged((state) => {
       receivedUpdate = true
       if (isMounted) setPolicyState(state)
     })
 
-    window.maya.policy
+    window.orbit.policy
       .getState()
       .then((state) => {
         if (isMounted && !receivedUpdate) setPolicyState(state)
@@ -71,15 +71,15 @@ function Settings(): React.JSX.Element {
   useEffect(() => {
     let isMounted = true
     let receivedUpdate = false
-    const unsubscribe = window.maya.voice.onStateChanged((state) => {
+    const unsubscribe = window.orbit.voice.onStateChanged((state) => {
       receivedUpdate = true
       if (isMounted) setVoiceState(state)
     })
-    const unsubscribeCaption = window.maya.voice.onCaption((caption) => {
+    const unsubscribeCaption = window.orbit.voice.onCaption((caption) => {
       if (isMounted) setVoiceCaption(caption)
     })
 
-    window.maya.voice
+    window.orbit.voice
       .getState()
       .then((state) => {
         if (isMounted && !receivedUpdate) setVoiceState(state)
@@ -87,7 +87,7 @@ function Settings(): React.JSX.Element {
       .catch((stateError: unknown) => {
         if (isMounted) setVoiceMessage(errorMessage(stateError))
       })
-    window.maya.voice
+    window.orbit.voice
       .listDevices()
       .then((devices) => {
         if (isMounted) setVoiceDevices(devices)
@@ -109,7 +109,7 @@ function Settings(): React.JSX.Element {
     setIsSaving(true)
     setError(null)
     try {
-      const savedSettings = await window.maya.settings.save({
+      const savedSettings = await window.orbit.settings.save({
         ...settings,
         ...updates
       })
@@ -124,11 +124,11 @@ function Settings(): React.JSX.Element {
   const setMicrophoneMuted = async (muted: boolean): Promise<void> => {
     setVoiceMessage('')
     try {
-      setVoiceState(await window.maya.voice.setMuted(muted))
+      setVoiceState(await window.orbit.voice.setMuted(muted))
     } catch (muteError: unknown) {
       setVoiceMessage(errorMessage(muteError))
       try {
-        setVoiceState(await window.maya.voice.getState())
+        setVoiceState(await window.orbit.voice.getState())
       } catch (stateError: unknown) {
         setVoiceMessage(errorMessage(stateError))
       }
@@ -138,7 +138,7 @@ function Settings(): React.JSX.Element {
   const stopVoiceInteraction = async (): Promise<void> => {
     setVoiceMessage('')
     try {
-      await window.maya.voice.stopInteraction()
+      await window.orbit.voice.stopInteraction()
     } catch (stopError: unknown) {
       setVoiceMessage(errorMessage(stopError))
     }
@@ -147,8 +147,8 @@ function Settings(): React.JSX.Element {
   const stopEverything = async (): Promise<void> => {
     setVoiceMessage('')
     try {
-      await window.maya.voice.stopEverything()
-      setPolicyState(await window.maya.policy.getState())
+      await window.orbit.voice.stopEverything()
+      setPolicyState(await window.orbit.policy.getState())
     } catch (stopError: unknown) {
       setVoiceMessage(errorMessage(stopError))
     }
@@ -158,7 +158,7 @@ function Settings(): React.JSX.Element {
     setIsVerifying(true)
     setError(null)
     try {
-      const result = await window.maya.audit.verify()
+      const result = await window.orbit.audit.verify()
       setAuditMessage(
         result.valid
           ? `Verified ${result.entries} audit ${result.entries === 1 ? 'entry' : 'entries'}.`
@@ -175,7 +175,7 @@ function Settings(): React.JSX.Element {
     setIsRunningDiagnostics(true)
     setDiagnosticsError(null)
     try {
-      setDiagnostics(await window.maya.system.runDiagnostics())
+      setDiagnostics(await window.orbit.system.runDiagnostics())
     } catch (diagnosticError: unknown) {
       setDiagnosticsError(errorMessage(diagnosticError))
     } finally {
@@ -188,7 +188,7 @@ function Settings(): React.JSX.Element {
 
     setPolicyError(null)
     try {
-      const state = await window.maya.policy.setKillSwitch(!policyState.killSwitchEnabled)
+      const state = await window.orbit.policy.setKillSwitch(!policyState.killSwitchEnabled)
       setPolicyState(state)
     } catch (switchError: unknown) {
       setPolicyError(errorMessage(switchError))
@@ -200,7 +200,7 @@ function Settings(): React.JSX.Element {
     setPolicyError(null)
     setPolicyMessage('')
     try {
-      setPolicyMessage(await window.maya.policy.requestDemoDelete())
+      setPolicyMessage(await window.orbit.policy.requestDemoDelete())
     } catch (demoError: unknown) {
       setPolicyError(errorMessage(demoError))
     } finally {
@@ -216,7 +216,7 @@ function Settings(): React.JSX.Element {
     setBusyApprovalId(requestId)
     setPolicyError(null)
     try {
-      const state = await window.maya.policy.respondToApproval(requestId, actionHash, approved)
+      const state = await window.orbit.policy.respondToApproval(requestId, actionHash, approved)
       setPolicyState(state)
     } catch (responseError: unknown) {
       setPolicyError(errorMessage(responseError))
@@ -228,10 +228,10 @@ function Settings(): React.JSX.Element {
   return (
     <main className="settings-page">
       <header className="page-header">
-        <p className="eyebrow">MAYA DESKTOP</p>
+        <p className="eyebrow">ORBIT DESKTOP</p>
         <h1>Settings</h1>
         <p className="page-description">
-          Configure how Maya starts and check the integrity of its local activity log.
+          Configure how ORBIT starts and check the integrity of its local activity log.
         </p>
       </header>
 
@@ -245,7 +245,7 @@ function Settings(): React.JSX.Element {
         <label className="setting-row">
           <span>
             <span className="setting-title">Start with Windows</span>
-            <span className="setting-description">Open Maya automatically when you sign in.</span>
+            <span className="setting-description">Open ORBIT automatically when you sign in.</span>
           </span>
           <input
             aria-label="Start with Windows"
@@ -257,6 +257,16 @@ function Settings(): React.JSX.Element {
             }}
           />
         </label>
+      </section>
+
+      <section className="settings-section" aria-labelledby="about-heading">
+        <div className="section-heading">
+          <div>
+            <p className="eyebrow">ABOUT</p>
+            <h2 id="about-heading">ORBIT</h2>
+          </div>
+        </div>
+        <p className="setting-description">One Core. Infinite Intelligence.</p>
       </section>
 
       <section className="settings-section" aria-labelledby="voice-heading">
@@ -290,7 +300,7 @@ function Settings(): React.JSX.Element {
           <span>
             <span className="setting-title">Input device</span>
             <span className="setting-description">
-              Windows microphone privacy permission must allow Maya to capture audio.
+              Windows microphone privacy permission must allow ORBIT to capture audio.
             </span>
           </span>
           <select
@@ -401,7 +411,7 @@ function Settings(): React.JSX.Element {
           the same and cancels running work.
         </p>
         <p className="setting-description" aria-live="polite">
-          {voiceCaption ? `Maya says: ${voiceCaption}` : 'Captions for Maya’s speech appear here.'}
+          {voiceCaption ? `ORBIT says: ${voiceCaption}` : 'Captions for ORBIT’s speech appear here.'}
         </p>
         <p className="error-message" role="alert">
           {voiceMessage}
@@ -427,7 +437,7 @@ function Settings(): React.JSX.Element {
         </div>
         <p className="setting-description policy-status" aria-live="polite">
           {policyState?.killSwitchEnabled
-            ? 'The kill switch is engaged. Maya will not execute actions.'
+            ? 'The kill switch is engaged. ORBIT will not execute actions.'
             : `${settings?.killSwitchHotkey ?? 'Alt+M'} engages the kill switch. Re-enable actions here.`}
         </p>
         <button

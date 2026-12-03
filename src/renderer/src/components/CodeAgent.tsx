@@ -55,10 +55,10 @@ function CodeAgent(): React.JSX.Element {
   useEffect(() => {
     let mounted = true
     let gotPolicyUpdate = false
-    const unsubscribeTask = window.maya.codeAgent.onTaskChanged((task) => {
+    const unsubscribeTask = window.orbit.codeAgent.onTaskChanged((task) => {
       if (mounted) applyTask(task)
     })
-    const unsubscribeOutput = window.maya.codeAgent.onOutput((batch: CodeAgentOutputBatch) => {
+    const unsubscribeOutput = window.orbit.codeAgent.onOutput((batch: CodeAgentOutputBatch) => {
       if (!mounted) return
       const cleanText = redactCodeAgentSecrets(sanitizeCodeAgentText(batch.text))
       setOutputs((current) => ({
@@ -69,7 +69,7 @@ function CodeAgent(): React.JSX.Element {
         )
       }))
     })
-    const unsubscribePolicy = window.maya.policy.onStateChanged((nextState) => {
+    const unsubscribePolicy = window.orbit.policy.onStateChanged((nextState) => {
       gotPolicyUpdate = true
       if (mounted) {
         setPolicyState(nextState)
@@ -78,7 +78,7 @@ function CodeAgent(): React.JSX.Element {
         )
       }
     })
-    window.maya.codeAgent
+    window.orbit.codeAgent
       .getState()
       .then((nextState) => {
         if (mounted) {
@@ -94,7 +94,7 @@ function CodeAgent(): React.JSX.Element {
       .catch((loadError: unknown) => {
         if (mounted) setError(errorMessage(loadError))
       })
-    window.maya.policy
+    window.orbit.policy
       .getState()
       .then((nextState) => {
         if (mounted && !gotPolicyUpdate) setPolicyState(nextState)
@@ -113,7 +113,7 @@ function CodeAgent(): React.JSX.Element {
   const chooseSource = async (): Promise<void> => {
     setError('')
     try {
-      const selectedPath = await window.maya.codeAgent.chooseSourceFolder()
+      const selectedPath = await window.orbit.codeAgent.chooseSourceFolder()
       if (selectedPath) setSourcePath(selectedPath)
     } catch (selectionError: unknown) {
       setError(errorMessage(selectionError))
@@ -126,7 +126,7 @@ function CodeAgent(): React.JSX.Element {
     setBusy(true)
     setError('')
     try {
-      const task = await window.maya.codeAgent.start({
+      const task = await window.orbit.codeAgent.start({
         adapterId,
         sourcePath,
         message,
@@ -144,7 +144,7 @@ function CodeAgent(): React.JSX.Element {
   const cancelTask = async (taskId: string): Promise<void> => {
     setError('')
     try {
-      await window.maya.codeAgent.cancel(taskId)
+      await window.orbit.codeAgent.cancel(taskId)
     } catch (cancelError: unknown) {
       setError(errorMessage(cancelError))
     }
@@ -153,7 +153,7 @@ function CodeAgent(): React.JSX.Element {
   const killAll = async (): Promise<void> => {
     setError('')
     try {
-      await window.maya.codeAgent.killAll()
+      await window.orbit.codeAgent.killAll()
     } catch (killError: unknown) {
       setError(errorMessage(killError))
     }
@@ -167,7 +167,7 @@ function CodeAgent(): React.JSX.Element {
     setBusyApprovalId(requestId)
     setApprovalError('')
     try {
-      const nextState = await window.maya.policy.respondToApproval(requestId, actionHash, approved)
+      const nextState = await window.orbit.policy.respondToApproval(requestId, actionHash, approved)
       setPolicyState(nextState)
     } catch (responseError: unknown) {
       setApprovalError(errorMessage(responseError))
@@ -179,7 +179,7 @@ function CodeAgent(): React.JSX.Element {
   const summarize = async (taskId: string): Promise<void> => {
     setError('')
     try {
-      const summary = await window.maya.codeAgent.summarize(taskId)
+      const summary = await window.orbit.codeAgent.summarize(taskId)
       setSummaries((current) => ({ ...current, [taskId]: summary }))
     } catch (summaryError: unknown) {
       setError(errorMessage(summaryError))
@@ -190,7 +190,7 @@ function CodeAgent(): React.JSX.Element {
     setBusy(true)
     setError('')
     try {
-      applyTask(await window.maya.codeAgent.runFake(fakeMode))
+      applyTask(await window.orbit.codeAgent.runFake(fakeMode))
     } catch (runError: unknown) {
       setError(errorMessage(runError))
     } finally {
@@ -201,7 +201,7 @@ function CodeAgent(): React.JSX.Element {
   const deleteSavedOutput = async (taskId: string): Promise<void> => {
     setError('')
     try {
-      await window.maya.codeAgent.deleteSavedOutput(taskId)
+      await window.orbit.codeAgent.deleteSavedOutput(taskId)
       setOutputs((current) => {
         const next = { ...current }
         delete next[taskId]
@@ -222,7 +222,7 @@ function CodeAgent(): React.JSX.Element {
     setBusy(true)
     setError('')
     try {
-      await window.maya.codeAgent.clearHistory()
+      await window.orbit.codeAgent.clearHistory()
       setState((current) => (current ? { ...current, tasks: [] } : current))
       setOutputs({})
       setSummaries({})
@@ -250,10 +250,10 @@ function CodeAgent(): React.JSX.Element {
   return (
     <main className="settings-page code-agent-page">
       <header className="page-header">
-        <p className="eyebrow">MAYA / CODE AGENT</p>
+        <p className="eyebrow">ORBIT / CODE AGENT</p>
         <h1>Isolated coding tasks</h1>
         <p className="page-description">
-          Maya copies an allowlisted project snapshot into a restricted workspace. CLI output is
+          ORBIT copies an allowlisted project snapshot into a restricted workspace. CLI output is
           untrusted and never enters the router, planner, or chat.
         </p>
       </header>
@@ -296,7 +296,7 @@ function CodeAgent(): React.JSX.Element {
               <span className="setting-title">Project folder</span>
               <p className="setting-description">
                 {sourcePath ||
-                  'No source folder selected. Maya copies safe files into a new workspace.'}
+                  'No source folder selected. ORBIT copies safe files into a new workspace.'}
               </p>
             </div>
             <button
@@ -329,7 +329,7 @@ function CodeAgent(): React.JSX.Element {
             />
             <span>
               <strong>Save redacted output for this task</strong>
-              <small>Off by default. Maya never stores raw CLI output.</small>
+              <small>Off by default. ORBIT never stores raw CLI output.</small>
             </span>
           </label>
 

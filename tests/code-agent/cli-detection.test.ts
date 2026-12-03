@@ -22,7 +22,7 @@ afterEach(() => {
 
 describe('Code Agent CLI adapters', () => {
   it('resolves an npm .cmd shim to node.exe and the package bin without executing the CLI', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'maya-cli-detect-'))
+    const root = mkdtempSync(join(tmpdir(), 'orbit-cli-detect-'))
     directories.push(root)
     const npmBin = join(root, 'npm')
     const nodeDirectory = join(root, 'node')
@@ -87,7 +87,7 @@ describe('Code Agent CLI adapters', () => {
   })
 
   it('finds known adapters on PATH while returning metadata instead of invoking a native CLI', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'maya-cli-path-'))
+    const root = mkdtempSync(join(tmpdir(), 'orbit-cli-path-'))
     directories.push(root)
     const cliDirectory = join(root, 'bin')
     mkdirSync(cliDirectory)
@@ -116,7 +116,7 @@ describe('Code Agent CLI adapters', () => {
   })
 
   it('rejects npm shims without a verifiable package manifest', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'maya-cli-invalid-'))
+    const root = mkdtempSync(join(tmpdir(), 'orbit-cli-invalid-'))
     directories.push(root)
     const shimPath = join(root, 'claude.cmd')
     writeFileSync(shimPath, '@ECHO OFF\r\n')

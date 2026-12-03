@@ -35,11 +35,11 @@ function Brain(): React.JSX.Element {
   const [error, setError] = useState('')
 
   useEffect(() => {
-    const unsubscribeTranscript = window.maya.voice.onTranscript((transcript) => {
+    const unsubscribeTranscript = window.orbit.voice.onTranscript((transcript) => {
       setHeardTranscript(transcript)
       setReviewedTranscript(transcript.text)
     })
-    const unsubscribeCaption = window.maya.voice.onCaption(setVoiceCaption)
+    const unsubscribeCaption = window.orbit.voice.onCaption(setVoiceCaption)
     return () => {
       unsubscribeTranscript()
       unsubscribeCaption()
@@ -78,7 +78,7 @@ function Brain(): React.JSX.Element {
 
     try {
       const request = { requestId, prompt: fullPrompt, source }
-      const route = await window.maya.brain.route(request)
+      const route = await window.orbit.brain.route(request)
       if (route.intent === 'cancelled') {
         setMessages((current) => [
           ...current,
@@ -92,7 +92,7 @@ function Brain(): React.JSX.Element {
         ])
       } else if (route.intent === 'chat') {
         setMessages((current) => [...current, { id: requestId, role: 'assistant', text: '' }])
-        await window.maya.brain.chat(request, (progressEvent) => {
+        await window.orbit.brain.chat(request, (progressEvent) => {
           if (progressEvent.type === 'chat-delta') {
             appendAssistantText(progressEvent.requestId, progressEvent.text)
           } else if (progressEvent.type === 'chat-reset') {
@@ -138,7 +138,7 @@ function Brain(): React.JSX.Element {
     setProgress([])
     setBusy(true)
     try {
-      await window.maya.brain.runPlan(plan.id, (event) => {
+      await window.orbit.brain.runPlan(plan.id, (event) => {
         setProgress((current) => [...current, event])
         if (event.type === 'run-completed') {
           setPlan(null)
@@ -175,7 +175,7 @@ function Brain(): React.JSX.Element {
     if (!plan) return
     setError('')
     try {
-      await window.maya.brain.cancelPlan(plan.id)
+      await window.orbit.brain.cancelPlan(plan.id)
     } catch (cancelError) {
       setError(errorMessage(cancelError))
     }
@@ -184,10 +184,10 @@ function Brain(): React.JSX.Element {
   return (
     <main className="settings-page brain-page">
       <header className="page-header">
-        <span className="eyebrow">MAYA / BRAIN</span>
+        <span className="eyebrow">ORBIT / BRAIN</span>
         <h1>What can I help with?</h1>
         <p className="page-description">
-          Maya routes requests locally. Tool plans are shown before running, and every step still
+          ORBIT routes requests locally. Tool plans are shown before running, and every step still
           passes through the permission policy.
         </p>
       </header>
@@ -203,7 +203,7 @@ function Brain(): React.JSX.Element {
         ) : (
           messages.map((message) => (
             <article className={`brain-message ${message.role}`} key={message.id}>
-              <span className="eyebrow">{message.role === 'user' ? 'YOU' : 'MAYA'}</span>
+              <span className="eyebrow">{message.role === 'user' ? 'YOU' : 'ORBIT'}</span>
               <p aria-live={message.role === 'assistant' ? 'polite' : undefined}>
                 {message.text || (busy ? 'Thinking locally…' : '')}
               </p>
@@ -212,7 +212,7 @@ function Brain(): React.JSX.Element {
         )}
       </section>
       <p className="setting-description" aria-live="polite">
-        {voiceCaption ? `Maya says: ${voiceCaption}` : ''}
+        {voiceCaption ? `ORBIT says: ${voiceCaption}` : ''}
       </p>
 
       {plan && (
@@ -273,7 +273,7 @@ function Brain(): React.JSX.Element {
             </div>
           </div>
           <label htmlFor="voice-transcript" className="setting-title">
-            Correct the words before Maya routes this request.
+            Correct the words before ORBIT routes this request.
           </label>
           <textarea
             id="voice-transcript"
@@ -338,7 +338,7 @@ function Brain(): React.JSX.Element {
         onSubmit={(event) => void submitRequest(event)}
       >
         <label htmlFor="brain-prompt" className="setting-title">
-          {pendingClarification ? 'Answer Maya’s clarification' : 'Message Maya'}
+          {pendingClarification ? 'Answer ORBIT’s clarification' : 'Message ORBIT'}
         </label>
         <textarea
           id="brain-prompt"

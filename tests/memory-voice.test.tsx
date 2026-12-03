@@ -6,13 +6,13 @@ import Memory from '../src/renderer/src/components/Memory'
 
 afterEach(() => {
   cleanup()
-  Reflect.deleteProperty(window, 'maya')
+  Reflect.deleteProperty(window, 'orbit')
 })
 
 describe('voice memory screen', () => {
   it('labels voice entries and keeps their delete action available', async () => {
     const deleteMemory = vi.fn(async () => undefined)
-    Object.defineProperty(window, 'maya', {
+    Object.defineProperty(window, 'orbit', {
       configurable: true,
       value: {
         brain: {

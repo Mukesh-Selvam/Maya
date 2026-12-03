@@ -69,7 +69,7 @@ function Gateway(): React.JSX.Element {
 
   const refreshDashboard = useCallback(async (): Promise<void> => {
     try {
-      applyDashboard(await window.maya.gateway.getDashboard())
+      applyDashboard(await window.orbit.gateway.getDashboard())
     } catch (loadError: unknown) {
       setError(errorMessage(loadError))
     }
@@ -77,7 +77,7 @@ function Gateway(): React.JSX.Element {
 
   useEffect(() => {
     let isMounted = true
-    window.maya.gateway
+    window.orbit.gateway
       .getDashboard()
       .then((data) => {
         if (isMounted) applyDashboard(data)
@@ -85,7 +85,7 @@ function Gateway(): React.JSX.Element {
       .catch((loadError: unknown) => {
         if (isMounted) setError(errorMessage(loadError))
       })
-    const unsubscribe = window.maya.gateway.onRequestLogged(() => {
+    const unsubscribe = window.orbit.gateway.onRequestLogged(() => {
       void refreshDashboard()
     })
     return () => {
@@ -97,11 +97,11 @@ function Gateway(): React.JSX.Element {
   useEffect(() => {
     let isMounted = true
     let receivedUpdate = false
-    const unsubscribe = window.maya.policy.onStateChanged((state) => {
+    const unsubscribe = window.orbit.policy.onStateChanged((state) => {
       receivedUpdate = true
       if (isMounted) setPolicyState(state)
     })
-    window.maya.policy
+    window.orbit.policy
       .getState()
       .then((state) => {
         if (isMounted && !receivedUpdate) setPolicyState(state)
@@ -135,7 +135,7 @@ function Gateway(): React.JSX.Element {
     setBusyAction('add-key')
     setKeyError('')
     try {
-      await window.maya.gateway.addKey({ label, secret: newSecret })
+      await window.orbit.gateway.addKey({ label, secret: newSecret })
       setLabel('')
       setNewSecret('')
       await refreshDashboard()
@@ -153,12 +153,12 @@ function Gateway(): React.JSX.Element {
       return
     }
     await updateKey(key.id, () =>
-      window.maya.gateway.setMonthlyBudget(key.id, Math.round(dollars * 1_000_000_000))
+      window.orbit.gateway.setMonthlyBudget(key.id, Math.round(dollars * 1_000_000_000))
     )
   }
 
   const rotateKey = async (keyId: string): Promise<void> => {
-    await updateKey(keyId, () => window.maya.gateway.rotateKey(keyId, rotationSecret))
+    await updateKey(keyId, () => window.orbit.gateway.rotateKey(keyId, rotationSecret))
     setRotationSecret('')
     setRotationKeyId(null)
   }
@@ -168,7 +168,7 @@ function Gateway(): React.JSX.Element {
     setBusyAction(key.id)
     setKeyError('')
     try {
-      await window.maya.gateway.revokeKey(key.id)
+      await window.orbit.gateway.revokeKey(key.id)
       await refreshDashboard()
     } catch (revokeError: unknown) {
       setKeyError(errorMessage(revokeError))
@@ -225,12 +225,12 @@ function Gateway(): React.JSX.Element {
       }
       if (provider === 'gemini') {
         if (!selectedKeyId) throw new Error('Select an enabled, validated Gemini key first.')
-        await window.maya.gateway.streamChat(
+        await window.orbit.gateway.streamChat(
           { ...base, provider, keyId: selectedKeyId },
           (streamEvent) => handleStreamEvent(requestId, streamEvent)
         )
       } else {
-        await window.maya.gateway.streamChat({ ...base, provider }, (streamEvent) =>
+        await window.orbit.gateway.streamChat({ ...base, provider }, (streamEvent) =>
           handleStreamEvent(requestId, streamEvent)
         )
       }
@@ -252,7 +252,7 @@ function Gateway(): React.JSX.Element {
     setBusyApprovalId(requestId)
     setApprovalError('')
     try {
-      setPolicyState(await window.maya.policy.respondToApproval(requestId, actionHash, approved))
+      setPolicyState(await window.orbit.policy.respondToApproval(requestId, actionHash, approved))
     } catch (responseError: unknown) {
       setApprovalError(errorMessage(responseError))
     } finally {
@@ -268,7 +268,7 @@ function Gateway(): React.JSX.Element {
   return (
     <main className="settings-page gateway-page">
       <header className="page-header">
-        <p className="eyebrow">MAYA DESKTOP / PROVIDERS</p>
+        <p className="eyebrow">ORBIT DESKTOP / PROVIDERS</p>
         <h1>Gateway</h1>
         <p className="page-description">
           Keep provider credentials on this device, control monthly spend, and inspect every
@@ -292,7 +292,7 @@ function Gateway(): React.JSX.Element {
           ) : (
             messages.map((message) => (
               <article className={`chat-message ${message.role}`} key={message.id}>
-                <span>{message.role === 'user' ? 'You' : 'Maya'}</span>
+                <span>{message.role === 'user' ? 'You' : 'ORBIT'}</span>
                 <p>{message.text || (isChatting && message.role === 'assistant' ? '…' : '')}</p>
               </article>
             ))
@@ -416,7 +416,7 @@ function Gateway(): React.JSX.Element {
         </form>
         <p className="setting-description key-hint">
           New keys start disabled with a $0 budget. Validate the key, set a limit, then enable it.
-          Revoking removes Maya&apos;s encrypted copy; disable the credential in Google Cloud to
+          Revoking removes ORBIT&apos;s encrypted copy; disable the credential in Google Cloud to
           invalidate it with the provider.
         </p>
         <p className="error-message" role="alert">
@@ -448,7 +448,7 @@ function Gateway(): React.JSX.Element {
                   type="button"
                   disabled={busyAction === key.id || key.status === 'revoked'}
                   onClick={() =>
-                    void updateKey(key.id, () => window.maya.gateway.validateKey(key.id))
+                    void updateKey(key.id, () => window.orbit.gateway.validateKey(key.id))
                   }
                 >
                   Validate
@@ -482,7 +482,7 @@ function Gateway(): React.JSX.Element {
                   disabled={busyAction === key.id || key.status === 'revoked'}
                   onClick={() =>
                     void updateKey(key.id, () =>
-                      window.maya.gateway.setKeyEnabled(key.id, key.status !== 'enabled')
+                      window.orbit.gateway.setKeyEnabled(key.id, key.status !== 'enabled')
                     )
                   }
                 >

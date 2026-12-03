@@ -66,7 +66,7 @@ internal static class LauncherSpike
 
     private static int RunJobStage()
     {
-        string work = NewTempDirectory("maya-job-spike");
+        string work = NewTempDirectory("orbit-job-spike");
         try
         {
             string childPidFile = Path.Combine(work, "child.pid");
@@ -170,9 +170,9 @@ internal static class LauncherSpike
     private static int RunAppContainerStage()
     {
         string parent = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        string canary = Path.Combine(parent, "maya-launcher-spike-" + Guid.NewGuid().ToString("N") + ".txt");
-        string workspace = NewTempDirectory("maya-appcontainer-workspace");
-        string profile = "MayaLauncherSpike-" + Guid.NewGuid().ToString("N");
+        string canary = Path.Combine(parent, "orbit-launcher-spike-" + Guid.NewGuid().ToString("N") + ".txt");
+        string workspace = NewTempDirectory("orbit-appcontainer-workspace");
+        string profile = "OrbitLauncherSpike-" + Guid.NewGuid().ToString("N");
         IntPtr appContainerSid = IntPtr.Zero;
         PROCESS_INFORMATION process = new PROCESS_INFORMATION();
         bool processStarted = false;

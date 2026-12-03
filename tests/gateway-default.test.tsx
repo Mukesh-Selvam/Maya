@@ -6,12 +6,12 @@ import Gateway from '../src/renderer/src/components/Gateway'
 
 afterEach(() => {
   cleanup()
-  Reflect.deleteProperty(window, 'maya')
+  Reflect.deleteProperty(window, 'orbit')
 })
 
 describe('Gateway provider default', () => {
   it('preselects local Ollama on a fresh Gateway screen', async () => {
-    Object.defineProperty(window, 'maya', {
+    Object.defineProperty(window, 'orbit', {
       configurable: true,
       value: {
         gateway: {

@@ -8,7 +8,7 @@ import CodeAgent from '../../src/renderer/src/components/CodeAgent'
 
 afterEach(() => {
   cleanup()
-  Reflect.deleteProperty(window, 'maya')
+  Reflect.deleteProperty(window, 'orbit')
 })
 
 describe('Code Agent approval card', () => {
@@ -16,9 +16,9 @@ describe('Code Agent approval card', () => {
     const details = JSON.stringify(
       {
         cli: 'Offline fake CLI',
-        verifiedExecutablePath: 'C:\\Maya\\offline-fake.exe',
+        verifiedExecutablePath: 'C:\\Orbit\\offline-fake.exe',
         exactArgumentList: ['--task', 'Fix the tests'],
-        workspace: 'C:\\Maya\\tasks\\123',
+        workspace: 'C:\\Orbit\\tasks\\123',
         network: 'offline, enforced by AppContainer, one Windows build tested'
       },
       null,
@@ -46,7 +46,7 @@ describe('Code Agent approval card', () => {
         }
       ]
     }
-    Object.defineProperty(window, 'maya', {
+    Object.defineProperty(window, 'orbit', {
       configurable: true,
       value: {
         codeAgent: {

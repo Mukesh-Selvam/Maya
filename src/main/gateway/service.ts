@@ -171,7 +171,7 @@ export class GatewayService {
         requestId: request.requestId,
         type: 'error',
         code,
-        message: error instanceof Error ? error.message : 'Maya could not complete the request.'
+        message: error instanceof Error ? error.message : 'Orbit could not complete the request.'
       })
     }
   }

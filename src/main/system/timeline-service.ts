@@ -113,7 +113,7 @@ export class TimelineService {
       })
     } catch (error) {
       throw new Error(
-        'The action was undone, but Maya could not record the undo in the audit log.',
+        'The action was undone, but Orbit could not record the undo in the audit log.',
         {
           cause: error
         }

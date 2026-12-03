@@ -1,6 +1,8 @@
-# maya
+# ORBIT
 
-An Electron application with React and TypeScript
+**One Core. Infinite Intelligence.**
+
+ORBIT is a local-first AI desktop application for Windows, built with Electron, React and TypeScript.
 
 ## Recommended IDE Setup
 
@@ -20,9 +22,9 @@ Tool tiers are defined only by main-process manifests registered during startup.
 
 ## Gateway
 
-The Gateway dashboard manages Gemini API keys, local Ollama availability, budgets, chat, and request costs. Keys are encrypted with Electron `safeStorage` in the main process; the UI only receives masked key metadata. New keys are disabled with a $0 monthly budget until validated and explicitly configured. Revoking clears Maya's encrypted copy; invalidate the provider credential separately in Google Cloud.
+The Gateway dashboard manages Gemini API keys, local Ollama availability, budgets, chat, and request costs. Keys are encrypted with Electron `safeStorage` in the main process; the UI only receives masked key metadata. New keys are disabled with a $0 monthly budget until validated and explicitly configured. Revoking clears ORBIT's encrypted copy; invalidate the provider credential separately in Google Cloud.
 
-Gemini requests require an on-screen approval that displays the prompt before it is sent. If Gemini fails after the configured retries, Maya attempts the same prompt with local Ollama. Costs are estimates using the model pricing constants in `src/main/gateway/pipeline.ts`; review those when provider pricing changes.
+Gemini requests require an on-screen approval that displays the prompt before it is sent. If Gemini fails after the configured retries, ORBIT attempts the same prompt with local Ollama. Costs are estimates using the model pricing constants in `src/main/gateway/pipeline.ts`; review those when provider pricing changes.
 
 ## Tools
 
@@ -34,8 +36,8 @@ The Tools screen lets you grant and remove folder access, review or cancel tool 
 2. Ask the assistant to find or read that file; verify a tool job appears and the answer reflects its contents.
 3. Ask it to read a file outside the approved folder; verify the request is denied and the file is not returned.
 4. Remove the folder grant and verify access is no longer available.
-5. Ask Maya to set a reminder, confirm it appears in the Tools screen, then cancel it.
-6. Ask for running-process information and verify Maya returns a read-only list.
+5. Ask ORBIT to set a reminder, confirm it appears in the Tools screen, then cancel it.
+6. Ask for running-process information and verify ORBIT returns a read-only list.
 
 ## System controls and Timeline
 
@@ -53,17 +55,17 @@ System actions are registered in the main process and use strict inputs. App lau
 | Read clipboard history           |    2 | None; content and action are not written to the audit log                          |
 | Capture screenshot               |    2 | None; image stays local                                                            |
 
-Tier 2 approvals are per action. Close operations use graceful `CloseMainWindow()` requests only; they never force-terminate processes. App undo verifies the launch process identity and reports why it skipped a close when identity no longer matches. Close-all skips Maya's process IDs, protected Windows process names, and processes not owned by the signed-in user. Undo callbacks are held in memory for the current session; the append-only audit history persists across restarts.
+Tier 2 approvals are per action. Close operations use graceful `CloseMainWindow()` requests only; they never force-terminate processes. App undo verifies the launch process identity and reports why it skipped a close when identity no longer matches. Close-all skips ORBIT's process IDs, protected Windows process names, and processes not owned by the signed-in user. Undo callbacks are held in memory for the current session; the append-only audit history persists across restarts.
 
 Screenshot captures are kept in memory for the current session and can be viewed in Timeline; image data is not sent to the model. Clipboard history uses the Windows API when permitted by Windows; clipboard text is available only to local providers, not Gemini, and no clipboard action audit entries are written. Unsupported or restricted access is shown as unavailable. Windows APIs can vary by device, so brightness may not be supported on external displays.
 
 ### System smoke test
 
-1. Run `npm run dev`, ask Maya to open Notepad, and verify it opens without an approval card.
-2. Undo the launch from **Timeline** and confirm Maya only gracefully closes the process when its PID, executable path, and start time still match; a mismatch must report a skip.
-3. Ask Maya to close one app; verify a Tier 2 approval warns it may lose unsaved work, then separately verify close-all requires Tier 3 approval.
-4. Approve the request in a test session with no unsaved work; confirm Maya does not force-terminate apps or close itself.
-5. Ask Maya to change volume, supported brightness, or dark mode; verify dark mode restores both previous theme values from Timeline.
+1. Run `npm run dev`, ask ORBIT to open Notepad, and verify it opens without an approval card.
+2. Undo the launch from **Timeline** and confirm ORBIT only gracefully closes the process when its PID, executable path, and start time still match; a mismatch must report a skip.
+3. Ask ORBIT to close one app; verify a Tier 2 approval warns it may lose unsaved work, then separately verify close-all requires Tier 3 approval.
+4. Approve the request in a test session with no unsaved work; confirm ORBIT does not force-terminate apps or close itself.
+5. Ask ORBIT to change volume, supported brightness, or dark mode; verify dark mode restores both previous theme values from Timeline.
 6. Request a screenshot and clipboard history; verify each requires Tier 2 approval, screenshots stay local, and clipboard actions/content do not appear in audit entries.
 7. Use **Verify log** in Timeline and confirm the audit chain is valid, including undo entries.
 8. In **Settings**, run **System diagnostics** and confirm audio, brightness, clipboard-history, and app-control availability is reported without changing settings, opening apps, or returning clipboard contents.
@@ -78,25 +80,25 @@ Screenshot captures are kept in memory for the current session and can be viewed
 
 ## Brain and memory
 
-The Brain screen uses local Ollama (`llama3.2`) for intent routing, plan generation, and chat. Memory embeddings use the local `nomic-embed-text` model and are stored as vectors in Maya's SQLite database. Install the models in Ollama before using these features:
+The Brain screen uses local Ollama (`llama3.2`) for intent routing, plan generation, and chat. Memory embeddings use the local `nomic-embed-text` model and are stored as vectors in ORBIT's SQLite database. Install the models in Ollama before using these features:
 
 ```powershell
 ollama pull llama3.2
 ollama pull nomic-embed-text
 ```
 
-Maya treats model output as untrusted: plan steps are resolved against startup-registered manifests, their parameters are validated against the manifest schemas, and execution always goes through the policy engine. A plan preview must be explicitly run; Tier 2 and Tier 3 actions still require individual on-screen approval. Cancelling stops future steps and cancels the active job or plan approval, but does not roll back steps already completed.
+ORBIT treats model output as untrusted: plan steps are resolved against startup-registered manifests, their parameters are validated against the manifest schemas, and execution always goes through the policy engine. A plan preview must be explicitly run; Tier 2 and Tier 3 actions still require individual on-screen approval. Cancelling stops future steps and cancels the active job or plan approval, but does not roll back steps already completed.
 
 Short-term conversation context is bounded to the current app session. Completed plans are saved as episodic memories; in Memory, you can review entries, promote a conversation or result to long-term memory, or delete it. Memory search uses local cosine similarity over Ollama embeddings. Memory content and vectors are not sent to cloud providers.
 
 ### Brain and memory smoke test
 
 1. Start Ollama with both models above installed, run `npm run dev`, and open **Brain**. Ask a general question and verify the reply streams.
-2. Ask Maya to perform a safe tool action. Verify the plan preview shows the action, its tier, purpose, and parameters, and that no action runs until you click **Run plan**.
+2. Ask ORBIT to perform a safe tool action. Verify the plan preview shows the action, its tier, purpose, and parameters, and that no action runs until you click **Run plan**.
 3. Ask for a three-step goal using available tools. Verify progress appears for each step, completed results are saved to **Memory** as episodic entries, and a Tier 2/3 step still shows an approval card.
 4. While a plan is running or waiting for approval, click **Cancel**. Verify later steps do not run; already completed steps are not undone.
 5. In **Memory**, filter by short-term, episodic, and long-term; promote an entry with **Keep long-term**, then delete an entry and refresh to confirm it stays deleted.
-6. Stop Ollama or omit `nomic-embed-text` and verify Maya reports an explicit local-model error instead of silently claiming it saved or searched memory.
+6. Stop Ollama or omit `nomic-embed-text` and verify ORBIT reports an explicit local-model error instead of silently claiming it saved or searched memory.
 
 ### Development
 

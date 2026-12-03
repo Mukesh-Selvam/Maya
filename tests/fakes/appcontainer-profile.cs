@@ -73,6 +73,17 @@ internal static class AppContainerProfileHelper
             Console.Write("false");
             return 0;
         }
+        if (args.Length == 3 && args[0] == "grant")
+        {
+            DirectorySecurity security = new DirectoryInfo(args[1]).GetAccessControl(
+                AccessControlSections.Access);
+            SecurityIdentifier sid = new SecurityIdentifier(args[2]);
+            security.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.Modify,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None, AccessControlType.Allow));
+            new DirectoryInfo(args[1]).SetAccessControl(security);
+            return 0;
+        }
         if (args.Length != 2 || (args[0] != "create" && args[0] != "delete")) return 64;
         if (args[0] == "create")
         {

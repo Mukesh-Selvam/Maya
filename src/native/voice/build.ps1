@@ -2,9 +2,9 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-$source = Join-Path $PSScriptRoot 'MayaVoiceCapture.cs'
+$source = Join-Path $PSScriptRoot 'OrbitVoiceCapture.cs'
 $outputDirectory = Join-Path (Get-Location) 'build\native'
-$output = Join-Path $outputDirectory 'MayaVoiceCapture.exe'
+$output = Join-Path $outputDirectory 'OrbitVoiceCapture.exe'
 $expectedCompiler = '14.8.10001.0'
 
 if (-not (Test-Path -LiteralPath $compiler)) {
@@ -75,6 +75,14 @@ finally {
     $sha.Dispose()
 }
 $hash = ([BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant()
+$pinPath = Join-Path $PSScriptRoot 'pinned.sha256'
+if (-not (Test-Path -LiteralPath $pinPath)) {
+    throw 'Committed voice helper SHA-256 pin file is missing.'
+}
+$filePin = (Get-Content -LiteralPath $pinPath -Raw).Trim().ToLowerInvariant()
+if ($hash -ne $filePin) {
+    throw "Built voice helper hash $hash does not match pinned.sha256 $filePin."
+}
 $runnerSource = Join-Path (Get-Location) 'src\main\voice\voice-capture.ts'
 $runnerText = Get-Content -LiteralPath $runnerSource -Raw
 $pinMatch = [regex]::Match(

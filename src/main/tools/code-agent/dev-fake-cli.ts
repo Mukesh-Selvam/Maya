@@ -1,7 +1,7 @@
 import { CodeAgentFakeModeSchema, type CodeAgentFakeMode } from '../../../shared/code-agent'
 import type { CodeCliAdapter, DetectedCodeCli } from './cli-adapter'
 
-export const DEV_FAKE_CLI_ADAPTER_ID = 'maya-dev-fake-cli'
+export const DEV_FAKE_CLI_ADAPTER_ID = 'orbit-dev-fake-cli'
 
 export interface DevFakeCliConfiguration {
   executablePath: string
@@ -17,7 +17,7 @@ export function isDevFakeCliEnabled(
 
 export const DEV_FAKE_CLI_ADAPTER: CodeCliAdapter = Object.freeze({
   id: DEV_FAKE_CLI_ADAPTER_ID,
-  displayName: 'Maya Fake CLI (development)',
+  displayName: 'Orbit Fake CLI (development)',
   commandNames: [],
   networkMode: 'offline-capable',
   buildArguments: (userMessage: string) =>

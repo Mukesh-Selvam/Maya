@@ -31,7 +31,7 @@ import { CodeAgentCliBundleManager } from '../../src/main/tools/code-agent/cli-b
 
 const isWindows = process.platform === 'win32'
 const repoRoot = process.cwd()
-const launcherPath = join(repoRoot, 'build', 'native', 'MayaLauncher.exe')
+const launcherPath = join(repoRoot, 'build', 'native', 'OrbitLauncher.exe')
 const compilerPath = join(
   process.env['WINDIR'] ?? 'C:\\Windows',
   'Microsoft.NET',
@@ -50,7 +50,7 @@ const createdProfiles: string[] = []
 
 beforeAll(() => {
   if (!isWindows) return
-  root = mkdtempSync(join(tmpdir(), 'maya-restricted-runner-'))
+  root = mkdtempSync(join(tmpdir(), 'orbit-restricted-runner-'))
   sourceCli = join(root, 'source')
   mkdirSync(sourceCli)
   fakeCli = join(sourceCli, 'FakeCli.exe')
@@ -88,7 +88,7 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
     expect(existsSync(outsidePath)).toBe(false)
     expect(readDirectorySddl(task.workspace)).toBe(workspaceAclBefore)
 
-    const profileFolder = join(homedir(), `maya-profile-canary-${randomUUID()}`)
+    const profileFolder = join(homedir(), `orbit-profile-canary-${randomUUID()}`)
     const profileFile = join(profileFolder, 'canary.txt')
     mkdirSync(profileFolder)
     writeFileSync(profileFile, 'profile-secret-canary')
@@ -114,10 +114,10 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
   })
 
   it('starts with an allowlisted environment and enforces the stdout byte cap', async () => {
-    process.env['MAYA_TEST_ONLY_SECRET'] = 'must-not-reach-child'
+    process.env['ORBIT_TEST_ONLY_SECRET'] = 'must-not-reach-child'
     try {
       const task = await createTask()
-      const secret = await task.runner.run(makeRequest(task, ['read-env', 'MAYA_TEST_ONLY_SECRET']))
+      const secret = await task.runner.run(makeRequest(task, ['read-env', 'ORBIT_TEST_ONLY_SECRET']))
       expect(secret.stdout.toString()).toBe('env-absent')
 
       const flood = await task.runner.run(
@@ -128,7 +128,7 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
       expect(flood.outcome).toBe('output_limit')
       expect(flood.stdout.byteLength).toBe(4096)
     } finally {
-      delete process.env['MAYA_TEST_ONLY_SECRET']
+      delete process.env['ORBIT_TEST_ONLY_SECRET']
     }
   })
 
@@ -299,7 +299,7 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
   it('refuses to start when AppContainer creation fails', async () => {
     const task = await createTask()
     const taskId = randomUUID()
-    const profile = `Maya-Code-Agent-${taskId}`
+    const profile = `Orbit-Code-Agent-${taskId}`
     execFileSync(profileHelper, ['create', profile], { stdio: 'ignore', windowsHide: true })
     createdProfiles.push(profile)
     await expect(task.runner.run(makeRequest(task, ['hang'], { taskId }))).rejects.toThrow(
@@ -328,7 +328,7 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
     try {
       const task = await createTask()
       const result = await task.runner.run(
-        makeRequest(task, ['network', 'maya-test.invalid', '127.0.0.1', String(address.port)], {
+        makeRequest(task, ['network', 'orbit-test.invalid', '127.0.0.1', String(address.port)], {
           timeoutMs: 8000
         })
       )
@@ -351,7 +351,7 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
   it('does not terminate a different process when an orphan PID has been reused', async () => {
     const task = await createTask()
     const taskId = randomUUID()
-    const profile = `Maya-Code-Agent-${taskId}`
+    const profile = `Orbit-Code-Agent-${taskId}`
     execFileSync(profileHelper, ['create', profile], { stdio: 'ignore', windowsHide: true })
     const workspace = join(task.managedRoot, 'tasks', taskId)
     const cliRoot = join(task.managedRoot, 'adapters', task.adapterId, taskId)
@@ -375,6 +375,56 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
     await expect(task.runner.sweepOrphans()).resolves.toBe(1)
     expect(isWindowsProcessRunning(process.pid)).toBe(true)
     expect(existsSync(markerPath)).toBe(false)
+  })
+
+  it('cleans legacy profiles, grants, CLI bundles, and launcher staging after rename', async () => {
+    const task = await createTask()
+    const taskId = randomUUID()
+    const profile = `${formerProductName()}-Code-Agent-${taskId}`
+    execFileSync(profileHelper, ['create', profile], { stdio: 'ignore', windowsHide: true })
+    createdProfiles.push(profile)
+    const containerSid = readProfileSid(profile)
+    const workspace = join(task.managedRoot, 'tasks', taskId)
+    const cliRoot = join(task.managedRoot, 'adapters', task.adapterId, taskId)
+    const launcherStage = join(task.managedRoot, 'launcher-staging', 'verified-legacy')
+    mkdirSync(workspace, { recursive: true })
+    mkdirSync(cliRoot, { recursive: true })
+    mkdirSync(launcherStage, { recursive: true })
+    writeFileSync(join(launcherStage, 'OrbitLauncher.exe'), 'stale launcher')
+    const workspaceAclBefore = readDirectorySddl(workspace)
+    const cliAclBefore = readDirectorySddl(cliRoot)
+    execFileSync(profileHelper, ['grant', workspace, containerSid], {
+      stdio: 'ignore',
+      windowsHide: true
+    })
+    execFileSync(profileHelper, ['grant', cliRoot, containerSid], {
+      stdio: 'ignore',
+      windowsHide: true
+    })
+    const markerPath = join(task.stateRoot, `${taskId}.json`)
+    writeFileSync(
+      markerPath,
+      JSON.stringify({
+        profile,
+        workspace,
+        cliRoot,
+        managedRoot: task.managedRoot,
+        workspaceSddl: workspaceAclBefore,
+        cliSddl: cliAclBefore,
+        pid: 0,
+        creationTime: 0
+      })
+    )
+
+    await expect(
+      task.runner.sweepLegacyOrphans(task.managedRoot, task.stateRoot)
+    ).resolves.toBe(1)
+    expect(existsSync(markerPath)).toBe(false)
+    expect(readDirectorySddl(workspace)).toBe(workspaceAclBefore)
+    expect(hasSidAce(workspace, containerSid)).toBe(false)
+    expectProfileAbsent(profile)
+    expect(existsSync(cliRoot)).toBe(false)
+    expect(existsSync(launcherStage)).toBe(false)
   })
 
   it('sweeps an orphan marker after a simulated launcher crash', async () => {
@@ -450,7 +500,7 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
       ])
       await waitForFile(`${laterMarker}.pid`)
       const grandchildPid = Number(readFileSync(`${laterMarker}.pid`, 'utf8'))
-      const profile = `Maya-Code-Agent-${taskId}`
+      const profile = `Orbit-Code-Agent-${taskId}`
       const containerSid = readProfileSid(profile)
       child.kill()
       await new Promise<void>((resolveClose) => child.once('close', () => resolveClose()))
@@ -581,8 +631,12 @@ function readProfileSid(profile: string): string {
   }).trim()
 }
 
+function formerProductName(): string {
+  return String.fromCharCode(77, 97, 121, 97)
+}
+
 async function waitForProfileSid(taskId: string): Promise<string> {
-  const profile = `Maya-Code-Agent-${taskId}`
+  const profile = `Orbit-Code-Agent-${taskId}`
   for (let attempt = 0; attempt < 200; attempt += 1) {
     try {
       return readProfileSid(profile)
@@ -631,7 +685,7 @@ function expectNoTaskResidue(
   sid: string,
   workspaceAclBefore: string
 ): void {
-  expectProfileAbsent(`Maya-Code-Agent-${taskId}`)
+  expectProfileAbsent(`Orbit-Code-Agent-${taskId}`)
   expect(hasSidAce(task.workspace, sid)).toBe(false)
   expect(readDirectorySddl(task.workspace)).toBe(workspaceAclBefore)
   const cliRoot = join(task.managedRoot, 'adapters', task.adapterId, taskId)

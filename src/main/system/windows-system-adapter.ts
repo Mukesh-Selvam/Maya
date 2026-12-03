@@ -78,8 +78,8 @@ const scripts: Record<PowerShellTask, string> = {
   'open-app': `
 $ErrorActionPreference = 'Stop'
 $apps = @{ notepad = 'notepad.exe'; calculator = 'calc.exe'; paint = 'mspaint.exe' }
-$app = $env:MAYA_SYSTEM_APP
-if (-not $apps.ContainsKey($app) -or $apps[$app] -cne $env:MAYA_SYSTEM_EXECUTABLE) {
+$app = $env:ORBIT_SYSTEM_APP
+if (-not $apps.ContainsKey($app) -or $apps[$app] -cne $env:ORBIT_SYSTEM_EXECUTABLE) {
   throw 'The app ID is not in the registered app allowlist.'
 }
 $process = Start-Process -FilePath $apps[$app] -PassThru
@@ -95,20 +95,20 @@ $identity = @{
 $ErrorActionPreference = 'Stop'
 $processNames = @{ notepad = @('Notepad'); calculator = @('CalculatorApp','calc'); paint = @('mspaint') }
 $executables = @{ notepad = 'notepad.exe'; calculator = 'calc.exe'; paint = 'mspaint.exe' }
-$app = $env:MAYA_SYSTEM_APP
-if (-not $processNames.ContainsKey($app) -or $executables[$app] -cne $env:MAYA_SYSTEM_EXECUTABLE) {
+$app = $env:ORBIT_SYSTEM_APP
+if (-not $processNames.ContainsKey($app) -or $executables[$app] -cne $env:ORBIT_SYSTEM_EXECUTABLE) {
   throw 'The app ID is not in the registered app allowlist.'
 }
 $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
 $targetIds = @(Get-Process -ErrorAction SilentlyContinue |
   Where-Object { $processNames[$app] -contains $_.ProcessName -and $_.SessionId -eq $sessionId -and $_.MainWindowHandle -ne 0 } |
   Select-Object -ExpandProperty Id)
-if ($env:MAYA_SYSTEM_PID) {
-  if ($env:MAYA_SYSTEM_PID -notmatch '^[1-9]\\d*$') { throw 'The process ID is invalid.' }
-  if (-not $env:MAYA_SYSTEM_EXPECTED_START -or -not $env:MAYA_SYSTEM_EXPECTED_PATH) {
+if ($env:ORBIT_SYSTEM_PID) {
+  if ($env:ORBIT_SYSTEM_PID -notmatch '^[1-9]\\d*$') { throw 'The process ID is invalid.' }
+  if (-not $env:ORBIT_SYSTEM_EXPECTED_START -or -not $env:ORBIT_SYSTEM_EXPECTED_PATH) {
     throw 'The expected process identity is missing; undo was not performed.'
   }
-  $requestedPid = [int]$env:MAYA_SYSTEM_PID
+  $requestedPid = [int]$env:ORBIT_SYSTEM_PID
   if ($targetIds -notcontains $requestedPid) { throw 'The launched app process is no longer available to undo.' }
   $targetIds = @($requestedPid)
 }
@@ -120,21 +120,21 @@ foreach ($targetPid in $targetIds) {
     if ($processNames[$app] -notcontains $process.ProcessName -or $process.SessionId -ne $sessionId -or $process.MainWindowHandle -eq 0) {
       throw 'The selected process is not an eligible app window.'
     }
-    if ($env:MAYA_SYSTEM_PID) {
+    if ($env:ORBIT_SYSTEM_PID) {
       $actualPath = $process.MainModule.FileName
       $actualStart = $process.StartTime.ToUniversalTime().ToString('o')
-      if (-not [string]::Equals($actualPath, $env:MAYA_SYSTEM_EXPECTED_PATH, [StringComparison]::OrdinalIgnoreCase)) {
+      if (-not [string]::Equals($actualPath, $env:ORBIT_SYSTEM_EXPECTED_PATH, [StringComparison]::OrdinalIgnoreCase)) {
         [Console]::Out.WriteLine((@{requested=1;closed=0;errors=0;reason='Undo skipped: the process executable path changed.'} | ConvertTo-Json -Compress))
         return
       }
-      if (-not [string]::Equals($actualStart, $env:MAYA_SYSTEM_EXPECTED_START, [StringComparison]::Ordinal)) {
+      if (-not [string]::Equals($actualStart, $env:ORBIT_SYSTEM_EXPECTED_START, [StringComparison]::Ordinal)) {
         [Console]::Out.WriteLine((@{requested=1;closed=0;errors=0;reason='Undo skipped: the process start time changed.'} | ConvertTo-Json -Compress))
         return
       }
     }
     if ($process.CloseMainWindow()) { $closed += 1 }
   } catch {
-    if ($env:MAYA_SYSTEM_PID) {
+    if ($env:ORBIT_SYSTEM_PID) {
       [Console]::Out.WriteLine((@{requested=1;closed=0;errors=0;reason='Undo skipped: the process could not be verified safely.'} | ConvertTo-Json -Compress))
       return
     }
@@ -148,7 +148,7 @@ $ErrorActionPreference = 'Stop'
 $source = @'
 using System;
 using System.Runtime.InteropServices;
-public static class MayaWindowApi {
+public static class OrbitWindowApi {
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr handle);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr handle, int command);
@@ -156,7 +156,7 @@ public static class MayaWindowApi {
 '@
 Add-Type -TypeDefinition $source -ErrorAction SilentlyContinue
 $processNames = @{ notepad = @('Notepad'); calculator = @('CalculatorApp','calc'); paint = @('mspaint') }
-$app = $env:MAYA_SYSTEM_APP
+$app = $env:ORBIT_SYSTEM_APP
 if (-not $processNames.ContainsKey($app)) { throw 'Unsupported app.' }
 $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
 $targetPid = Get-Process -ErrorAction SilentlyContinue |
@@ -164,9 +164,9 @@ $targetPid = Get-Process -ErrorAction SilentlyContinue |
   Select-Object -First 1 -ExpandProperty Id
 if (-not $targetPid) { throw 'The requested app is not open.' }
 $target = [Diagnostics.Process]::GetProcessById([int]$targetPid)
-$previous = [MayaWindowApi]::GetForegroundWindow().ToInt64()
-[void][MayaWindowApi]::ShowWindow($target.MainWindowHandle, 9)
-if (-not [MayaWindowApi]::SetForegroundWindow($target.MainWindowHandle)) { throw 'Windows refused to focus the app.' }
+$previous = [OrbitWindowApi]::GetForegroundWindow().ToInt64()
+[void][OrbitWindowApi]::ShowWindow($target.MainWindowHandle, 9)
+if (-not [OrbitWindowApi]::SetForegroundWindow($target.MainWindowHandle)) { throw 'Windows refused to focus the app.' }
 [Console]::Out.WriteLine((@{previousWindow=$previous} | ConvertTo-Json -Compress))
 `,
   'restore-focus': `
@@ -174,23 +174,23 @@ $ErrorActionPreference = 'Stop'
 $source = @'
 using System;
 using System.Runtime.InteropServices;
-public static class MayaWindowApi {
+public static class OrbitWindowApi {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr handle);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr handle, int command);
 }
 '@
 Add-Type -TypeDefinition $source -ErrorAction SilentlyContinue
-$handle = [IntPtr]([Int64]::Parse($env:MAYA_SYSTEM_WINDOW))
+$handle = [IntPtr]([Int64]::Parse($env:ORBIT_SYSTEM_WINDOW))
 if ($handle -ne [IntPtr]::Zero) {
-  [void][MayaWindowApi]::ShowWindow($handle, 9)
-  if (-not [MayaWindowApi]::SetForegroundWindow($handle)) { throw 'Windows refused to restore focus.' }
+  [void][OrbitWindowApi]::ShowWindow($handle, 9)
+  if (-not [OrbitWindowApi]::SetForegroundWindow($handle)) { throw 'Windows refused to restore focus.' }
 }
 [Console]::Out.WriteLine('{}')
 `,
   'close-all-apps': `
 $ErrorActionPreference = 'Stop'
-$protected = @('explorer','SearchHost','SearchIndexer','StartMenuExperienceHost','ShellExperienceHost','ApplicationFrameHost','LockApp','TextInputHost','Maya','powershell','pwsh','System','Idle','Registry','smss','csrss','wininit','services','lsass','winlogon','svchost','fontdrvhost','dwm','spoolsv')
-$protectedPids = @($env:MAYA_SYSTEM_PROTECTED_PIDS -split ',' | Where-Object { $_ -match '^[1-9]\\d*$' } | ForEach-Object { [int]$_ })
+$protected = @('explorer','SearchHost','SearchIndexer','StartMenuExperienceHost','ShellExperienceHost','ApplicationFrameHost','LockApp','TextInputHost','Orbit','powershell','pwsh','System','Idle','Registry','smss','csrss','wininit','services','lsass','winlogon','svchost','fontdrvhost','dwm','spoolsv')
+$protectedPids = @($env:ORBIT_SYSTEM_PROTECTED_PIDS -split ',' | Where-Object { $_ -match '^[1-9]\\d*$' } | ForEach-Object { [int]$_ })
 $protectedPids += @(Get-Process -ErrorAction SilentlyContinue |
   Where-Object { $protected -contains $_.ProcessName } |
   Select-Object -ExpandProperty Id)
@@ -224,13 +224,13 @@ $source = @'
 using System;
 using System.Runtime.InteropServices;
 [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
-public class MayaDeviceEnumerator {}
+public class OrbitDeviceEnumerator {}
 [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-public interface IMayaDeviceEnumerator { void EnumAudioEndpoints(int flow, int mask, out IntPtr devices); void GetDefaultAudioEndpoint(int flow, int role, out IMayaDevice device); }
+public interface IOrbitDeviceEnumerator { void EnumAudioEndpoints(int flow, int mask, out IntPtr devices); void GetDefaultAudioEndpoint(int flow, int role, out IOrbitDevice device); }
 [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-public interface IMayaDevice { void Activate(ref Guid iid, int context, IntPtr parameters, out IMayaEndpoint endpoint); void OpenPropertyStore(int mode, out IntPtr store); void GetId(out IntPtr id); void GetState(out int state); }
+public interface IOrbitDevice { void Activate(ref Guid iid, int context, IntPtr parameters, out IOrbitEndpoint endpoint); void OpenPropertyStore(int mode, out IntPtr store); void GetId(out IntPtr id); void GetState(out int state); }
 [Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-public interface IMayaEndpoint {
+public interface IOrbitEndpoint {
   void RegisterControlChangeNotify(IntPtr notify); void UnregisterControlChangeNotify(IntPtr notify);
   void GetChannelCount(out uint count); void SetMasterVolumeLevel(float level, ref Guid context);
   void SetMasterVolumeLevelScalar(float level, ref Guid context); void GetMasterVolumeLevel(out float level);
@@ -240,11 +240,11 @@ public interface IMayaEndpoint {
   void GetMute(out bool mute); void GetVolumeStepInfo(out uint step, out uint count); void VolumeStepUp(ref Guid context);
   void VolumeStepDown(ref Guid context); void QueryHardwareSupport(out uint mask); void GetVolumeRange(out float min, out float max, out float increment);
 }
-public static class MayaAudio {
-  static IMayaEndpoint Endpoint() {
-    var enumerator = (IMayaDeviceEnumerator)new MayaDeviceEnumerator();
-    IMayaDevice device; enumerator.GetDefaultAudioEndpoint(0, 1, out device);
-    var iid = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A"); IMayaEndpoint endpoint;
+public static class OrbitAudio {
+  static IOrbitEndpoint Endpoint() {
+    var enumerator = (IOrbitDeviceEnumerator)new OrbitDeviceEnumerator();
+    IOrbitDevice device; enumerator.GetDefaultAudioEndpoint(0, 1, out device);
+    var iid = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A"); IOrbitEndpoint endpoint;
     device.Activate(ref iid, 23, IntPtr.Zero, out endpoint); return endpoint;
   }
   public static int GetPercent() { float value; Endpoint().GetMasterVolumeLevelScalar(out value); return (int)Math.Round(value * 100); }
@@ -252,7 +252,7 @@ public static class MayaAudio {
 }
 '@
 Add-Type -TypeDefinition $source -ErrorAction SilentlyContinue
-[Console]::Out.WriteLine((@{percent=[MayaAudio]::GetPercent()} | ConvertTo-Json -Compress))
+[Console]::Out.WriteLine((@{percent=[OrbitAudio]::GetPercent()} | ConvertTo-Json -Compress))
 `,
   'set-volume': `
 $ErrorActionPreference = 'Stop'
@@ -260,13 +260,13 @@ $source = @'
 using System;
 using System.Runtime.InteropServices;
 [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
-public class MayaDeviceEnumerator {}
+public class OrbitDeviceEnumerator {}
 [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-public interface IMayaDeviceEnumerator { void EnumAudioEndpoints(int flow, int mask, out IntPtr devices); void GetDefaultAudioEndpoint(int flow, int role, out IMayaDevice device); }
+public interface IOrbitDeviceEnumerator { void EnumAudioEndpoints(int flow, int mask, out IntPtr devices); void GetDefaultAudioEndpoint(int flow, int role, out IOrbitDevice device); }
 [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-public interface IMayaDevice { void Activate(ref Guid iid, int context, IntPtr parameters, out IMayaEndpoint endpoint); void OpenPropertyStore(int mode, out IntPtr store); void GetId(out IntPtr id); void GetState(out int state); }
+public interface IOrbitDevice { void Activate(ref Guid iid, int context, IntPtr parameters, out IOrbitEndpoint endpoint); void OpenPropertyStore(int mode, out IntPtr store); void GetId(out IntPtr id); void GetState(out int state); }
 [Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-public interface IMayaEndpoint {
+public interface IOrbitEndpoint {
   void RegisterControlChangeNotify(IntPtr notify); void UnregisterControlChangeNotify(IntPtr notify);
   void GetChannelCount(out uint count); void SetMasterVolumeLevel(float level, ref Guid context);
   void SetMasterVolumeLevelScalar(float level, ref Guid context); void GetMasterVolumeLevel(out float level);
@@ -276,11 +276,11 @@ public interface IMayaEndpoint {
   void GetMute(out bool mute); void GetVolumeStepInfo(out uint step, out uint count); void VolumeStepUp(ref Guid context);
   void VolumeStepDown(ref Guid context); void QueryHardwareSupport(out uint mask); void GetVolumeRange(out float min, out float max, out float increment);
 }
-public static class MayaAudio {
-  static IMayaEndpoint Endpoint() {
-    var enumerator = (IMayaDeviceEnumerator)new MayaDeviceEnumerator();
-    IMayaDevice device; enumerator.GetDefaultAudioEndpoint(0, 1, out device);
-    var iid = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A"); IMayaEndpoint endpoint;
+public static class OrbitAudio {
+  static IOrbitEndpoint Endpoint() {
+    var enumerator = (IOrbitDeviceEnumerator)new OrbitDeviceEnumerator();
+    IOrbitDevice device; enumerator.GetDefaultAudioEndpoint(0, 1, out device);
+    var iid = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A"); IOrbitEndpoint endpoint;
     device.Activate(ref iid, 23, IntPtr.Zero, out endpoint); return endpoint;
   }
   public static int GetPercent() { float value; Endpoint().GetMasterVolumeLevelScalar(out value); return (int)Math.Round(value * 100); }
@@ -288,9 +288,9 @@ public static class MayaAudio {
 }
 '@
 Add-Type -TypeDefinition $source -ErrorAction SilentlyContinue
-$previous = [MayaAudio]::GetPercent()
-[MayaAudio]::SetPercent([int]$env:MAYA_SYSTEM_PERCENT)
-[Console]::Out.WriteLine((@{previousPercent=$previous;percent=[MayaAudio]::GetPercent()} | ConvertTo-Json -Compress))
+$previous = [OrbitAudio]::GetPercent()
+[OrbitAudio]::SetPercent([int]$env:ORBIT_SYSTEM_PERCENT)
+[Console]::Out.WriteLine((@{previousPercent=$previous;percent=[OrbitAudio]::GetPercent()} | ConvertTo-Json -Compress))
 `,
   'get-brightness': `
 $ErrorActionPreference = 'Stop'
@@ -306,7 +306,7 @@ $target = Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightnessMethods |
   Where-Object { $_.InstanceName -eq $monitor.InstanceName } | Select-Object -First 1
 if (-not $monitor -or -not $target) { throw 'No brightness-controllable display was found.' }
 $previous = [int]$monitor.CurrentBrightness
-$percent = [byte]([int]$env:MAYA_SYSTEM_PERCENT)
+$percent = [byte]([int]$env:ORBIT_SYSTEM_PERCENT)
 [void]$target.WmiSetBrightness(1, $percent)
 [Console]::Out.WriteLine((@{previousPercent=$previous;percent=[int]$percent} | ConvertTo-Json -Compress))
 `,
@@ -316,11 +316,11 @@ $path = 'Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize'
 $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($path)
 $apps = [int]$key.GetValue('AppsUseLightTheme', 1)
 $system = [int]$key.GetValue('SystemUsesLightTheme', 1)
-if ($env:MAYA_SYSTEM_APPS_USE_LIGHT_THEME -and $env:MAYA_SYSTEM_SYSTEM_USE_LIGHT_THEME) {
-  $appsValue = if ($env:MAYA_SYSTEM_APPS_USE_LIGHT_THEME -eq 'true') { 1 } else { 0 }
-  $systemValue = if ($env:MAYA_SYSTEM_SYSTEM_USE_LIGHT_THEME -eq 'true') { 1 } else { 0 }
+if ($env:ORBIT_SYSTEM_APPS_USE_LIGHT_THEME -and $env:ORBIT_SYSTEM_SYSTEM_USE_LIGHT_THEME) {
+  $appsValue = if ($env:ORBIT_SYSTEM_APPS_USE_LIGHT_THEME -eq 'true') { 1 } else { 0 }
+  $systemValue = if ($env:ORBIT_SYSTEM_SYSTEM_USE_LIGHT_THEME -eq 'true') { 1 } else { 0 }
 } else {
-  $value = if ($env:MAYA_SYSTEM_ENABLED -eq 'true') { 0 } else { 1 }
+  $value = if ($env:ORBIT_SYSTEM_ENABLED -eq 'true') { 0 } else { 1 }
   $appsValue = $value
   $systemValue = $value
 }
@@ -330,14 +330,14 @@ $key.Close()
 $source = @'
 using System;
 using System.Runtime.InteropServices;
-public static class MayaSettingsApi {
+public static class OrbitSettingsApi {
   [DllImport("user32.dll", CharSet=CharSet.Auto, SetLastError=true)]
   public static extern IntPtr SendMessageTimeout(IntPtr window, uint message, UIntPtr wParam, string lParam, uint flags, uint timeout, out UIntPtr result);
 }
 '@
 Add-Type -TypeDefinition $source -ErrorAction SilentlyContinue
 $result = [UIntPtr]::Zero
-[void][MayaSettingsApi]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'ImmersiveColorSet', 2, 1000, [ref]$result)
+[void][OrbitSettingsApi]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'ImmersiveColorSet', 2, 1000, [ref]$result)
 [Console]::Out.WriteLine((@{
   enabled=($appsValue -eq 0 -and $systemValue -eq 0)
   previousAppsUseLightTheme=($apps -eq 1)
@@ -378,7 +378,7 @@ $commands = @(Get-Command Get-Process, Start-Process -ErrorAction Stop)
 $source = @'
 using System;
 using System.Runtime.InteropServices;
-public static class MayaDiagnosticsWindowApi {
+public static class OrbitDiagnosticsWindowApi {
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr handle);
 }
@@ -537,8 +537,8 @@ export class WindowsSystemAdapter implements SystemAdapter {
       'open-app',
       ProcessResultSchema,
       {
-        MAYA_SYSTEM_APP: validatedApp,
-        MAYA_SYSTEM_EXECUTABLE: SYSTEM_APP_REGISTRY[validatedApp].executable
+        ORBIT_SYSTEM_APP: validatedApp,
+        ORBIT_SYSTEM_EXECUTABLE: SYSTEM_APP_REGISTRY[validatedApp].executable
       },
       signal
     )
@@ -552,7 +552,7 @@ export class WindowsSystemAdapter implements SystemAdapter {
     return this.runJson(
       'close-app',
       SystemCloseResultSchema,
-      { MAYA_SYSTEM_APP: validatedApp },
+      { ORBIT_SYSTEM_APP: validatedApp },
       signal
     )
   }
@@ -569,16 +569,16 @@ export class WindowsSystemAdapter implements SystemAdapter {
     }
     const validatedIdentity = SystemAppIdentitySchema.parse(identity)
     if (this.getAllProtectedProcessIds().includes(pid)) {
-      throw new Error('Maya will not close one of its own protected processes.')
+      throw new Error('Orbit will not close one of its own protected processes.')
     }
     const output = await this.runner.run(
       'close-app',
       {
-        MAYA_SYSTEM_APP: validatedApp,
-        MAYA_SYSTEM_EXECUTABLE: SYSTEM_APP_REGISTRY[validatedApp].executable,
-        MAYA_SYSTEM_PID: String(pid),
-        MAYA_SYSTEM_EXPECTED_START: validatedIdentity.processStartTime,
-        MAYA_SYSTEM_EXPECTED_PATH: validatedIdentity.executablePath
+        ORBIT_SYSTEM_APP: validatedApp,
+        ORBIT_SYSTEM_EXECUTABLE: SYSTEM_APP_REGISTRY[validatedApp].executable,
+        ORBIT_SYSTEM_PID: String(pid),
+        ORBIT_SYSTEM_EXPECTED_START: validatedIdentity.processStartTime,
+        ORBIT_SYSTEM_EXPECTED_PATH: validatedIdentity.executablePath
       },
       signal
     )
@@ -598,7 +598,7 @@ export class WindowsSystemAdapter implements SystemAdapter {
     const result = await this.runJson(
       'focus-app',
       FocusResultSchema,
-      { MAYA_SYSTEM_APP: validatedApp },
+      { ORBIT_SYSTEM_APP: validatedApp },
       signal
     )
     return { previousWindow: result.previousWindow > 0 ? result.previousWindow : null }
@@ -610,7 +610,7 @@ export class WindowsSystemAdapter implements SystemAdapter {
       throw new Error('The saved window handle is invalid.')
     }
     const output = await this.runner.run('restore-focus', {
-      MAYA_SYSTEM_WINDOW: String(windowHandle)
+      ORBIT_SYSTEM_WINDOW: String(windowHandle)
     })
     EmptyResultSchema.parse(JSON.parse(output))
   }
@@ -622,7 +622,7 @@ export class WindowsSystemAdapter implements SystemAdapter {
     return this.runJson(
       'close-all-apps',
       SystemCloseResultSchema,
-      { MAYA_SYSTEM_PROTECTED_PIDS: processIds.join(',') },
+      { ORBIT_SYSTEM_PROTECTED_PIDS: processIds.join(',') },
       signal
     )
   }
@@ -639,7 +639,7 @@ export class WindowsSystemAdapter implements SystemAdapter {
       'set-volume',
       SetLevelResultSchema,
       {
-        MAYA_SYSTEM_PERCENT: String(validatedPercent)
+        ORBIT_SYSTEM_PERCENT: String(validatedPercent)
       },
       signal
     )
@@ -658,7 +658,7 @@ export class WindowsSystemAdapter implements SystemAdapter {
       'set-brightness',
       SetLevelResultSchema,
       {
-        MAYA_SYSTEM_PERCENT: String(validatedPercent)
+        ORBIT_SYSTEM_PERCENT: String(validatedPercent)
       },
       signal
     )
@@ -672,7 +672,7 @@ export class WindowsSystemAdapter implements SystemAdapter {
     const validatedEnabled = z.boolean().parse(enabled)
     const output = await this.runner.run(
       'set-dark-mode',
-      { MAYA_SYSTEM_ENABLED: String(validatedEnabled) },
+      { ORBIT_SYSTEM_ENABLED: String(validatedEnabled) },
       signal
     )
     const result = DarkModeApplyResultSchema.parse(JSON.parse(output))
@@ -689,8 +689,8 @@ export class WindowsSystemAdapter implements SystemAdapter {
     const appsLight = z.boolean().parse(appsUseLightTheme)
     const systemLight = z.boolean().parse(systemUsesLightTheme)
     const output = await this.runner.run('set-dark-mode', {
-      MAYA_SYSTEM_APPS_USE_LIGHT_THEME: String(appsLight),
-      MAYA_SYSTEM_SYSTEM_USE_LIGHT_THEME: String(systemLight)
+      ORBIT_SYSTEM_APPS_USE_LIGHT_THEME: String(appsLight),
+      ORBIT_SYSTEM_SYSTEM_USE_LIGHT_THEME: String(systemLight)
     })
     const result = DarkModeApplyResultSchema.parse(JSON.parse(output))
     if (result.appsUseLightTheme !== appsLight || result.systemUsesLightTheme !== systemLight) {

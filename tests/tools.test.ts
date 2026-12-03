@@ -13,13 +13,13 @@ import { createBuiltinTools } from '../src/main/tools/builtins'
 import { ApprovedFolderAccess } from '../src/main/tools/folder-access'
 import { ToolPluginLoader } from '../src/main/tools/tool-runtime'
 
-describe('Maya tool runtime', () => {
+describe('Orbit tool runtime', () => {
   let directory: string
   let store: LocalStore
 
   beforeEach(() => {
-    directory = mkdtempSync(join(tmpdir(), 'maya-tools-'))
-    store = new LocalStore(join(directory, 'maya.sqlite'))
+    directory = mkdtempSync(join(tmpdir(), 'orbit-tools-'))
+    store = new LocalStore(join(directory, 'orbit.sqlite'))
     store.initializeSettings({ startWithWindows: false })
   })
 

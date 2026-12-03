@@ -15,11 +15,11 @@ function VoiceControl(): React.JSX.Element {
 
   useEffect(() => {
     let receivedUpdate = false
-    const unsubscribe = window.maya.voice.onStateChanged((nextState) => {
+    const unsubscribe = window.orbit.voice.onStateChanged((nextState) => {
       receivedUpdate = true
       setState(nextState)
     })
-    window.maya.voice
+    window.orbit.voice
       .getState()
       .then((currentState) => {
         if (!receivedUpdate) setState(currentState)
@@ -34,7 +34,7 @@ function VoiceControl(): React.JSX.Element {
     if (!state) return
     setError('')
     try {
-      setState(await window.maya.voice.setMuted(!state.muted))
+      setState(await window.orbit.voice.setMuted(!state.muted))
     } catch (toggleError: unknown) {
       setError(toggleError instanceof Error ? toggleError.message : 'Microphone toggle failed.')
     }
@@ -69,10 +69,10 @@ function VoiceControl(): React.JSX.Element {
 
 function LiveCaption(): React.JSX.Element {
   const [caption, setCaption] = useState('')
-  useEffect(() => window.maya.voice.onCaption(setCaption), [])
+  useEffect(() => window.orbit.voice.onCaption(setCaption), [])
   return (
     <p className="setting-description" aria-live="polite">
-      {caption ? `Maya says: ${caption}` : ''}
+      {caption ? `ORBIT says: ${caption}` : ''}
     </p>
   )
 }
@@ -84,7 +84,7 @@ function App(): React.JSX.Element {
   return (
     <>
       <nav className="app-navigation" aria-label="Main navigation">
-        <span className="app-wordmark">MAYA</span>
+        <span className="app-wordmark">ORBIT</span>
         <button
           type="button"
           className={page === 'brain' ? 'active' : ''}

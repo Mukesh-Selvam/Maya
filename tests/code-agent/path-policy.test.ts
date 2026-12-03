@@ -26,7 +26,7 @@ describe('Code Agent Windows path policy', () => {
     ['drive-relative paths', String.raw`C:repo\file.ts`],
     ['parent traversal', String.raw`C:\repo\..\outside\file.ts`],
     ['alternate data streams', String.raw`C:\repo\file.ts:secret`],
-    ['short 8.3 path aliases', String.raw`C:\PROGRA~1\Maya\config.json`],
+    ['short 8.3 path aliases', String.raw`C:\PROGRA~1\Orbit\config.json`],
     ['trailing dots', String.raw`C:\repo\name.`],
     ['trailing spaces', String.raw`C:\repo\name `],
     ['reserved device names', String.raw`C:\repo\NUL.txt`],
@@ -40,13 +40,13 @@ describe('Code Agent Windows path policy', () => {
   })
 
   it('normalizes mixed slashes and checks protected roots case-insensitively', () => {
-    expect(normalizeWindowsPath(String.raw`C:/Maya\Tasks/task\src/index.ts`)).toBe(
-      String.raw`C:\Maya\Tasks\task\src\index.ts`
+    expect(normalizeWindowsPath(String.raw`C:/Orbit\Tasks/task\src/index.ts`)).toBe(
+      String.raw`C:\Orbit\Tasks\task\src\index.ts`
     )
     expect(() =>
       assertPathInsideWorkspace(
-        String.raw`C:\Maya\Tasks\task`,
-        String.raw`C:\Maya\Tasks\other\file.ts`
+        String.raw`C:\Orbit\Tasks\task`,
+        String.raw`C:\Orbit\Tasks\other\file.ts`
       )
     ).toThrow('outside the task workspace')
     expect(() =>
@@ -57,7 +57,7 @@ describe('Code Agent Windows path policy', () => {
   })
 
   it('rejects junctions during real-path validation without requiring Developer Mode', async () => {
-    const root = await realpath(mkdtempSync(join(tmpdir(), 'maya-path-links-')))
+    const root = await realpath(mkdtempSync(join(tmpdir(), 'orbit-path-links-')))
     temporaryDirectories.push(root)
     const target = join(root, 'target')
     const link = join(root, 'junction')

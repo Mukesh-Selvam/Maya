@@ -6,7 +6,7 @@ const [mode, ...args] = process.argv.slice(2)
 if (mode === 'argv') {
   process.stdout.write(JSON.stringify(args))
 } else if (mode === 'read-env') {
-  process.stdout.write(process.env[args[0] ?? 'MAYA_FAKE_SECRET'] ?? '<unset>')
+  process.stdout.write(process.env[args[0] ?? 'ORBIT_FAKE_SECRET'] ?? '<unset>')
 } else if (mode === 'write-outside') {
   if (!args[0]) throw new Error('write-outside requires a destination path')
   await writeFile(args[0], 'fake CLI write')

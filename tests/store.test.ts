@@ -11,8 +11,8 @@ describe('LocalStore', () => {
   let databasePath: string
 
   beforeEach(() => {
-    directory = mkdtempSync(join(tmpdir(), 'maya-store-'))
-    databasePath = join(directory, 'maya.sqlite')
+    directory = mkdtempSync(join(tmpdir(), 'orbit-store-'))
+    databasePath = join(directory, 'orbit.sqlite')
   })
 
   afterEach(() => {
@@ -114,8 +114,8 @@ describe('LocalStore', () => {
       adapterId: 'offline-fake',
       cliName: 'Offline test CLI',
       workspaceName: 'task-1',
-      workspacePath: 'C:\\Maya\\code-agent\\tasks\\task-1',
-      executablePath: 'C:\\Maya\\offline-fake.exe',
+      workspacePath: 'C:\\Orbit\\code-agent\\tasks\\task-1',
+      executablePath: 'C:\\Orbit\\offline-fake.exe',
       status: 'finished',
       startedAt: '2026-12-03T00:00:00.000Z',
       endedAt: '2026-12-03T00:00:01.000Z',
@@ -186,8 +186,8 @@ describe('LocalStore', () => {
       adapterId: 'offline-fake',
       cliName: 'Offline test CLI',
       workspaceName: 'task-1',
-      workspacePath: 'C:\\Maya\\code-agent\\tasks\\task-1',
-      executablePath: 'C:\\Maya\\offline-fake.exe',
+      workspacePath: 'C:\\Orbit\\code-agent\\tasks\\task-1',
+      executablePath: 'C:\\Orbit\\offline-fake.exe',
       status: 'finished',
       startedAt: '2026-12-03T00:00:00.000Z',
       endedAt: '2026-12-03T00:00:01.000Z',

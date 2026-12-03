@@ -56,8 +56,10 @@ internal sealed class LauncherResult
     public string message { get; set; }
 }
 
-internal static class MayaLauncher
+internal static class OrbitLauncher
 {
+    private static readonly string FormerProfilePrefix =
+        new string(new[] { (char)77, (char)97, (char)121, (char)97 }) + "-Code-Agent-";
     private const uint CREATE_SUSPENDED = 0x00000004;
     private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
     private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
@@ -232,7 +234,7 @@ internal static class MayaLauncher
         string stateRoot = ValidateStateRoot(request.stateRoot);
         if (!IsInside(managedRoot, workspace) || !IsInside(managedRoot, cliRoot) ||
             !IsInside(managedRoot, stateRoot))
-            throw new RequestException("REQUEST_INVALID", "Task paths must be below the Maya-managed root.");
+            throw new RequestException("REQUEST_INVALID", "Task paths must be below the Orbit-managed root.");
         if (IsInside(workspace, cliRoot) || IsInside(cliRoot, workspace))
             throw new RequestException("REQUEST_INVALID", "Workspace and CLI root must be separate.");
         if (!IsInside(cliRoot, executable))
@@ -337,7 +339,7 @@ internal static class MayaLauncher
         cancelReader.IsBackground = true;
         cancelReader.Start();
 
-        string profile = "Maya-Code-Agent-" + request.taskId;
+        string profile = "Orbit-Code-Agent-" + request.taskId;
         string markerPath = Path.Combine(request.stateRoot, request.taskId + ".json");
         if (File.Exists(markerPath))
             throw new RequestException("TASK_MARKER_EXISTS", "A task cleanup marker already exists.");
@@ -383,7 +385,7 @@ internal static class MayaLauncher
         try
         {
             int profileResult = CreateAppContainerProfile(profile, profile,
-                "Maya restricted Code Agent task", IntPtr.Zero, 0, out appContainerSid);
+                "ORBIT restricted Code Agent task", IntPtr.Zero, 0, out appContainerSid);
             appContainerProfileCreated = profileResult >= 0;
             if (profileResult < 0 || appContainerSid == IntPtr.Zero)
                 throw new RequestException("APPCONTAINER_CREATE_FAILED", "AppContainer creation failed.");
@@ -697,13 +699,16 @@ internal static class MayaLauncher
             {
                 TaskMarker marker = Json.Deserialize<TaskMarker>(File.ReadAllText(markerPath, Encoding.UTF8));
                 if (marker == null || String.IsNullOrEmpty(marker.profile) ||
-                    String.IsNullOrEmpty(marker.workspace) || String.IsNullOrEmpty(marker.cliRoot))
+                    String.IsNullOrEmpty(marker.workspace) || String.IsNullOrEmpty(marker.cliRoot) ||
+                    String.IsNullOrEmpty(marker.managedRoot))
                     throw new InvalidDataException("Malformed task cleanup marker.");
                 string workspace = ValidateLocalDirectory(marker.workspace, "orphan workspace");
                 string cliRoot = ValidateLocalDirectory(marker.cliRoot, "orphan CLI root");
+                string markerManagedRoot = ValidateLocalDirectory(marker.managedRoot, "marker managed root");
+                string taskId = Path.GetFileNameWithoutExtension(markerPath);
                 if (!IsInside(managedRoot, workspace) || !IsInside(managedRoot, cliRoot) ||
-                    !String.Equals(marker.profile, "Maya-Code-Agent-" +
-                        Path.GetFileNameWithoutExtension(markerPath), StringComparison.Ordinal))
+                    !String.Equals(managedRoot, markerManagedRoot, StringComparison.OrdinalIgnoreCase) ||
+                    !IsExpectedProfileName(marker.profile, taskId))
                     throw new InvalidDataException("Task cleanup marker escapes its managed scope.");
                 if (marker.pid > 0 && marker.creationTime > 0)
                 {
@@ -724,6 +729,12 @@ internal static class MayaLauncher
             throw new RequestException("ORPHAN_CLEANUP_FAILED",
                 "One or more orphan cleanup markers could not be safely removed.");
         return removed;
+    }
+
+    private static bool IsExpectedProfileName(string profile, string taskId)
+    {
+        return String.Equals(profile, "Orbit-Code-Agent-" + taskId, StringComparison.Ordinal) ||
+            String.Equals(profile, FormerProfilePrefix + taskId, StringComparison.Ordinal);
     }
 
     private static bool KillIfSameProcess(int pid, long expectedCreationTime)

@@ -22,13 +22,13 @@ import type { ToolActionHandler } from '../src/main/tools/builtins'
 import { PersistentJobQueue } from '../src/main/jobs/job-queue'
 import { ToolPluginLoader } from '../src/main/tools/tool-runtime'
 
-describe('Maya Brain and local memory', () => {
+describe('Orbit Brain and local memory', () => {
   let directory: string
   let store: LocalStore
 
   beforeEach(() => {
-    directory = mkdtempSync(join(tmpdir(), 'maya-brain-'))
-    store = new LocalStore(join(directory, 'maya.sqlite'))
+    directory = mkdtempSync(join(tmpdir(), 'orbit-brain-'))
+    store = new LocalStore(join(directory, 'orbit.sqlite'))
     store.initializeSettings({ startWithWindows: false })
   })
 
@@ -61,7 +61,7 @@ describe('Maya Brain and local memory', () => {
     expect(beforeRestart.filter((entry) => entry.kind === 'short-term')).toHaveLength(20)
     store.close()
 
-    store = new LocalStore(join(directory, 'maya.sqlite'))
+    store = new LocalStore(join(directory, 'orbit.sqlite'))
     const restartedMemory = new BrainMemoryService(store, async () => [0.25, 0.75])
     expect(restartedMemory.list()).toHaveLength(20)
     expect(restartedMemory.recentShortTerm()).toHaveLength(0)

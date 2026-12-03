@@ -2,9 +2,9 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-$source = Join-Path $PSScriptRoot 'MayaLauncher.cs'
+$source = Join-Path $PSScriptRoot 'OrbitLauncher.cs'
 $outputDirectory = Join-Path (Get-Location) 'build\native'
-$output = Join-Path $outputDirectory 'MayaLauncher.exe'
+$output = Join-Path $outputDirectory 'OrbitLauncher.exe'
 $expectedCompiler = '14.8.10001.0'
 
 if (-not (Test-Path -LiteralPath $compiler)) {
@@ -39,16 +39,23 @@ if ($peOffset -lt 0x40 -or $peOffset + 12 -gt $bytes.Length) {
 }
 [Array]::Clear($bytes, $peOffset + 8, 4)
 
-$guidOffsets = [System.Collections.Generic.List[int]]::new()
-for ($offset = 0x1000; $offset -le $bytes.Length - 16; $offset++) {
-    if (($offset % 4) -eq 0 -and
-        ($bytes[$offset + 7] -band 0xf0) -eq 0x40 -and
-        ($bytes[$offset + 8] -band 0xc0) -eq 0x80) {
-        $guidOffsets.Add($offset)
+$assembly = [System.Reflection.Assembly]::Load($bytes)
+$originalModuleId = $assembly.ManifestModule.ModuleVersionId.ToByteArray()
+$moduleIdOffsets = [System.Collections.Generic.List[int]]::new()
+for ($offset = 0; $offset -le $bytes.Length - $originalModuleId.Length; $offset++) {
+    $matchesModuleId = $true
+    for ($index = 0; $index -lt $originalModuleId.Length; $index++) {
+        if ($bytes[$offset + $index] -ne $originalModuleId[$index]) {
+            $matchesModuleId = $false
+            break
+        }
+    }
+    if ($matchesModuleId) {
+        $moduleIdOffsets.Add($offset)
     }
 }
-if ($guidOffsets.Count -ne 1) {
-    throw "Expected one compiler-generated module identifier; found $($guidOffsets.Count)."
+if ($moduleIdOffsets.Count -ne 1) {
+    throw "Expected one module identifier in the PE image; found $($moduleIdOffsets.Count)."
 }
 
 $sourceBytes = [System.IO.File]::ReadAllBytes($source)
@@ -64,7 +71,37 @@ $moduleId = New-Object byte[] 16
 [Array]::Copy($moduleHash, $moduleId, 16)
 $moduleId[7] = [byte](($moduleId[7] -band 0x0f) -bor 0x50)
 $moduleId[8] = [byte](($moduleId[8] -band 0x3f) -bor 0x80)
-[Array]::Copy($moduleId, 0, $bytes, $guidOffsets[0], 16)
+[Array]::Copy($moduleId, 0, $bytes, $moduleIdOffsets[0], 16)
+
+$privateDetailsPrefix = '<PrivateImplementationDetails>{'
+$privateDetailsPattern = '<PrivateImplementationDetails>\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}'
+$privateDetailsMatches = [System.Text.RegularExpressions.Regex]::Matches(
+    [System.Text.Encoding]::ASCII.GetString($bytes),
+    $privateDetailsPattern
+)
+if ($privateDetailsMatches.Count -ne 1) {
+    throw "Expected one compiler-generated implementation-details identifier; found $($privateDetailsMatches.Count)."
+}
+
+$privateIdentityInput = [System.Text.Encoding]::UTF8.GetBytes(
+    "$compilerVersion`nprivate-implementation-details`n"
+) + $sourceBytes
+$privateSha = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $privateHash = $privateSha.ComputeHash($privateIdentityInput)
+}
+finally {
+    $privateSha.Dispose()
+}
+$privateId = New-Object byte[] 16
+[Array]::Copy($privateHash, $privateId, 16)
+$privateId[7] = [byte](($privateId[7] -band 0x0f) -bor 0x50)
+$privateId[8] = [byte](($privateId[8] -band 0x3f) -bor 0x80)
+$privateGuid = [System.Guid]::new($privateId).ToString('D').ToUpperInvariant()
+$privateGuidBytes = [System.Text.Encoding]::ASCII.GetBytes($privateGuid)
+$privateGuidOffset = $privateDetailsMatches[0].Index + $privateDetailsPrefix.Length
+[Array]::Copy($privateGuidBytes, 0, $bytes, $privateGuidOffset, $privateGuidBytes.Length)
+
 [System.IO.File]::WriteAllBytes($output, $bytes)
 
 $sha = [System.Security.Cryptography.SHA256]::Create()
@@ -75,8 +112,16 @@ finally {
     $sha.Dispose()
 }
 $hash = ([BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant()
-$hashPath = Join-Path $outputDirectory 'MayaLauncher.sha256'
+$hashPath = Join-Path $outputDirectory 'OrbitLauncher.sha256'
 Set-Content -LiteralPath $hashPath -Value $hash -Encoding ascii -NoNewline
+$pinPath = Join-Path $PSScriptRoot 'pinned.sha256'
+if (-not (Test-Path -LiteralPath $pinPath)) {
+    throw 'Committed launcher SHA-256 pin file is missing.'
+}
+$filePin = (Get-Content -LiteralPath $pinPath -Raw).Trim().ToLowerInvariant()
+if ($hash -ne $filePin) {
+    throw "Built launcher hash $hash does not match pinned.sha256 $filePin."
+}
 $runnerSource = Join-Path (Get-Location) 'src\main\tools\code-agent\process-runner.ts'
 if (-not (Test-Path -LiteralPath $runnerSource)) {
     throw 'Compiled main-process launcher pin source is missing.'

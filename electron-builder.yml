@@ -1,5 +1,5 @@
-appId: com.electron.app
-productName: maya
+appId: com.mukesh.orbit
+productName: ORBIT
 directories:
   buildResources: build
 files:
@@ -12,12 +12,12 @@ files:
 asarUnpack:
   - resources/**
 win:
-  executableName: maya
+  executableName: orbit
   extraResources:
-    - from: build/native/MayaLauncher.exe
-      to: native/launcher/MayaLauncher.exe
-    - from: build/native/MayaVoiceCapture.exe
-      to: native/voice/MayaVoiceCapture.exe
+    - from: build/native/OrbitLauncher.exe
+      to: native/launcher/OrbitLauncher.exe
+    - from: build/native/OrbitVoiceCapture.exe
+      to: native/voice/OrbitVoiceCapture.exe
 nsis:
   artifactName: ${name}-${version}-setup.${ext}
   shortcutName: ${productName}

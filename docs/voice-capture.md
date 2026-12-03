@@ -6,9 +6,12 @@ The model manifest is intentionally empty; no models are downloaded or loaded.
 
 ## What is enforced
 
-- The helper is copied to a Maya-controlled staging directory, checked against
-  the SHA-256 pin in `src/main/voice/voice-capture.ts`, and launched from that
-  staged copy. A missing or mismatched helper fails closed.
+- The helper is copied to an ORBIT-controlled staging directory, checked
+  against the SHA-256 pins in `src/main/voice/voice-capture.ts` and
+  `src/native/voice/pinned.sha256`, and launched from that staged copy. A
+  missing or mismatched helper fails closed.
+- The reviewed voice-helper SHA-256 is
+  `aef13d1018e8aedf70894f2ca3f466cf55dc7c2742ee76b148ca7fba8b45d46a`.
 - The helper emits bounded, sequenced 16 kHz mono PCM frames. The main process
   rejects malformed, incomplete, oversized, out-of-order, or excessive-rate
   output. Raw frames are not forwarded to the renderer or persisted.

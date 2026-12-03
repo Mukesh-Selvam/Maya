@@ -13,7 +13,7 @@ describe('voice capture manager', () => {
   let launchCount: number
 
   beforeEach(() => {
-    directory = mkdtempSync(join(tmpdir(), 'maya-voice-'))
+    directory = mkdtempSync(join(tmpdir(), 'orbit-voice-'))
     launchCount = 0
   })
 
@@ -88,7 +88,7 @@ describe('voice capture manager', () => {
   })
 
   it('rejects a helper whose staged copy does not match the pinned hash', async () => {
-    const source = join(directory, 'MayaVoiceCapture.exe')
+    const source = join(directory, 'OrbitVoiceCapture.exe')
     writeFileSync(source, 'untrusted binary marker')
     const capture = new VoiceCaptureManager({
       helperPath: source,

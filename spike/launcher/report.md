@@ -37,7 +37,7 @@ run.
   Windows releases, under nested/managed jobs, or under enterprise
   application-control policy. It does not establish a production signing or
   update process.
-- The harness is not a production launcher: it has no Maya integration,
+- The harness is not a production launcher: it has no Orbit integration,
   protocol, environment allowlist, output streaming, or release packaging.
   The proposed native C++ build and signing evaluation remain outstanding.
 
@@ -49,4 +49,4 @@ The source and runner are in this folder:
 `.\spike\launcher\run-spike.ps1` from the repository root. It creates a
 temporary AppContainer profile, workspace, profile canary, listener, fake
 processes, and build directory, then removes them. It does not call a cloud
-service and is not wired into Maya.
+service and is not wired into Orbit.

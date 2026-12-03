@@ -26,13 +26,13 @@ afterEach(() => {
 
 describe.skipIf(!isWindows)('Code Agent task service', () => {
   it('requires Tier 3 approval and forwards only redacted output to the renderer', async () => {
-    const root = mkdtempSync(join(process.cwd(), 'maya-code-agent-service-'))
+    const root = mkdtempSync(join(process.cwd(), 'orbit-code-agent-service-'))
     createdRoots.push(root)
     const sourcePath = join(root, 'source-project')
     const managedRoot = join(root, 'managed')
     mkdirSync(sourcePath)
     writeFileSync(join(sourcePath, 'readme.txt'), 'safe project text')
-    const store = new LocalStore(join(root, 'maya.sqlite'))
+    const store = new LocalStore(join(root, 'orbit.sqlite'))
     const approvals = new ApprovalCoordinator()
     const killSwitch = new KillSwitch()
     const manifests = new ToolManifestRegistry()
@@ -67,8 +67,8 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
     const detectedCli: DetectedCodeCli = {
       adapterId: adapter.id,
       displayName: adapter.displayName,
-      commandPath: 'C:\\Maya\\offline-fake.exe',
-      executablePath: 'C:\\Maya\\offline-fake.exe',
+      commandPath: 'C:\\Orbit\\offline-fake.exe',
+      executablePath: 'C:\\Orbit\\offline-fake.exe',
       prefixArguments: [],
       version: 'test',
       versionSource: 'unavailable-without-execution',
@@ -108,8 +108,8 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
       runner,
       workspaceManager: new CodeAgentWorkspaceManager({
         rootPath: join(managedRoot, 'tasks'),
-        applicationRoot: join(root, 'maya-app'),
-        protectedRoots: [join(root, 'maya-app')]
+        applicationRoot: join(root, 'orbit-app'),
+        protectedRoots: [join(root, 'orbit-app')]
       }),
       store,
       policyEngine,
@@ -174,12 +174,12 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
   })
 
   it('cancels queued Code Agent approvals without creating workspaces or starting the CLI', async () => {
-    const root = mkdtempSync(join(process.cwd(), 'maya-code-agent-cancel-'))
+    const root = mkdtempSync(join(process.cwd(), 'orbit-code-agent-cancel-'))
     createdRoots.push(root)
     const sourcePath = join(root, 'source-project')
     mkdirSync(sourcePath)
     writeFileSync(join(sourcePath, 'readme.txt'), 'safe project text')
-    const store = new LocalStore(join(root, 'maya.sqlite'))
+    const store = new LocalStore(join(root, 'orbit.sqlite'))
     const approvals = new ApprovalCoordinator()
     const killSwitch = new KillSwitch()
     const adapter: CodeCliAdapter = {
@@ -192,8 +192,8 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
     const detectedCli: DetectedCodeCli = {
       adapterId: adapter.id,
       displayName: adapter.displayName,
-      commandPath: 'C:\\Maya\\offline-fake.exe',
-      executablePath: 'C:\\Maya\\offline-fake.exe',
+      commandPath: 'C:\\Orbit\\offline-fake.exe',
+      executablePath: 'C:\\Orbit\\offline-fake.exe',
       prefixArguments: [],
       version: 'test',
       versionSource: 'unavailable-without-execution',
@@ -219,8 +219,8 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
       runner,
       workspaceManager: new CodeAgentWorkspaceManager({
         rootPath: join(root, 'managed', 'tasks'),
-        applicationRoot: join(root, 'maya-app'),
-        protectedRoots: [join(root, 'maya-app')]
+        applicationRoot: join(root, 'orbit-app'),
+        protectedRoots: [join(root, 'orbit-app')]
       }),
       store,
       policyEngine: new PolicyEngine({

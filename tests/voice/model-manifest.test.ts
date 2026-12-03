@@ -13,7 +13,7 @@ describe('voice model manifest', () => {
   let directory: string
 
   beforeEach(() => {
-    directory = mkdtempSync(join(tmpdir(), 'maya-voice-model-'))
+    directory = mkdtempSync(join(tmpdir(), 'orbit-voice-model-'))
   })
 
   afterEach(() => {

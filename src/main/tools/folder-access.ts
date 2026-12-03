@@ -74,7 +74,7 @@ export class ApprovedFolderAccess {
 
     throw new FolderAccessError(
       'permission_denied',
-      'This path is outside Maya’s approved folders. Approve its folder in Settings first.'
+      'This path is outside Orbit’s approved folders. Approve its folder in Settings first.'
     )
   }
 

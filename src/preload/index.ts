@@ -1,7 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { IpcRendererEvent } from 'electron'
 import { z } from 'zod'
-import { AuditVerificationSchema, SettingsSchema, type MayaApi } from '../shared/settings'
+import { AuditVerificationSchema, SettingsSchema, type OrbitApi } from '../shared/settings'
 import {
   CodeAgentOutputBatchSchema,
   CodeAgentFakeModeSchema,
@@ -104,7 +104,7 @@ function streamBrain(
   })
 }
 
-const mayaApi: MayaApi = {
+const orbitApi: OrbitApi = {
   settings: {
     get: async () => {
       const result: unknown = await ipcRenderer.invoke('settings:get')
@@ -436,4 +436,4 @@ const mayaApi: MayaApi = {
 
 const GatewayRevokeResultSchema = z.undefined()
 
-contextBridge.exposeInMainWorld('maya', mayaApi)
+contextBridge.exposeInMainWorld('orbit', orbitApi)

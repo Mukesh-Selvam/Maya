@@ -207,7 +207,7 @@ export class BrainService {
             message:
               error instanceof Error
                 ? error.message.slice(0, 256)
-                : 'Maya could not save this conversation to local memory.'
+                : 'Orbit could not save this conversation to local memory.'
           })
         )
         return
@@ -219,7 +219,7 @@ export class BrainService {
 
   async runPlan(planId: string, emit: (event: BrainProgressEvent) => void): Promise<void> {
     const stored = this.plans.get(planId)
-    if (!stored) throw new Error('This plan is no longer available. Ask Maya to create it again.')
+    if (!stored) throw new Error('This plan is no longer available. Ask Orbit to create it again.')
     if (this.activeRuns.has(planId)) throw new Error('This plan is already running.')
 
     const run: ActiveRun = {

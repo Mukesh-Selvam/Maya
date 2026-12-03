@@ -1,7 +1,7 @@
-# Maya restricted launcher
+# ORBIT restricted launcher
 
 The launcher is a standalone x64 Windows executable. It is not a general
-command runner: Maya sends one JSON request on stdin, and the launcher
+command runner: ORBIT sends one JSON request on stdin, and the launcher
 independently validates task paths, argument arrays, environment values, and
 resource limits before creating an AppContainer and Job Object. It emits
 newline-delimited JSON events and never accepts a shell command string.
@@ -16,22 +16,22 @@ Requirements:
 - Compiler file version beginning with `14.8.10001.0`
 - PowerShell 5.1 or later
 
-From the Maya project root, run:
+From the ORBIT project root, run:
 
 ```powershell
 npm run build:launcher
 ```
 
-The script compiles `MayaLauncher.cs` to `build/native/MayaLauncher.exe`,
+The script compiles `OrbitLauncher.cs` to `build/native/OrbitLauncher.exe`,
 normalizes the PE timestamp and compiler-generated module identifier, then
-checks the SHA-256 against `PINNED_LAUNCHER_SHA256` in
-`src/main/tools/code-agent/process-runner.ts`. That constant is compiled into
-the Electron main-process bundle; there is no loose hash file. A missing or
+checks the SHA-256 against both `src/native/launcher/pinned.sha256` and
+`PINNED_LAUNCHER_SHA256` in `src/main/tools/code-agent/process-runner.ts`. The
+constant is compiled into the Electron main-process bundle. A missing or
 different compiler, unexpected PE layout, or hash mismatch stops the build.
-Changing the pin requires changing main-process source and rebuilding Maya.
+Changing the pin requires updating both locations and rebuilding ORBIT.
 
 The currently reviewed digest is
-`6861c1ea06ffcd01c9293a2d35acb56c78d15cdc6c71d0a9d692d90a5e0ff1c7`.
+`02c02691e267345c737d6be32003fa821324eb7d27d768c9318d40bec77abf23`.
 Reproducibility was verified twice with compiler `14.8.10001.0` on Windows
 build `10.0.26300.9974`. The executable is unsigned; the normalization is not
 a substitute for code signing or a protected installation path.
@@ -39,10 +39,10 @@ a substitute for code signing or a protected installation path.
 ## Packaging
 
 `npm run build` builds the launcher before the Electron app. Windows packaging
-places it at `resources/native/launcher/MayaLauncher.exe`; the main process
-copies it into a unique Maya-managed staging directory, checks the copy's
+places it at `resources/native/launcher/OrbitLauncher.exe`; the main process
+copies it into a unique ORBIT-managed staging directory, checks the copy's
 pinned SHA-256, applies a read/execute-only directory ACL, and launches that
-copy. Development uses `build/native/MayaLauncher.exe`.
+copy. Development uses `build/native/OrbitLauncher.exe`.
 
 ## Protocol and safety properties
 
@@ -50,7 +50,7 @@ For `run`, stdin begins with one JSON object containing an absolute executable
 path, argument array, workspace and CLI paths, environment allowlist and
 values, and bounded time/output/memory/process limits. The executable must be
 inside the staged CLI root; both that root and the workspace must be under the
-Maya-managed root and must not overlap. The child starts suspended, receives a
+ORBIT-managed root and must not overlap. The child starts suspended, receives a
 zero-capability AppContainer token, is assigned to a Job Object, and only then
 resumes. The AppContainer SID receives modify access to the workspace and
 read/execute access to the CLI bundle. Stdout/stderr are emitted as base64
@@ -61,6 +61,8 @@ path to the managed root, matches PID and process creation time before killing
 an orphan, restores saved directory ACLs, deletes the AppContainer profile,
 and removes the marker only after successful cleanup. Any malformed or
 unrecoverable marker makes the sweep fail closed.
+It recognizes both the current profile prefix and the exact former prefix for
+cleanup records created before the product rename.
 
 The tested Windows build denied the fake CLI's planted profile-file read and
 DNS, TCP, loopback, and UDP probes. This is not a proof that all read-only

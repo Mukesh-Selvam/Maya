@@ -1,8 +1,8 @@
-import type { MayaApi } from '../shared/settings'
+import type { OrbitApi } from '../shared/settings'
 
 declare global {
   interface Window {
-    maya: MayaApi
+    orbit: OrbitApi
   }
 }
 

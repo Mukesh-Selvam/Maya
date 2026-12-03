@@ -22,8 +22,8 @@ describe('GatewayService cancellation', () => {
   let store: LocalStore
 
   beforeEach(() => {
-    directory = mkdtempSync(join(tmpdir(), 'maya-gateway-service-cancel-'))
-    store = new LocalStore(join(directory, 'maya.sqlite'))
+    directory = mkdtempSync(join(tmpdir(), 'orbit-gateway-service-cancel-'))
+    store = new LocalStore(join(directory, 'orbit.sqlite'))
     store.initializeSettings({ startWithWindows: false })
   })
 

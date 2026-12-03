@@ -16,7 +16,7 @@ describe('isTrustedMainFrame', () => {
   })
 
   it('rejects other windows, iframes, and unexpected file URLs', () => {
-    const mainFrame = { url: 'file:///maya/index.html' }
+    const mainFrame = { url: 'file:///orbit/index.html' }
     const webContents = { mainFrame }
 
     expect(
@@ -26,7 +26,7 @@ describe('isTrustedMainFrame', () => {
           senderFrame: mainFrame as IpcMainInvokeEvent['senderFrame']
         },
         webContents,
-        'file:///maya/index.html'
+        'file:///orbit/index.html'
       )
     ).toBe(false)
     expect(
@@ -36,7 +36,7 @@ describe('isTrustedMainFrame', () => {
           senderFrame: { url: mainFrame.url } as IpcMainInvokeEvent['senderFrame']
         },
         webContents,
-        'file:///maya/index.html'
+        'file:///orbit/index.html'
       )
     ).toBe(false)
     expect(

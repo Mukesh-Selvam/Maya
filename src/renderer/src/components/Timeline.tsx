@@ -21,7 +21,7 @@ function Timeline(): React.JSX.Element {
 
   const refresh = useCallback(async (): Promise<void> => {
     try {
-      setTimeline(await window.maya.system.getTimeline())
+      setTimeline(await window.orbit.system.getTimeline())
       setError('')
     } catch (loadError: unknown) {
       setError(message(loadError))
@@ -39,7 +39,7 @@ function Timeline(): React.JSX.Element {
     setBusy(id)
     setError('')
     try {
-      await window.maya.system.undo(id)
+      await window.orbit.system.undo(id)
       await refresh()
     } catch (undoError: unknown) {
       setError(message(undoError))
@@ -52,7 +52,7 @@ function Timeline(): React.JSX.Element {
     setBusy('clipboard')
     setError('')
     try {
-      setClipboard(await window.maya.system.getClipboardHistory())
+      setClipboard(await window.orbit.system.getClipboardHistory())
     } catch (clipboardError: unknown) {
       setError(message(clipboardError))
     } finally {
@@ -64,7 +64,7 @@ function Timeline(): React.JSX.Element {
     setBusy(id)
     setError('')
     try {
-      const dataUrl = await window.maya.system.getScreenshot(id)
+      const dataUrl = await window.orbit.system.getScreenshot(id)
       if (!dataUrl) throw new Error('This screenshot is no longer available in memory.')
       setSelectedScreenshot(id)
       setScreenshotData(dataUrl)
@@ -79,7 +79,7 @@ function Timeline(): React.JSX.Element {
     setBusy('verify')
     setError('')
     try {
-      setVerification(await window.maya.audit.verify())
+      setVerification(await window.orbit.audit.verify())
     } catch (verifyError: unknown) {
       setError(message(verifyError))
     } finally {
@@ -90,7 +90,7 @@ function Timeline(): React.JSX.Element {
   return (
     <main className="settings-page gateway-page">
       <header className="page-header">
-        <p className="eyebrow">MAYA DESKTOP / ACTIVITY</p>
+        <p className="eyebrow">ORBIT DESKTOP / ACTIVITY</p>
         <h1>Timeline</h1>
         <p className="page-description">
           Review policy-recorded actions, undo reversible changes, and inspect local captures.

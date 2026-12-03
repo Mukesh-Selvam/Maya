@@ -109,7 +109,7 @@ export class BrainMemoryService {
       input.response.length > 19_990
         ? `${input.response.slice(0, 19_950)} [truncated in short-term memory]`
         : input.response
-    await this.add('short-term', `Maya: ${response}`, input.taskId, source)
+    await this.add('short-term', `Orbit: ${response}`, input.taskId, source)
   }
 
   private validateVector(vector: number[]): number[] {

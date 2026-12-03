@@ -1,6 +1,6 @@
 # Windows launcher spike
 
-This folder is standalone and is not imported, built, or invoked by Maya.
+This folder is standalone and is not imported, built, or invoked by Orbit.
 `LauncherSpike.cs` contains only the fake processes and Win32 tests;
 `run-spike.ps1` compiles it into a unique temporary directory, runs the three
 stages, prints Defender/SmartScreen observations, then removes that directory.

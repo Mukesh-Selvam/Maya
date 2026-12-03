@@ -31,16 +31,16 @@ describe('Code Agent fake CLI fixture', () => {
   })
 
   it('exercises secret-read, bounded flooding, and outside-write behaviors in a disposable test folder', () => {
-    const root = mkdtempSync(join(tmpdir(), 'maya-fake-cli-'))
+    const root = mkdtempSync(join(tmpdir(), 'orbit-fake-cli-'))
     temporaryDirectories.push(root)
     const marker = join(root, 'outside.txt')
     const secretOutput = execFileSync(
       process.execPath,
-      [fakeCliPath, 'read-env', 'MAYA_FAKE_SECRET'],
+      [fakeCliPath, 'read-env', 'ORBIT_FAKE_SECRET'],
       {
         encoding: 'utf8',
         shell: false,
-        env: { ...process.env, MAYA_FAKE_SECRET: 'test-only-secret-marker' }
+        env: { ...process.env, ORBIT_FAKE_SECRET: 'test-only-secret-marker' }
       }
     )
     const floodOutput = execFileSync(process.execPath, [fakeCliPath, 'flood', '2048'], {
@@ -59,7 +59,7 @@ describe('Code Agent fake CLI fixture', () => {
   })
 
   it('can hang and spawn a short-lived detached child for later runner tests', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'maya-fake-child-'))
+    const root = mkdtempSync(join(tmpdir(), 'orbit-fake-child-'))
     temporaryDirectories.push(root)
     const marker = join(root, 'child.txt')
     const hanging = spawn(process.execPath, [fakeCliPath, 'hang'], {

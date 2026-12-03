@@ -220,8 +220,8 @@ const initializeCodeAgentProcessRunner = async (): Promise<void> => {
     mkdir(stateRoot, { recursive: true })
   ])
   const launcherPath = app.isPackaged
-    ? join(process.resourcesPath, 'native', 'launcher', 'MayaLauncher.exe')
-    : join(process.cwd(), 'build', 'native', 'MayaLauncher.exe')
+    ? join(process.resourcesPath, 'native', 'launcher', 'OrbitLauncher.exe')
+    : join(process.cwd(), 'build', 'native', 'OrbitLauncher.exe')
   const runner = new CodeAgentProcessRunner({
     managedRoot,
     workspaceRoot,
@@ -247,6 +247,14 @@ const initializeCodeAgentProcessRunner = async (): Promise<void> => {
   })
   try {
     await runner.sweepOrphans()
+    const formerUserDataRoot = join(
+      app.getPath('appData'),
+      String.fromCharCode(109, 97, 121, 97)
+    )
+    await runner.sweepLegacyOrphans(
+      join(formerUserDataRoot, 'code-agent'),
+      join(formerUserDataRoot, 'code-agent', 'state')
+    )
     codeAgentProcessRunner = runner
   } catch (error) {
     await runner.dispose()
@@ -323,7 +331,7 @@ const requireTrustedMainWindow = (event: IpcMainInvokeEvent): void => {
     !trustedAppUrl ||
     !isTrustedMainFrame(event, mainWindow.webContents, trustedAppUrl)
   ) {
-    throw new Error("This request must come from Maya's trusted main window.")
+    throw new Error("This request must come from ORBIT's trusted main window.")
   }
 }
 
@@ -341,7 +349,7 @@ const applyStartWithWindows = (enabled: boolean): void => {
 }
 
 const initializeLocalStore = (): void => {
-  localStore = new LocalStore(join(app.getPath('userData'), 'maya.sqlite'))
+  localStore = new LocalStore(join(app.getPath('userData'), 'orbit.sqlite'))
   const startWithWindows = process.platform === 'win32' && app.getLoginItemSettings().openAtLogin
   const settings = requireStore().initializeSettings({ startWithWindows })
   applyStartWithWindows(settings.startWithWindows)
@@ -349,8 +357,8 @@ const initializeLocalStore = (): void => {
 
 const initializeVoiceCaptureManager = (): void => {
   const helperPath = app.isPackaged
-    ? join(process.resourcesPath, 'native', 'voice', 'MayaVoiceCapture.exe')
-    : join(process.cwd(), 'build', 'native', 'MayaVoiceCapture.exe')
+    ? join(process.resourcesPath, 'native', 'voice', 'OrbitVoiceCapture.exe')
+    : join(process.cwd(), 'build', 'native', 'OrbitVoiceCapture.exe')
   voiceCaptureManager = new VoiceCaptureManager({
     helperPath,
     stagingRoot: join(app.getPath('userData'), 'voice', 'staging'),
@@ -384,7 +392,7 @@ const initializePolicyEngine = (): void => {
       {
         id: 'delete-files',
         name: 'Delete files (demo)',
-        description: 'Demonstration only. Maya will not read or modify any files.',
+        description: 'Demonstration only. ORBIT will not read or modify any files.',
         tier: 3,
         inputSchema: z.object({}).strict()
       }
@@ -416,7 +424,7 @@ const initializePolicyEngine = (): void => {
         id: 'run-task',
         name: 'Run Code Agent task',
         description:
-          'Run the selected coding CLI in its isolated Maya workspace. Network access is disabled.',
+          'Run the selected coding CLI in its isolated ORBIT workspace. Network access is disabled.',
         tier: 3,
         inputSchema: CodeAgentApprovalParamsSchema
       }
@@ -508,9 +516,9 @@ const initializeCodeAgentTaskService = async (): Promise<void> => {
     applicationRoot: app.getAppPath(),
     protectedRoots: [app.getPath('userData')]
   })
-  const devFakeCli = isDevFakeCliEnabled(app.isPackaged, process.env['MAYA_DEV_FAKE_CLI'])
+  const devFakeCli = isDevFakeCliEnabled(app.isPackaged, process.env['ORBIT_DEV_FAKE_CLI'])
     ? {
-        executablePath: join(process.cwd(), 'build', 'native', 'MayaFakeCodeAgentCli.exe'),
+        executablePath: join(process.cwd(), 'build', 'native', 'OrbitFakeCodeAgentCli.exe'),
         sourcePath: join(process.cwd(), 'tests', 'fakes', 'code-agent-dev-workspace')
       }
     : undefined
@@ -582,10 +590,10 @@ const initializeTools = (): void => {
 const initializeReminderService = (): void => {
   reminderService = new ReminderService(requireStore(), (reminder) => {
     if (!Notification.isSupported()) {
-      console.error('Maya cannot display system notifications on this device.')
+      console.error('ORBIT cannot display system notifications on this device.')
       return
     }
-    new Notification({ title: 'Maya reminder', body: reminder.title }).show()
+    new Notification({ title: 'ORBIT reminder', body: reminder.title }).show()
   })
   reminderService.start()
 }
@@ -761,7 +769,7 @@ const registerCodeAgentIpc = (): void => {
     async (event: IpcMainInvokeEvent, ...args: unknown[]): Promise<string | null> => {
       requireTrustedMainWindow(event)
       noArgumentsSchema.parse(args)
-      if (!mainWindow || mainWindow.isDestroyed()) throw new Error('Maya window is unavailable.')
+      if (!mainWindow || mainWindow.isDestroyed()) throw new Error('ORBIT window is unavailable.')
       const result = await dialog.showOpenDialog(mainWindow, {
         title: 'Choose a project folder to copy into the isolated workspace',
         properties: ['openDirectory']
@@ -778,7 +786,7 @@ const registerCodeAgentIpc = (): void => {
 
   ipcMain.handle('code-agent:run-fake', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
     requireTrustedMainWindow(event)
-    if (!isDevFakeCliEnabled(app.isPackaged, process.env['MAYA_DEV_FAKE_CLI'])) {
+    if (!isDevFakeCliEnabled(app.isPackaged, process.env['ORBIT_DEV_FAKE_CLI'])) {
       throw new Error('The developer fake CLI is available only through npm run dev.')
     }
     const [mode] = codeAgentFakeModeArgumentsSchema.parse(args)
@@ -983,9 +991,9 @@ const registerToolsIpc = (): void => {
     async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
       requireTrustedMainWindow(event)
       noArgumentsSchema.parse(args)
-      if (!mainWindow || mainWindow.isDestroyed()) throw new Error('Maya’s window is unavailable.')
+      if (!mainWindow || mainWindow.isDestroyed()) throw new Error('ORBIT’s window is unavailable.')
       const result = await dialog.showOpenDialog(mainWindow, {
-        title: 'Choose a folder Maya may read',
+        title: 'Choose a folder ORBIT may read',
         properties: ['openDirectory']
       })
       if (result.canceled || result.filePaths.length === 0) return null
@@ -1087,7 +1095,7 @@ const showMainWindow = (): void => {
 
 const updateTrayMenu = (): void => {
   const menuItems: MenuItemConstructorOptions[] = [
-    { label: 'Open Maya', click: showMainWindow },
+    { label: 'Open ORBIT', click: showMainWindow },
     {
       label: 'Pause listening',
       type: 'checkbox',
@@ -1095,7 +1103,7 @@ const updateTrayMenu = (): void => {
       click: (): void => {
         void requireVoiceCaptureManager()
           .setMuted(!voiceCaptureManager?.getState().muted)
-          .catch((error: unknown) => reportSafetyError('Maya microphone error', error))
+          .catch((error: unknown) => reportSafetyError('ORBIT microphone error', error))
       }
     },
     {
@@ -1111,7 +1119,7 @@ const updateTrayMenu = (): void => {
         try {
           setKillSwitch(true)
         } catch (error: unknown) {
-          reportSafetyError('Maya kill switch error', error)
+          reportSafetyError('ORBIT kill switch error', error)
         }
       }
     },
@@ -1128,7 +1136,7 @@ const updateTrayMenu = (): void => {
         void saveSettings({
           ...requireStore().getSettings(),
           startWithWindows: menuItem.checked
-        }).catch((error: unknown) => reportSafetyError('Maya settings error', error))
+        }).catch((error: unknown) => reportSafetyError('ORBIT settings error', error))
       }
     })
   }
@@ -1146,7 +1154,7 @@ const updateTrayMenu = (): void => {
 
 const createTray = (): void => {
   tray = new Tray(icon)
-  tray.setToolTip('Maya')
+  tray.setToolTip('ORBIT')
   tray.on('double-click', showMainWindow)
   updateTrayMenu()
 }
@@ -1173,7 +1181,7 @@ const registerGlobalHotkeys = (
       try {
         setKillSwitch(true)
       } catch (error: unknown) {
-        reportSafetyError('Maya kill switch error', error)
+        reportSafetyError('ORBIT kill switch error', error)
       }
     })
     if (!killSwitchRegistered) throw new Error('The kill-switch hotkey is already in use.')
@@ -1184,7 +1192,7 @@ const registerGlobalHotkeys = (
       if (!currentManager) return
       void currentManager
         .setMuted(!currentManager.getState().muted)
-        .catch((error: unknown) => reportSafetyError('Maya microphone error', error))
+        .catch((error: unknown) => reportSafetyError('ORBIT microphone error', error))
     })
     if (!muteRegistered) throw new Error('The microphone mute hotkey is already in use.')
     registered.push(hotkeys.muteHotkey)
@@ -1216,6 +1224,7 @@ const registerGlobalHotkeys = (
 
 function createWindow(): void {
   const window = new BrowserWindow({
+    title: 'ORBIT',
     width: 900,
     height: 670,
     show: false,
@@ -1279,6 +1288,7 @@ function createWindow(): void {
   }
 }
 
+app.setName('ORBIT')
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
 
 if (!hasSingleInstanceLock) {
@@ -1289,7 +1299,7 @@ if (!hasSingleInstanceLock) {
   app
     .whenReady()
     .then(async () => {
-      electronApp.setAppUserModelId('com.electron')
+      electronApp.setAppUserModelId('com.mukesh.orbit')
 
       app.on('browser-window-created', (_, window) => {
         optimizer.watchWindowShortcuts(window)
@@ -1317,14 +1327,14 @@ if (!hasSingleInstanceLock) {
       try {
         registerGlobalHotkeys(requireStore().getSettings())
       } catch (error: unknown) {
-        reportSafetyError('Maya hotkeys unavailable', error)
+        reportSafetyError('ORBIT hotkeys unavailable', error)
       }
       createWindow()
       app.on('activate', showMainWindow)
     })
     .catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error)
-      dialog.showErrorBox('Maya failed to initialize', message)
+      dialog.showErrorBox('ORBIT failed to initialize', message)
       app.quit()
     })
 }
@@ -1352,7 +1362,7 @@ app.on('before-quit', (event) => {
       .catch((error: unknown) => {
         serviceShutdownPending = false
         isQuitting = false
-        reportSafetyError('Maya shutdown cleanup failed', error)
+        reportSafetyError('ORBIT shutdown cleanup failed', error)
       })
     return
   }

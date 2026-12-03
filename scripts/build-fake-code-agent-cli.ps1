@@ -4,7 +4,7 @@ Set-StrictMode -Version Latest
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $source = Join-Path (Get-Location) 'tests\fakes\launcher-fake-cli.cs'
 $outputDirectory = Join-Path (Get-Location) 'build\native'
-$output = Join-Path $outputDirectory 'MayaFakeCodeAgentCli.exe'
+$output = Join-Path $outputDirectory 'OrbitFakeCodeAgentCli.exe'
 $expectedCompiler = '14.8.10001.0'
 
 if (-not (Test-Path -LiteralPath $compiler)) {

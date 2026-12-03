@@ -11,7 +11,7 @@ import {
   normalizeWindowsPath
 } from './path-policy'
 
-const WORKSPACE_MARKER = '.maya-code-agent-task.json'
+const WORKSPACE_MARKER = '.orbit-code-agent-task.json'
 const SECRET_NAME_PATTERNS = [
   /(^|[\\/])\.env[^\\/]*$/i,
   /(^|[\\/])\.npmrc$/i,
@@ -239,7 +239,7 @@ export class CodeAgentWorkspaceManager {
     }
     const taskPath = normalizeWindowsPath(join(this.rootPath, taskId))
     if (!isWindowsPathInside(this.rootPath, taskPath)) {
-      throw new CodeAgentWorkspaceError('workspace_invalid', 'The task path escaped the Maya root.')
+      throw new CodeAgentWorkspaceError('workspace_invalid', 'The task path escaped the Orbit root.')
     }
     return taskPath
   }
@@ -273,7 +273,7 @@ export class CodeAgentWorkspaceManager {
       if (this.protectedRoots.some((root) => isWindowsPathInside(root, canonicalSource))) {
         throw new CodeAgentWorkspaceError(
           'source_protected',
-          'Code Agent cannot copy from a protected Maya or credential location.'
+          'Code Agent cannot copy from a protected Orbit or credential location.'
         )
       }
       if (
@@ -282,7 +282,7 @@ export class CodeAgentWorkspaceManager {
       ) {
         throw new CodeAgentWorkspaceError(
           'source_protected',
-          'The source and Maya workspace roots cannot overlap.'
+          'The source and Orbit workspace roots cannot overlap.'
         )
       }
       const sourceStat = await stat(canonicalSource)
@@ -556,7 +556,7 @@ export class CodeAgentWorkspaceManager {
     }
     const taskPath = normalizeWindowsPath(join(this.rootPath, taskId))
     if (!isWindowsPathInside(this.rootPath, taskPath)) {
-      throw new CodeAgentWorkspaceError('workspace_invalid', 'The task path escaped the Maya root.')
+      throw new CodeAgentWorkspaceError('workspace_invalid', 'The task path escaped the Orbit root.')
     }
     await assertNoReparsePointComponents(taskPath)
     return taskPath
@@ -782,7 +782,7 @@ async function assertTaskRootContained(managedRoot: string, taskPath: string): P
   if (!isWindowsPathInside(canonicalManagedRoot, canonicalTaskPath)) {
     throw new CodeAgentWorkspaceError(
       'workspace_invalid',
-      'Workspace cleanup refused a task path resolving outside Maya’s task root.'
+      'Workspace cleanup refused a task path resolving outside Orbit’s task root.'
     )
   }
 }
@@ -861,7 +861,7 @@ async function ensureSafeDirectory(directoryPath: string): Promise<void> {
     }
     const metadata = await lstat(current)
     if (!metadata.isDirectory() || metadata.isSymbolicLink()) {
-      throw new Error('The Maya workspace root contains a symlink or non-directory component.')
+      throw new Error('The Orbit workspace root contains a symlink or non-directory component.')
     }
   }
 }

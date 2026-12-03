@@ -15,7 +15,7 @@ chat | - | how does a hash chain make logs tamper evident
 chat | - | what should I put on my resume for this project
 chat | - | what is prompt injection
 chat | - | I feel overwhelmed with this project
-chat | - | hey maya how are you
+chat | - | hey orbit how are you
 single | open app | pull up notepad for me
 single | open app | launch calculator pls
 single | focus app | bring vscode to the front

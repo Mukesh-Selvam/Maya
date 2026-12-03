@@ -14,7 +14,7 @@ function Memory(): React.JSX.Element {
   const refresh = useCallback(async (): Promise<void> => {
     setError('')
     try {
-      setEntries(await window.maya.brain.listMemories())
+      setEntries(await window.orbit.brain.listMemories())
     } catch (loadError) {
       setError(errorMessage(loadError))
     }
@@ -22,7 +22,7 @@ function Memory(): React.JSX.Element {
 
   useEffect(() => {
     let isMounted = true
-    window.maya.brain
+    window.orbit.brain
       .listMemories()
       .then((data) => {
         if (isMounted) setEntries(data)
@@ -39,7 +39,7 @@ function Memory(): React.JSX.Element {
     setBusyId(entry.id)
     setError('')
     try {
-      await window.maya.brain.deleteMemory(entry.id)
+      await window.orbit.brain.deleteMemory(entry.id)
       setEntries((current) => current.filter((candidate) => candidate.id !== entry.id))
     } catch (deleteError) {
       setError(errorMessage(deleteError))
@@ -52,7 +52,7 @@ function Memory(): React.JSX.Element {
     setBusyId(entry.id)
     setError('')
     try {
-      const saved = await window.maya.brain.saveLongTerm(entry.id)
+      const saved = await window.orbit.brain.saveLongTerm(entry.id)
       setEntries((current) => [saved, ...current])
     } catch (saveError) {
       setError(errorMessage(saveError))
@@ -67,7 +67,7 @@ function Memory(): React.JSX.Element {
   return (
     <main className="settings-page memory-page">
       <header className="page-header">
-        <span className="eyebrow">MAYA / MEMORY</span>
+        <span className="eyebrow">ORBIT / MEMORY</span>
         <h1>Local memory</h1>
         <p className="page-description">
           Review, keep, or delete conversation context and completed task results stored on this

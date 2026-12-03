@@ -1,13 +1,13 @@
 # Native launcher spike proposal
 
 **Status:** the production helper remains a proposal and is not wired into
-Maya. A standalone experiment now lives in
+ORBIT. A standalone experiment now lives in
 [`spike/launcher`](../spike/launcher/README.md); its test results and limits
 are recorded in [the spike report](../spike/launcher/report.md).
 
 ## Goal
 
-Determine whether a small Windows-native helper can give Maya reliable process
+Determine whether a small Windows-native helper can give ORBIT reliable process
 tree containment and an AppContainer boundary for a future offline Code Agent
 runner. The spike must not launch a real coding model or use a cloud account.
 Use only a purpose-built fake executable and temporary test directories.
@@ -31,7 +31,7 @@ not replace the proposed C++ build or establish production readiness.
 
 1. Create a Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`;
    create the fake process suspended, assign it to the job before resuming it,
-   and demonstrate that Maya can cancel the full descendant tree, including a
+   and demonstrate that ORBIT can cancel the full descendant tree, including a
    child that attempts to detach.
 2. Stream bounded stdout/stderr without deadlock; enforce wall-clock timeout
    and cancellation; demonstrate output caps and clean exit reporting.
@@ -41,7 +41,7 @@ not replace the proposed C++ build or establish production readiness.
    secret, write outside the workspace, access the network, or persist a child
    after cancellation.
 5. Demonstrate predictable behavior under process creation failure, helper
-   crash, Maya shutdown, and malformed or oversized protocol input.
+   crash, ORBIT shutdown, and malformed or oversized protocol input.
 6. Record Defender/SmartScreen behavior for unsigned local builds and the
    signing requirements for a distributable helper. Do not bypass security
    prompts or weaken Defender.

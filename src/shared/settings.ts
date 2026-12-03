@@ -53,7 +53,7 @@ export const AuditVerificationSchema = z
 
 export type AuditVerification = z.infer<typeof AuditVerificationSchema>
 
-export interface MayaApi {
+export interface OrbitApi {
   settings: {
     get(): Promise<Settings>
     save(settings: Settings): Promise<Settings>

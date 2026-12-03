@@ -1,15 +1,24 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { constants as fsConstants, createReadStream } from 'node:fs'
-import { chmod, copyFile, lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
+import {
+  chmod,
+  copyFile,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  realpath,
+  rm
+} from 'node:fs/promises'
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { CodeCliInvocation, DetectedCodeCli } from './cli-adapter'
 import { CodeAgentCliBundleManager, type CodeAgentCliBundle } from './cli-bundle-manager'
 import type { KillSwitch } from '../../policy/kill-switch'
 import { CODE_AGENT_LIMITS } from '../../../shared/code-agent'
 
 export const PINNED_LAUNCHER_SHA256 =
-  '6861c1ea06ffcd01c9293a2d35acb56c78d15cdc6c71d0a9d692d90a5e0ff1c7'
+  '02c02691e267345c737d6be32003fa821324eb7d27d768c9318d40bec77abf23'
 
 const DEFAULT_LIMITS = Object.freeze({
   timeoutMs: CODE_AGENT_LIMITS.timeoutMs,
@@ -219,6 +228,67 @@ export class CodeAgentProcessRunner {
       cleanupOk: true
     })
     return result['removed']
+  }
+
+  async sweepLegacyOrphans(managedRoot: string, stateRoot: string): Promise<number> {
+    if (!isAbsolute(managedRoot) || !isAbsolute(stateRoot)) {
+      throw new Error('Legacy Code Agent cleanup roots must be absolute.')
+    }
+
+    let resolvedManagedRoot: string
+    try {
+      const metadata = await lstat(managedRoot)
+      if (!metadata.isDirectory() || metadata.isSymbolicLink()) {
+        throw new Error('Legacy Code Agent managed root is not a regular directory.')
+      }
+      resolvedManagedRoot = await realpath(managedRoot)
+    } catch (error) {
+      if (isMissingFile(error)) return 0
+      throw error
+    }
+
+    const expectedStateRoot = join(resolvedManagedRoot, 'state')
+    let removed = 0
+    try {
+      const stateMetadata = await lstat(stateRoot)
+      if (!stateMetadata.isDirectory() || stateMetadata.isSymbolicLink()) {
+        throw new Error('Legacy Code Agent state root is not a regular directory.')
+      }
+      const resolvedStateRoot = await realpath(stateRoot)
+      if (
+        !isInsidePath(resolvedManagedRoot, resolvedStateRoot) ||
+        resolve(resolvedStateRoot).toLowerCase() !== resolve(expectedStateRoot).toLowerCase()
+      ) {
+        throw new Error('Legacy Code Agent state root escapes its managed root.')
+      }
+      const output = await this.runLauncherRequest({
+        operation: 'sweep',
+        managedRoot: resolvedManagedRoot,
+        stateRoot: resolvedStateRoot
+      })
+      const result = output.find((event) => isRecord(event) && event['type'] === 'result')
+      if (
+        !result ||
+        !isRecord(result) ||
+        result['outcome'] !== 'swept' ||
+        typeof result['removed'] !== 'number'
+      ) {
+        throw new Error('Legacy launcher orphan sweep returned an invalid result.')
+      }
+      removed = result['removed']
+    } catch (error) {
+      if (!isMissingFile(error)) throw error
+    }
+
+    await removeStaleLauncherStages(resolvedManagedRoot)
+    await removeStaleCliBundles(resolvedManagedRoot)
+    await this.options.onAudit({
+      action: 'cleanup',
+      taskId: 'legacy-orphan-sweep',
+      outcome: 'swept',
+      cleanupOk: true
+    })
+    return removed
   }
 
   async dispose(): Promise<void> {
@@ -521,8 +591,17 @@ export class CodeAgentProcessRunner {
         clearTimeout(timer)
       }
       lines.push(...output.split(/\r?\n/).filter(Boolean))
-      if (result !== 0) throw new Error('Launcher orphan sweep failed.')
-      return lines.map((line) => JSON.parse(line) as unknown)
+      const events = lines.map((line) => JSON.parse(line) as unknown)
+      if (result !== 0) {
+        const failure = events.find(
+          (event) => isRecord(event) && event['type'] === 'result' && event['outcome'] === 'error'
+        )
+        const message = isRecord(failure) && typeof failure['message'] === 'string'
+          ? failure['message']
+          : null
+        throw new Error(message ? `Launcher orphan sweep failed: ${message}` : 'Launcher orphan sweep failed.')
+      }
+      return events
     } finally {
       await launcher.dispose()
     }
@@ -586,6 +665,123 @@ async function removeLauncherStage(directory: string, executable: string): Promi
       'Could not fully remove the verified launcher staging directory.'
     )
   }
+}
+
+async function removeStaleLauncherStages(managedRoot: string): Promise<void> {
+  const stagingRoot = join(managedRoot, 'launcher-staging')
+  let stagingMetadata
+  try {
+    stagingMetadata = await lstat(stagingRoot)
+  } catch (error) {
+    if (isMissingFile(error)) return
+    throw error
+  }
+  if (!stagingMetadata.isDirectory() || stagingMetadata.isSymbolicLink()) {
+    throw new Error('Legacy launcher staging root is not a regular directory.')
+  }
+  const resolvedRoot = await realpath(managedRoot)
+  const resolvedStagingRoot = await realpath(stagingRoot)
+  if (!isInsidePath(resolvedRoot, resolvedStagingRoot)) {
+    throw new Error('Legacy launcher staging root escapes its managed directory.')
+  }
+
+  for (const entry of await readdir(stagingRoot, { withFileTypes: true })) {
+    if (!/^verified-[a-z0-9-]+$/i.test(entry.name)) continue
+    const stage = join(stagingRoot, entry.name)
+    const stageMetadata = await lstat(stage)
+    if (!entry.isDirectory() || !stageMetadata.isDirectory() || stageMetadata.isSymbolicLink()) {
+      throw new Error('Legacy launcher staging entry is not a regular directory.')
+    }
+    await assertSafeTree(stage, resolvedStagingRoot, true)
+    restoreStagingDirectoryAccess(stage)
+    await rm(stage, { recursive: true })
+  }
+
+  if ((await readdir(stagingRoot)).length === 0) {
+    await rm(stagingRoot, { recursive: true })
+  }
+}
+
+async function removeStaleCliBundles(managedRoot: string): Promise<void> {
+  const adaptersRoot = join(managedRoot, 'adapters')
+  let rootMetadata
+  try {
+    rootMetadata = await lstat(adaptersRoot)
+  } catch (error) {
+    if (isMissingFile(error)) return
+    throw error
+  }
+  if (!rootMetadata.isDirectory() || rootMetadata.isSymbolicLink()) {
+    throw new Error('Legacy CLI staging root is not a regular directory.')
+  }
+  const resolvedManagedRoot = await realpath(managedRoot)
+  const resolvedAdaptersRoot = await realpath(adaptersRoot)
+  if (!isInsidePath(resolvedManagedRoot, resolvedAdaptersRoot)) {
+    throw new Error('Legacy CLI staging root escapes its managed directory.')
+  }
+
+  for (const adapter of await readdir(adaptersRoot, { withFileTypes: true })) {
+    if (!adapter.isDirectory() || !/^[a-z0-9][a-z0-9-]{0,63}$/i.test(adapter.name)) continue
+    const adapterRoot = join(adaptersRoot, adapter.name)
+    const adapterMetadata = await lstat(adapterRoot)
+    if (!adapterMetadata.isDirectory() || adapterMetadata.isSymbolicLink()) {
+      throw new Error('Legacy CLI adapter staging entry is not a regular directory.')
+    }
+    const resolvedAdapterRoot = await realpath(adapterRoot)
+    if (!isInsidePath(resolvedAdaptersRoot, resolvedAdapterRoot)) {
+      throw new Error('Legacy CLI adapter staging entry escapes its root.')
+    }
+
+    for (const task of await readdir(adapterRoot, { withFileTypes: true })) {
+      if (
+        !task.isDirectory() ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+          task.name
+        )
+      ) {
+        continue
+      }
+      const taskRoot = join(adapterRoot, task.name)
+      const taskMetadata = await lstat(taskRoot)
+      if (!taskMetadata.isDirectory() || taskMetadata.isSymbolicLink()) {
+        throw new Error('Legacy CLI task staging entry is not a regular directory.')
+      }
+      await assertSafeTree(taskRoot, resolvedAdapterRoot, false)
+      await rm(taskRoot, { recursive: true })
+    }
+  }
+}
+
+async function assertSafeTree(
+  root: string,
+  boundary: string,
+  makeFilesWritable: boolean
+): Promise<void> {
+  const resolvedRoot = await realpath(root)
+  if (!isInsidePath(boundary, resolvedRoot)) {
+    throw new Error('Legacy staging entry escapes its managed directory.')
+  }
+  const visit = async (directory: string): Promise<void> => {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name)
+      const metadata = await lstat(path)
+      if (metadata.isSymbolicLink()) {
+        throw new Error('Legacy staging entry contains a link.')
+      }
+      const resolved = await realpath(path)
+      if (!isInsidePath(resolvedRoot, resolved)) {
+        throw new Error('Legacy staging entry escapes its task directory.')
+      }
+      if (metadata.isDirectory()) {
+        await visit(path)
+      } else if (metadata.isFile()) {
+        if (makeFilesWritable) await chmod(path, 0o666)
+      } else {
+        throw new Error('Legacy staging entry contains an unsupported filesystem entry.')
+      }
+    }
+  }
+  await visit(root)
 }
 
 function restrictDirectoryToReadExecute(path: string): void {
@@ -683,7 +879,7 @@ async function assertWorkspace(path: string, workspaceRoot: string): Promise<voi
   const root = await realpath(workspaceRoot)
   const workspace = await realpath(path)
   if (!isInsidePath(root, workspace))
-    throw new Error('Task workspace is outside the Maya workspace root.')
+    throw new Error('Task workspace is outside the Orbit workspace root.')
   const metadata = await lstat(workspace)
   if (!metadata.isDirectory() || metadata.isSymbolicLink()) {
     throw new Error('Task workspace must be a regular directory.')

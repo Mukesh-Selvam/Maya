@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $source = Join-Path $PSScriptRoot 'LauncherSpike.cs'
-$buildDirectory = Join-Path $env:TEMP ('maya-launcher-spike-' + [guid]::NewGuid().ToString('N'))
+$buildDirectory = Join-Path $env:TEMP ('orbit-launcher-spike-' + [guid]::NewGuid().ToString('N'))
 $executable = Join-Path $buildDirectory 'LauncherSpike.exe'
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 

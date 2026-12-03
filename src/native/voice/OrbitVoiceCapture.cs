@@ -4,7 +4,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Web.Script.Serialization;
 
-internal static class MayaVoiceCapture
+internal static class OrbitVoiceCapture
 {
     private const int SharedMode = 0;
     private const uint EventCallback = 0x00040000;

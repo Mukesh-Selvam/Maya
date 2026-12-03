@@ -28,13 +28,13 @@ import { SYSTEM_APP_REGISTRY, SystemAppIdSchema } from '../src/shared/system'
 import { TimelineService } from '../src/main/system/timeline-service'
 import { createGatewayToolOptions } from '../src/main/gateway/service'
 
-describe('Maya Windows system tools', () => {
+describe('Orbit Windows system tools', () => {
   let directory: string
   let store: LocalStore
 
   beforeEach(() => {
-    directory = mkdtempSync(join(tmpdir(), 'maya-system-'))
-    store = new LocalStore(join(directory, 'maya.sqlite'))
+    directory = mkdtempSync(join(tmpdir(), 'orbit-system-'))
+    store = new LocalStore(join(directory, 'orbit.sqlite'))
     store.initializeSettings({ startWithWindows: false })
   })
 
@@ -137,8 +137,8 @@ describe('Maya Windows system tools', () => {
       {
         task: 'open-app',
         environment: {
-          MAYA_SYSTEM_APP: 'notepad',
-          MAYA_SYSTEM_EXECUTABLE: 'notepad.exe'
+          ORBIT_SYSTEM_APP: 'notepad',
+          ORBIT_SYSTEM_EXECUTABLE: 'notepad.exe'
         }
       }
     ])
@@ -219,7 +219,7 @@ describe('Maya Windows system tools', () => {
     const runner: PowerShellRunner = {
       run: async (task, environment) => {
         calls.push({ task, environment })
-        if (environment?.MAYA_SYSTEM_ENABLED === 'true') {
+        if (environment?.ORBIT_SYSTEM_ENABLED === 'true') {
           return JSON.stringify({
             enabled: true,
             previousAppsUseLightTheme: true,
@@ -246,12 +246,12 @@ describe('Maya Windows system tools', () => {
     await adapter.restoreDarkMode(true, false)
 
     expect(calls).toEqual([
-      { task: 'set-dark-mode', environment: { MAYA_SYSTEM_ENABLED: 'true' } },
+      { task: 'set-dark-mode', environment: { ORBIT_SYSTEM_ENABLED: 'true' } },
       {
         task: 'set-dark-mode',
         environment: {
-          MAYA_SYSTEM_APPS_USE_LIGHT_THEME: 'true',
-          MAYA_SYSTEM_SYSTEM_USE_LIGHT_THEME: 'false'
+          ORBIT_SYSTEM_APPS_USE_LIGHT_THEME: 'true',
+          ORBIT_SYSTEM_SYSTEM_USE_LIGHT_THEME: 'false'
         }
       }
     ])
@@ -309,7 +309,7 @@ describe('Maya Windows system tools', () => {
     await adapter.setVolume(73)
     expect(calls).toContainEqual({
       task: 'set-volume',
-      environment: { MAYA_SYSTEM_PERCENT: '73' }
+      environment: { ORBIT_SYSTEM_PERCENT: '73' }
     })
     await expect(adapter.getClipboardHistory()).resolves.toEqual({
       available: false,
@@ -365,7 +365,7 @@ describe('Maya Windows system tools', () => {
     expect(calls).not.toContain('clipboard-history')
   })
 
-  it('validates runtime inputs and protects Maya process IDs before launching PowerShell', async () => {
+  it('validates runtime inputs and protects Orbit process IDs before launching PowerShell', async () => {
     const calls: Array<{ task: PowerShellTask; environment?: Readonly<Record<string, string>> }> =
       []
     const runner: PowerShellRunner = {
@@ -384,15 +384,15 @@ describe('Maya Windows system tools', () => {
     await expect(adapter.openApp('powershell' as never)).rejects.toThrow()
     await expect(adapter.setVolume(Number.NaN)).rejects.toThrow()
     await expect(
-      adapter.setVolume('73; Invoke-Expression $env:MAYA_SYSTEM_INJECTION' as never)
+      adapter.setVolume('73; Invoke-Expression $env:ORBIT_SYSTEM_INJECTION' as never)
     ).rejects.toThrow()
     await expect(adapter.setBrightness(101)).rejects.toThrow()
     await expect(adapter.setDarkMode('true' as never)).rejects.toThrow()
     await expect(adapter.closeAppInstance('notepad', process.pid, processIdentity)).rejects.toThrow(
-      'Maya will not close one of its own protected processes.'
+      'Orbit will not close one of its own protected processes.'
     )
     await expect(adapter.closeAppInstance('notepad', 9001, processIdentity)).rejects.toThrow(
-      'Maya will not close one of its own protected processes.'
+      'Orbit will not close one of its own protected processes.'
     )
     await expect(adapter.closeAppInstance('notepad', 0, processIdentity)).rejects.toThrow(
       'The target process ID is invalid.'
@@ -404,11 +404,11 @@ describe('Maya Windows system tools', () => {
       {
         task: 'close-app',
         environment: {
-          MAYA_SYSTEM_APP: 'notepad',
-          MAYA_SYSTEM_EXECUTABLE: 'notepad.exe',
-          MAYA_SYSTEM_PID: '3210',
-          MAYA_SYSTEM_EXPECTED_START: processIdentity.processStartTime,
-          MAYA_SYSTEM_EXPECTED_PATH: processIdentity.executablePath
+          ORBIT_SYSTEM_APP: 'notepad',
+          ORBIT_SYSTEM_EXECUTABLE: 'notepad.exe',
+          ORBIT_SYSTEM_PID: '3210',
+          ORBIT_SYSTEM_EXPECTED_START: processIdentity.processStartTime,
+          ORBIT_SYSTEM_EXPECTED_PATH: processIdentity.executablePath
         }
       }
     ])
@@ -464,12 +464,12 @@ describe('Maya Windows system tools', () => {
     }
     const runner = new WindowsPowerShellRunner('win32', execute)
     const controller = new AbortController()
-    const maliciousPercent = '73; Invoke-Expression $env:MAYA_SYSTEM_INJECTION'
+    const maliciousPercent = '73; Invoke-Expression $env:ORBIT_SYSTEM_INJECTION'
 
-    await runner.run('set-volume', { MAYA_SYSTEM_PERCENT: maliciousPercent }, controller.signal)
+    await runner.run('set-volume', { ORBIT_SYSTEM_PERCENT: maliciousPercent }, controller.signal)
     await runner.run(
       'open-app',
-      { MAYA_SYSTEM_APP: 'notepad', MAYA_SYSTEM_EXECUTABLE: 'notepad.exe' },
+      { ORBIT_SYSTEM_APP: 'notepad', ORBIT_SYSTEM_EXECUTABLE: 'notepad.exe' },
       controller.signal
     )
 
@@ -478,28 +478,28 @@ describe('Maya Windows system tools', () => {
       file: 'powershell.exe',
       args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', expect.any(String)],
       timeout: 15_000,
-      environment: { MAYA_SYSTEM_PERCENT: maliciousPercent }
+      environment: { ORBIT_SYSTEM_PERCENT: maliciousPercent }
     })
     expect(invocations[0]?.args[4]).not.toContain(maliciousPercent)
-    expect(invocations[0]?.args[4]).toContain('$env:MAYA_SYSTEM_PERCENT')
+    expect(invocations[0]?.args[4]).toContain('$env:ORBIT_SYSTEM_PERCENT')
     expect(invocations[1]?.args.slice(0, 4)).toEqual([
       '-NoLogo',
       '-NoProfile',
       '-NonInteractive',
       '-Command'
     ])
-    expect(invocations[1]?.args[4]).toContain('$env:MAYA_SYSTEM_APP')
-    expect(invocations[1]?.args[4]).toContain('$env:MAYA_SYSTEM_EXECUTABLE')
+    expect(invocations[1]?.args[4]).toContain('$env:ORBIT_SYSTEM_APP')
+    expect(invocations[1]?.args[4]).toContain('$env:ORBIT_SYSTEM_EXECUTABLE')
   })
 
-  it('targets app processes by PID and rechecks protected system/Maya processes', async () => {
+  it('targets app processes by PID and rechecks protected system/Orbit processes', async () => {
     const invocations: string[][] = []
     const runner = new WindowsPowerShellRunner('win32', async (_file, args) => {
       invocations.push(args)
       return { stdout: '{}', stderr: '' }
     })
     await runner.run('close-app')
-    await runner.run('close-all-apps', { MAYA_SYSTEM_PROTECTED_PIDS: '1234,5678' })
+    await runner.run('close-all-apps', { ORBIT_SYSTEM_PROTECTED_PIDS: '1234,5678' })
 
     const closeAppScript = invocations[0]?.[4] ?? ''
     const closeAllScript = invocations[1]?.[4] ?? ''
@@ -507,8 +507,8 @@ describe('Maya Windows system tools', () => {
     expect(closeAppScript).toContain('$process.CloseMainWindow()')
     expect(closeAppScript).not.toContain('Stop-Process')
     expect(closeAppScript).toContain('$targetIds')
-    expect(closeAppScript).toContain('$env:MAYA_SYSTEM_EXPECTED_START')
-    expect(closeAppScript).toContain('$env:MAYA_SYSTEM_EXPECTED_PATH')
+    expect(closeAppScript).toContain('$env:ORBIT_SYSTEM_EXPECTED_START')
+    expect(closeAppScript).toContain('$env:ORBIT_SYSTEM_EXPECTED_PATH')
     expect(closeAppScript).toContain('Undo skipped: the process start time changed.')
     expect(closeAppScript.indexOf('Undo skipped: the process start time changed.')).toBeLessThan(
       closeAppScript.indexOf('$process.CloseMainWindow()')
@@ -518,8 +518,8 @@ describe('Maya Windows system tools', () => {
     expect(closeAllScript).toContain('$protectedPids')
     expect(closeAllScript).toContain("'explorer'")
     expect(closeAllScript).toContain("'lsass'")
-    expect(closeAllScript).toContain("'Maya'")
-    expect(invocations[0]?.[4]).toContain('$executables[$app] -cne $env:MAYA_SYSTEM_EXECUTABLE')
+    expect(closeAllScript).toContain("'Orbit'")
+    expect(invocations[0]?.[4]).toContain('$executables[$app] -cne $env:ORBIT_SYSTEM_EXECUTABLE')
   })
 
   it('shows policy actions and records undo results in the hash-chained Timeline', async () => {

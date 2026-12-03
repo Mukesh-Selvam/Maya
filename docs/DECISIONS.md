@@ -2,6 +2,20 @@
 
 These decisions record current constraints and directions. The product vision in `PRODUCT-SPEC.md` does not override the existing safety architecture.
 
+<!-- LEGACY_PRODUCT_NAME_HISTORY_BEGIN -->
+## Product name history
+
+The product was formerly named Maya. This historical entry is retained for migration and audit context only.
+<!-- LEGACY_PRODUCT_NAME_HISTORY_END -->
+
+## Product identity and local data
+
+The application identity is ORBIT, with the tagline “One Core. Infinite Intelligence.” The application uses a new product-specific `userData` location and `orbit.sqlite`; existing development data is not migrated and starts fresh. Startup cleanup may inspect only the former Code Agent state/staging locations to remove verifiable orphaned processes, profiles and grants; it does not import the prior database or settings.
+
+The launcher and voice-capture helper hashes are independently pinned in compiled main-process code and committed `pinned.sha256` files. Their build scripts verify agreement across the binary digest and both pin sources.
+
+The ORBIT launcher SHA-256 is `02c02691e267345c737d6be32003fa821324eb7d27d768c9318d40bec77abf23`; the voice-capture helper SHA-256 is `aef13d1018e8aedf70894f2ca3f466cf55dc7c2742ee76b148ca7fba8b45d46a`.
+
 ## 1. Trusted core
 
 The TypeScript Electron main process remains the trusted core for policy, credentials, tools, persistence and system access. Preload is a narrow typed bridge; the renderer is untrusted. Python is reserved for separately sandboxed workers such as speech, data analysis and embeddings, communicating only through narrow, validated channels. This intentionally differs from the spec's suggested FastAPI-centered backend.

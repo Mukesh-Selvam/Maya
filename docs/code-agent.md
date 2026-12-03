@@ -28,14 +28,14 @@ Offline-only operation is the target for the first runner. A CLI marked
 `network-required` or `configuration-dependent` is not eligible for automatic
 execution. Cloud CLIs and user-profile authentication are a later explicit
 opt-in. Until network enforcement is proven, their approval card must state
-**“network allowed, destination not restricted”**. Maya will not copy vault
+**“network allowed, destination not restricted”**. ORBIT will not copy vault
 keys into a CLI environment. A CLI that needs login must ask the user to use
-that CLI's own login flow; Maya must not supply credentials or forward an
+that CLI's own login flow; ORBIT must not supply credentials or forward an
 interactive login prompt as an instruction to another model.
 
 ## Workspace preparation
 
-Each task receives a UUID-named directory under Maya's controlled workspace
+Each task receives a UUID-named directory under ORBIT's controlled workspace
 root. Workspace creation copies source files rather than exposing the source
 repository directly. It applies nested `.gitignore` rules, a source-text
 extension allowlist, file-size/count/byte limits, and filename/content checks
@@ -71,13 +71,13 @@ Source contents are read through an opened file handle, with identity and
 real-path checks before reading; `O_NOFOLLOW` is used where the Node platform
 provides it. Node 24 on Windows does not expose `O_NOFOLLOW`, so Windows still
 has a filesystem race between path validation and `CreateFile` following a
-reparse point. Maya validates the opened handle and resolved path before
+reparse point. ORBIT validates the opened handle and resolved path before
 reading, and the junction-swap test must fail closed, but this is not an
 OS-level no-follow guarantee. A native `FILE_FLAG_OPEN_REPARSE_POINT` helper
 would be needed to make that guarantee; it is outside this phase.
 
 Default limits are three concurrent tasks, 512 MiB and 10,000 files per
-workspace, 16 MiB per copied file, and 14-day retention. Maya removes
+workspace, 16 MiB per copied file, and 14-day retention. ORBIT removes
 well-formed orphan workspaces on startup and expires finished workspaces after
 retention. The byte limit is checked while copying and can be rechecked by the
 manager; it is **not** a hard disk quota and cannot stop a later process from
@@ -88,7 +88,7 @@ hard disk quotas are still unsupported.
 
 When copy-out is implemented, it must use the existing policy engine's
 hash-bound, single-use approval primitive. The approval is for the hash of the
-exact diff; Maya must recompute and compare it immediately before copying.
+exact diff; ORBIT must recompute and compare it immediately before copying.
 Never copy `.git`, hooks, or config. Changes to package scripts, CI workflows,
 lockfiles, executable files, and scripts must be conspicuously flagged. Diff
 content is rendered as plain text, not HTML or Markdown.
@@ -120,7 +120,7 @@ runtime behaviors is implemented by this foundation phase.
 ## Phase 10c: restricted process runner
 
 The Windows-only runner now copies an eligible CLI and its runtime files into a
-per-task Maya-managed directory, then invokes a pinned native launcher with a
+per-task ORBIT-managed directory, then invokes a pinned native launcher with a
 JSON request over stdin. The launcher independently validates paths, arrays,
 environment values, and resource limits. It creates a zero-capability
 AppContainer, grants that SID modify access to only the task workspace and
@@ -128,7 +128,7 @@ read/execute access to the staged CLI bundle, starts the CLI suspended, assigns
 it to a Job Object, and resumes it. The Job Object has kill-on-close, no
 breakaway, process-memory, job-memory, and active-process limits. Stdout and
 stderr are streamed as bytes with independent launcher-side and runner-side
-caps. Maya never passes its gateway keys or the host's environment into the
+caps. ORBIT never passes its gateway keys or the host's environment into the
 child; the CLI environment is rebuilt from the launcher's fixed values and the
 request's empty key allowlist.
 
@@ -141,16 +141,15 @@ Cloud CLIs remain unsupported. If a later explicitly approved mode permits
 network access before destination enforcement is proven, its approval card
 must say **“network allowed, destination not restricted”**.
 
-The SHA-256 pin is `PINNED_LAUNCHER_SHA256` in
-`src/main/tools/code-agent/process-runner.ts`. That TypeScript is compiled into
-the Electron main-process bundle; there is no loose pin file. The build script
-reads the same source constant and refuses to build a launcher whose digest
-differs. In a packaged install, whoever can replace Maya's main-process bundle
-can also change the pin; it is not a hardware- or OS-protected trust root.
-Depending on the install location, that may be the current user, an installer,
-or an administrator.
+The SHA-256 is pinned in both `src/main/tools/code-agent/process-runner.ts`
+(compiled into the Electron main-process bundle) and
+`src/native/launcher/pinned.sha256`. The launcher build refuses a digest that
+does not match either pin. In a packaged install, whoever can replace ORBIT's
+main-process bundle can also change the compiled pin; it is not a hardware- or
+OS-protected trust root. Depending on the install location, that may be the
+current user, an installer, or an administrator.
 
-Before each run or sweep, Maya copies the launcher to a unique directory under
+Before each run or sweep, ORBIT copies the launcher to a unique directory under
 its managed `launcher-staging` root, hashes that copy, and sets the directory
 ACL to read/execute for the current Windows user SID only. It launches that
 private copy, not the original path. The source-swap test replaces the original
@@ -158,7 +157,7 @@ after staging and verifies the private copy still runs; a rename attempt
 against the staged copy is denied by its directory ACL. The staged file is
 read-only as well. This is not a Windows share-mode lock: the directory owner
 can change its ACL, and a hostile process with the same user token or elevated
-rights can still tamper with Maya's files. The protection prevents the
+rights can still tamper with ORBIT's files. The protection prevents the
 AppContainer and ordinary path replacement during the tested interval; it is
 not a defense against a compromised same-user account.
 
@@ -170,7 +169,7 @@ inbox x64 .NET Framework `csc.exe` version `14.8.10001.0`; that exact version
 is required by the build script. The launcher is **unsigned**. No MSVC/Windows
 SDK toolchain was available. Reproducible output was verified twice on this
 machine; the pinned launcher SHA-256 is
-`6861c1ea06ffcd01c9293a2d35acb56c78d15cdc6c71d0a9d692d90a5e0ff1c7`.
+`02c02691e267345c737d6be32003fa821324eb7d27d768c9318d40bec77abf23`.
 The earlier spike's Defender scan reported no detections, but that is not a
 security certification. Defender was not re-certified for this new binary, and
 SmartScreen behavior for a downloaded binary carrying Mark of the Web was not
@@ -196,7 +195,7 @@ launcher cleanup, including cancellation, timeout, and setup failures. The
 Job Object kills contained descendants when the launcher closes. If the
 launcher itself crashes, Windows closes its Job Object handle, while the
 durable marker and any remaining ACL/profile state are repaired by the
-fail-closed orphan sweep on Maya startup; crash cleanup is therefore deferred
+fail-closed orphan sweep on ORBIT startup; crash cleanup is therefore deferred
 until that sweep. Cleanup refuses markers whose paths escape the managed root,
 and matches PID plus process creation time before terminating an orphan to
 avoid killing a different process after PID reuse.
@@ -277,9 +276,16 @@ model request, or paid API was used. All 17 Windows process-runner tests passed:
 `npm run typecheck`, `npm run build`, and `npm test` passed in the Phase 10c
 validation. The then-current full suite reported 17 files and 143 tests
 passed, with one intentional skip:
-`live Ollama routing evaluation` is guarded by `MAYA_ROUTING_EVAL=1`; it was
+`live Ollama routing evaluation` is guarded by `ORBIT_ROUTING_EVAL=1`; it was
 not enabled, so no model was called. The Windows-only process-runner suite did
 not skip any cases on the tested host.
+
+After the product rename, existing development databases and settings are not
+migrated into the new `userData` directory. Startup performs cleanup-only
+sweeps of known previous Code Agent state and staging paths: it validates
+markers, restores recorded ACLs, terminates only PID/creation-time matches,
+removes the previous AppContainer profiles, and deletes verified launcher and
+CLI staging directories. It does not import task history or database contents.
 
 `npm run lint` still exits nonzero because the frozen
 `src/main/brain/intent-router.ts` has an existing unused `_allowedToolNames`
@@ -352,7 +358,7 @@ processes, started the renderer server, and returned HTTP 200; the temporary
 dev process was stopped afterward. The UI was not manually exercised. The
 final full suite reported 21 test files and
 160 tests passed, with one intentional skip: `live Ollama routing evaluation`
-requires `MAYA_ROUTING_EVAL=1` and was not run. The new Code Agent tests have
+requires `ORBIT_ROUTING_EVAL=1` and was not run. The new Code Agent tests have
 no skips. Targeted ESLint over the changed Code Agent and policy files passed.
 Full `npm run lint` remains nonzero only for the existing frozen-router
 `_allowedToolNames` error at line 376; it reported 109 Prettier warnings. The
@@ -360,7 +366,7 @@ router was not edited.
 
 ## Development fake CLI and saved-output deletion
 
-`npm run dev` compiles the local fake CLI and sets `MAYA_DEV_FAKE_CLI=1`.
+`npm run dev` compiles the local fake CLI and sets `ORBIT_DEV_FAKE_CLI=1`.
 The development-only button is exposed only when the app is unpackaged and that
 explicit flag is present; packaged builds reject the IPC request as well. Its
 fixed modes cover injection-like output, 10 MiB output, one long line, hangs,

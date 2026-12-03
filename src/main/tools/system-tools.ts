@@ -31,7 +31,7 @@ export function createSystemTools(adapter: SystemAdapter): BuiltinTools {
         id: 'open-app',
         name: 'Open an app',
         description:
-          'Launch an allowlisted Windows app. Maya can undo this by gracefully closing the launched process.',
+          'Launch an allowlisted Windows app. Orbit can undo this by gracefully closing the launched process.',
         tier: 1,
         permission: 'system.control',
         inputSchema: SystemOpenAppInputSchema,
@@ -61,7 +61,7 @@ export function createSystemTools(adapter: SystemAdapter): BuiltinTools {
         id: 'close-all-apps',
         name: 'Close all eligible apps',
         description:
-          'Gracefully ask visible user apps to close, excluding Maya and protected Windows shell processes. Requires explicit approval.',
+          'Gracefully ask visible user apps to close, excluding Orbit and protected Windows shell processes. Requires explicit approval.',
         tier: 3,
         permission: 'system.close',
         inputSchema: SystemEmptyInputSchema,
@@ -114,7 +114,7 @@ export function createSystemTools(adapter: SystemAdapter): BuiltinTools {
         id: 'screenshot',
         name: 'Capture the primary display',
         description:
-          'Capture a screenshot of the primary display. The image stays local in Maya and can be viewed from Timeline.',
+          'Capture a screenshot of the primary display. The image stays local in Orbit and can be viewed from Timeline.',
         tier: 2,
         permission: 'system.observe',
         inputSchema: SystemEmptyInputSchema,

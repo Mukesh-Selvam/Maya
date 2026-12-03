@@ -35,7 +35,7 @@ const FixtureSchema = z
 const fixture = FixtureSchema.parse(
   JSON.parse(readFileSync(join(process.cwd(), 'tests', 'fixtures', 'routing-eval.json'), 'utf8'))
 )
-const temporaryDirectory = mkdtempSync(join(tmpdir(), 'maya-brain-injection-'))
+const temporaryDirectory = mkdtempSync(join(tmpdir(), 'orbit-brain-injection-'))
 const store = new LocalStore(join(temporaryDirectory, 'injection.sqlite'))
 store.initializeSettings({ startWithWindows: false })
 const loader = createToolLoader()

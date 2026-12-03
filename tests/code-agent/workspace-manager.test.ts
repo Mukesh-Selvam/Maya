@@ -30,8 +30,8 @@ describe('Code Agent workspace manager', () => {
     writeFileSync(join(source, 'README.md'), 'A safe project readme.')
     writeFileSync(join(source, 'src', 'index.ts'), 'export const value = 1\n')
     writeFileSync(join(source, 'src', 'local.env'), 'not copied')
-    writeFileSync(join(source, '.env.local'), 'MAYA_API_KEY=planted-secret-marker')
-    writeFileSync(join(source, '.envrc'), 'export MAYA_TOKEN=planted-secret-marker')
+    writeFileSync(join(source, '.env.local'), 'ORBIT_API_KEY=planted-secret-marker')
+    writeFileSync(join(source, '.envrc'), 'export ORBIT_TOKEN=planted-secret-marker')
     writeFileSync(join(source, '.npmrc'), '//registry.example/:_authToken=planted-secret-marker')
     writeFileSync(join(source, 'id_rsa'), '-----BEGIN OPENSSH PRIVATE KEY-----')
     writeFileSync(join(source, 'signing.pfx'), 'certificate material')
@@ -78,7 +78,7 @@ describe('Code Agent workspace manager', () => {
     const source = join(root, 'source')
     mkdirSync(source)
     writeFileSync(join(source, '.gitignore'), '!.env\n!*.pem\n')
-    writeFileSync(join(source, '.env'), 'MAYA_API_KEY=planted-secret-marker')
+    writeFileSync(join(source, '.env'), 'ORBIT_API_KEY=planted-secret-marker')
     writeFileSync(join(source, 'signing.pem'), '-----BEGIN PRIVATE KEY-----')
 
     const workspace = await createManager(root).createWorkspace(source)
@@ -265,7 +265,7 @@ describe('Code Agent workspace manager', () => {
 })
 
 async function createRoots(): Promise<string> {
-  const root = await realpath(mkdtempSync(join(tmpdir(), 'maya-code-workspace-')))
+  const root = await realpath(mkdtempSync(join(tmpdir(), 'orbit-code-workspace-')))
   temporaryDirectories.push(root)
   mkdirSync(join(root, 'tasks'))
   mkdirSync(join(root, 'app'))
