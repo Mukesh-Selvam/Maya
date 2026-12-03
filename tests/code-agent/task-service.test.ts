@@ -173,7 +173,7 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
     }
   })
 
-  it('kill switch cancels a queued Code Agent approval without starting the CLI', async () => {
+  it('cancels queued Code Agent approvals without creating workspaces or starting the CLI', async () => {
     const root = mkdtempSync(join(process.cwd(), 'maya-code-agent-cancel-'))
     createdRoots.push(root)
     const sourcePath = join(root, 'source-project')
@@ -252,7 +252,8 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
       })
       await waitFor(() => approvals.listPending().length === 1)
       expect(approvals.listPending()).toHaveLength(1)
-      killSwitch.engage()
+
+      await service.cancel(task.id)
       await waitFor(() =>
         service
           .getState()
@@ -262,8 +263,30 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
       )
       expect(approvals.listPending()).toHaveLength(0)
       expect(runner.run).not.toHaveBeenCalled()
-      expect(runner.cancel).toHaveBeenCalledWith(task.id, 'kill-switch')
+      expect(runner.cancel).toHaveBeenCalledWith(task.id, 'user')
       expect(existsSync(task.workspacePath)).toBe(false)
+
+      const killSwitchTask = await service.start({
+        adapterId: adapter.id,
+        sourcePath,
+        message: 'Stop with kill switch',
+        saveRedactedOutput: false
+      })
+      await waitFor(() => approvals.listPending().length === 1)
+      killSwitch.engage()
+      await waitFor(() =>
+        service
+          .getState()
+          .then((state) =>
+            state.tasks.some(
+              (entry) => entry.id === killSwitchTask.id && entry.status === 'killed'
+            )
+          )
+      )
+      expect(approvals.listPending()).toHaveLength(0)
+      expect(runner.run).not.toHaveBeenCalled()
+      expect(runner.cancel).toHaveBeenCalledWith(killSwitchTask.id, 'kill-switch')
+      expect(existsSync(killSwitchTask.workspacePath)).toBe(false)
     } finally {
       service.dispose()
       store.close()
