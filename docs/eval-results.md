@@ -1544,3 +1544,25 @@ reasons for planner retries/fallbacks. Therefore it cannot establish whether
 the same nine cases passed for both models, nor explain a deeper causal reason
 for the equal count. No router or evaluation rerun was performed for this
 diagnostic.
+
+## Evaluation instrumentation
+
+| Scope | Model | Cases | Raw parse | Schema valid | After allowlist | After step cap | After duplicate removal | After taint cap | Final | JSON records |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| held-out v4 | llama3.2 | 0 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | Not run: C:\Users\MUKESH S\Documents\PROJECTS\MAYA\maya\tests\fixtures\routing-heldout-v4.json is missing; no model was called. |
+
+Per-case capture records raw structured outputs, the parsed plan before
+product checks, each evaluator-side stage snapshot, the first stable rejection
+code, final outcome, and latency in JSON under the gitignored `eval-results/`
+directory. These stage traces are shadow replays: the router does not expose
+internal rejection events or its private original-request allowlist decision.
+The evaluator checks plan tools against the classifier-selected tool set, but
+cannot independently observe the router's private allowlist check without
+editing frozen router code. Stage order follows the product's duplicate
+removal before step-cap check.
+
+The parity test feeds a fixed structured plan through the llama3.2 and
+qwen2.5:7b Ollama model configurations and asserts equal stage outcomes and
+known validity at each stage. It checks model-configuration parity in capture
+and replay, but cannot rule out every possible common-mode defect in shared
+production validation. No v3 evaluation was re-run.
