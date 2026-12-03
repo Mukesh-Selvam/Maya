@@ -1,6 +1,7 @@
 node_modules
 dist
 out
+build/native/
 .DS_Store
 .eslintcache
 *.log*

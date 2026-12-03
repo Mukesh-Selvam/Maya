@@ -13,6 +13,9 @@ asarUnpack:
   - resources/**
 win:
   executableName: maya
+  extraResources:
+    - from: build/native/MayaLauncher.exe
+      to: native/launcher/MayaLauncher.exe
 nsis:
   artifactName: ${name}-${version}-setup.${ext}
   shortcutName: ${productName}

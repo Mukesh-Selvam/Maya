@@ -24,6 +24,7 @@ export interface DetectedCodeCli {
 }
 
 export interface CodeCliInvocation {
+  adapterId: string
   executablePath: string
   args: string[]
   networkMode: CodeCliNetworkMode
@@ -56,6 +57,7 @@ export function buildCodeCliInvocation(
   }
 
   return {
+    adapterId: adapter.id,
     executablePath: detected.executablePath,
     args,
     networkMode: adapter.networkMode
