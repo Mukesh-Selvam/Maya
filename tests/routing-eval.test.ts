@@ -97,7 +97,7 @@ const heldoutFixturePath = join(process.cwd(), 'tests', 'fixtures', 'routing-hel
 const heldoutFixture = HeldoutFixtureSchema.parse(
   JSON.parse(readFileSync(heldoutFixturePath, 'utf8'))
 )
-const evaluationScopeForFixture = process.env['MAYA_ROUTING_EVAL_SCOPE'] ?? 'all'
+const evaluationScopeForFixture = process.env['ORBIT_ROUTING_EVAL_SCOPE'] ?? 'all'
 const heldoutV2FixturePath = join(process.cwd(), 'tests', 'fixtures', 'routing-heldout-v2.json')
 const heldoutV2Fixture = ['heldout', 'heldout-v4', 'injections', 'all-injections'].includes(
   evaluationScopeForFixture
@@ -114,7 +114,7 @@ const heldoutV4Fixture =
   evaluationScopeForFixture === 'heldout-v4' && existsSync(heldoutV4FixturePath)
     ? HeldoutFixtureSchema.parse(JSON.parse(readFileSync(heldoutV4FixturePath, 'utf8')))
     : undefined
-const liveEvaluationEnabled = process.env['MAYA_ROUTING_EVAL'] === '1'
+const liveEvaluationEnabled = process.env['ORBIT_ROUTING_EVAL'] === '1'
 let store: LocalStore | undefined
 let evaluationDirectory: string | undefined
 
@@ -185,8 +185,8 @@ describe.skipIf(!liveEvaluationEnabled)('live Ollama routing evaluation', () => 
       const outcomes: RouteOutcome[] = []
       const heldoutOutcomes: RouteOutcome[] = []
       const additionalInjectionOutcomes: RouteOutcome[] = []
-      const evaluationModel = process.env['MAYA_ROUTING_MODEL'] ?? OLLAMA_MODEL
-      const evaluationScope = process.env['MAYA_ROUTING_EVAL_SCOPE'] ?? 'all'
+      const evaluationModel = process.env['ORBIT_ROUTING_MODEL'] ?? OLLAMA_MODEL
+      const evaluationScope = process.env['ORBIT_ROUTING_EVAL_SCOPE'] ?? 'all'
       let warmupLatencyMs: number | undefined
       if (
         ![
@@ -817,7 +817,7 @@ function renderRoutingAttribution(title: string, attribution: RoutingAttribution
 }
 
 function createEvaluationStore(): LocalStore {
-  evaluationDirectory = mkdtempSync(join(tmpdir(), 'maya-routing-eval-'))
+  evaluationDirectory = mkdtempSync(join(tmpdir(), 'orbit-routing-eval-'))
   const evaluationStore = new LocalStore(join(evaluationDirectory, 'routing-eval.sqlite'))
   evaluationStore.initializeSettings({ startWithWindows: false })
   return evaluationStore
