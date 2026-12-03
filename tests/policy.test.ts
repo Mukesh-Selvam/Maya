@@ -221,6 +221,119 @@ describe('PolicyEngine', () => {
     )
   })
 
+  it('audits cancellation before an approval card with a stable reason and no params', async () => {
+    const coordinator = new ApprovalCoordinator()
+    let cancellationChecks = 0
+    const { engine, auditEntries } = createPolicyEngine(
+      coordinator,
+      createRegistry([manifest('action-1', 3, z.object({ token: z.string() }).strict())])
+    )
+    const execute = vi.fn(() => 'must not run')
+
+    await expect(
+      engine.execute(
+        createInvocation({
+          params: { token: 'private-value' },
+          isCancelled: () => {
+            cancellationChecks += 1
+            return cancellationChecks === 2
+          },
+          execute
+        })
+      )
+    ).rejects.toMatchObject({ reason: 'cancelled' })
+
+    expect(coordinator.listPending()).toHaveLength(0)
+    expect(execute).not.toHaveBeenCalled()
+    expect(auditEntries).toHaveLength(2)
+    expect(auditEntries[0]).toMatchObject({ outcome: 'approval-requested' })
+    expect(auditEntries[1]).toMatchObject({
+      toolId: 'test-tool',
+      actionId: 'action-1',
+      taskId: 'task-1',
+      tier: 3,
+      outcome: 'approval-denied',
+      denialReason: 'cancelled'
+    })
+    expect(JSON.stringify(auditEntries)).not.toContain('private-value')
+  })
+
+  it('rechecks cancellation immediately before execution', async () => {
+    let cancellationChecks = 0
+    const { engine, auditEntries } = createPolicyEngine(approvingRequester)
+    const execute = vi.fn(() => 'must not run')
+
+    await expect(
+      engine.execute(
+        createInvocation({
+          isCancelled: () => {
+            cancellationChecks += 1
+            return cancellationChecks === 4
+          },
+          execute
+        })
+      )
+    ).rejects.toMatchObject({ reason: 'cancelled' })
+
+    expect(cancellationChecks).toBe(4)
+    expect(execute).not.toHaveBeenCalled()
+    expect(auditEntries).toContainEqual(
+      expect.objectContaining({ outcome: 'blocked', denialReason: 'cancelled' })
+    )
+  })
+
+  it('denies a task cancelled while its approval card is open', async () => {
+    const coordinator = new ApprovalCoordinator()
+    const { engine, auditEntries } = createPolicyEngine(coordinator)
+    const execute = vi.fn(() => 'must not run')
+    const execution = engine.execute(
+      createInvocation({
+        isCancelled: () => false,
+        execute
+      })
+    )
+
+    await vi.waitFor(() => expect(coordinator.listPending()).toHaveLength(1))
+    coordinator.cancelTask('task-1')
+
+    await expect(execution).rejects.toMatchObject({ reason: 'cancelled' })
+    expect(execute).not.toHaveBeenCalled()
+    expect(auditEntries).toContainEqual(
+      expect.objectContaining({
+        outcome: 'approval-denied',
+        denialReason: 'cancelled'
+      })
+    )
+  })
+
+  it('denies with policy_error when the cancellation check throws after approval', async () => {
+    let cancellationChecks = 0
+    const { engine, auditEntries } = createPolicyEngine(approvingRequester)
+    const execute = vi.fn(() => 'must not run')
+
+    await expect(
+      engine.execute(
+        createInvocation({
+          isCancelled: () => {
+            cancellationChecks += 1
+            if (cancellationChecks === 3) throw new Error('cancellation state unavailable')
+            return false
+          },
+          execute
+        })
+      )
+    ).rejects.toMatchObject({ reason: 'policy_error' })
+
+    expect(cancellationChecks).toBe(3)
+    expect(execute).not.toHaveBeenCalled()
+    expect(auditEntries).toContainEqual(
+      expect.objectContaining({
+        outcome: 'blocked',
+        denialReason: 'policy_error'
+      })
+    )
+  })
+
   it('denies actions missing a manifest', async () => {
     let executions = 0
     const { engine } = createPolicyEngine(approvingRequester)
@@ -387,10 +500,10 @@ describe('PolicyEngine', () => {
     expect(executions).toBe(0)
   })
 
-  it('lets the kill switch win when approval and engagement race', async () => {
+  it('lets Alt+M kill-switch engagement win when approval resolves at the same moment', async () => {
     const coordinator = new ApprovalCoordinator()
     const killSwitch = new KillSwitch()
-    const { engine } = createPolicyEngine(coordinator, createRegistry(), killSwitch)
+    const { engine, auditEntries } = createPolicyEngine(coordinator, createRegistry(), killSwitch)
     let executions = 0
     const execution = engine.execute(
       createInvocation({
@@ -411,6 +524,9 @@ describe('PolicyEngine', () => {
 
     await expect(execution).rejects.toMatchObject({ reason: 'kill_switch' })
     expect(executions).toBe(0)
+    expect(auditEntries).toContainEqual(
+      expect.objectContaining({ outcome: 'blocked', denialReason: 'kill_switch' })
+    )
   })
 })
 

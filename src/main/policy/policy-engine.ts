@@ -19,6 +19,7 @@ const PolicyInvocationSchema = z
     taskId: z.string().min(1).max(128),
     params: z.unknown(),
     execute: z.custom<(params: unknown) => unknown>((value) => typeof value === 'function'),
+    isCancelled: z.custom<() => boolean>((value) => typeof value === 'function').optional(),
     approvalDetails: z.string().max(100_000).optional(),
     undo: z
       .custom<(params: unknown) => void | Promise<void>>((value) => typeof value === 'function')
@@ -42,6 +43,7 @@ export interface PolicyInvocation<T = unknown> {
   taskId: string
   params: unknown
   execute: (params: unknown) => T | Promise<T>
+  isCancelled?: () => boolean
   undo?: (params: unknown) => void | Promise<void>
   approvalDetails?: string
 }
@@ -112,7 +114,11 @@ export class PolicyEngine {
       invocation = PolicyInvocationSchema.parse(input)
       execute = input.execute
       undo = input.undo
-      if (execute !== invocation.execute || undo !== invocation.undo) {
+      if (
+        execute !== invocation.execute ||
+        undo !== invocation.undo ||
+        input.isCancelled !== invocation.isCancelled
+      ) {
         throw new Error('Action callbacks changed during validation.')
       }
     } catch {
@@ -192,7 +198,9 @@ export class PolicyEngine {
       // Tier 2 is currently per-action; per-task approval can be a future setting.
       let approval: ApprovalResult
       try {
-        approval = ApprovalResultSchema.parse(await this.requestApproval(context, manifest, tier))
+        approval = ApprovalResultSchema.parse(
+          await this.requestApproval(context, manifest, tier, invocation.isCancelled)
+        )
       } catch {
         return this.deny(context, 'policy_error')
       }
@@ -201,9 +209,12 @@ export class PolicyEngine {
         await this.record(context, 'approval-denied', approval.reason)
         throw new PolicyDeniedError(approval.reason)
       }
+      await this.denyIfCancelled(context, invocation.isCancelled)
     }
 
     await this.record(context, 'started')
+    if (this.dependencies.killSwitch.isEnabled) return this.deny(context, 'kill_switch')
+    await this.denyIfCancelled(context, invocation.isCancelled)
     if (this.dependencies.killSwitch.isEnabled) return this.deny(context, 'kill_switch')
 
     try {
@@ -228,9 +239,12 @@ export class PolicyEngine {
   private async requestApproval(
     context: AuditContext,
     manifest: ToolActionManifest,
-    tier: 2 | 3
+    tier: 2 | 3,
+    isCancelled?: () => boolean
   ): Promise<ApprovalResult> {
+    if (isCancelled?.()) return { approved: false, reason: 'cancelled' }
     await this.record(context, 'approval-requested')
+    if (isCancelled?.()) return { approved: false, reason: 'cancelled' }
     if (!context.actionHash) throw new PolicyDeniedError('policy_error')
     return this.dependencies.approvals.requestApproval({
       taskId: context.taskId,
@@ -261,6 +275,16 @@ export class PolicyEngine {
       ...(actionName ? { actionName } : {}),
       ...(invocation.approvalDetails ? { approvalDetails: invocation.approvalDetails } : {})
     }
+  }
+
+  private async denyIfCancelled(context: AuditContext, isCancelled?: () => boolean): Promise<void> {
+    let cancelled: boolean
+    try {
+      cancelled = isCancelled?.() ?? false
+    } catch {
+      return this.deny(context, 'policy_error')
+    }
+    if (cancelled) return this.deny(context, 'cancelled')
   }
 
   private async deny(context: AuditContext, reason: PolicyDenialReason): Promise<never> {
