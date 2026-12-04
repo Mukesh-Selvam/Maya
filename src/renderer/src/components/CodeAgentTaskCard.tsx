@@ -12,6 +12,7 @@ interface CodeAgentTaskCardProps {
   onKillAll: () => void
   onSummarize: (taskId: string) => void
   onDeleteSavedOutput: (taskId: string) => void
+  onReviewDiff?: (taskId: string) => void
 }
 
 const OUTPUT_VIEWPORT_HEIGHT = 320
@@ -93,7 +94,8 @@ function CodeAgentTaskCard({
   onCancel,
   onKillAll,
   onSummarize,
-  onDeleteSavedOutput
+  onDeleteSavedOutput,
+  onReviewDiff
 }: CodeAgentTaskCardProps): React.JSX.Element {
   const [now, setNow] = useState(() => Date.parse(task.startedAt))
   const active = isActive(task)
@@ -193,6 +195,16 @@ function CodeAgentTaskCard({
         >
           Delete saved output
         </button>
+        {onReviewDiff && !active && (
+          <button
+            className="secondary-button"
+            type="button"
+            disabled={busy}
+            onClick={() => onReviewDiff(task.id)}
+          >
+            Review diff
+          </button>
+        )}
       </div>
     </article>
   )

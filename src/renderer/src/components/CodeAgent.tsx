@@ -9,10 +9,12 @@ import {
   type CodeAgentSummary,
   type CodeAgentTask
 } from '../../../shared/code-agent'
+import type { CodeAgentDiffReview } from '../../../shared/code-agent-diff'
 import { redactCodeAgentSecrets, sanitizeCodeAgentText } from '../../../shared/code-agent-output'
 import type { PolicyState } from '../../../shared/policy'
 import ApprovalCard from './ApprovalCard'
 import CodeAgentTaskCard from './CodeAgentTaskCard'
+import CodeAgentDiffReviewCard from './CodeAgentDiffReviewCard'
 import { appendOutputRing } from './code-agent-output-ring'
 
 interface OutputRing {
@@ -41,6 +43,9 @@ function CodeAgent(): React.JSX.Element {
   const [fakeMode, setFakeMode] = useState<CodeAgentFakeMode>('injection')
   const [outputs, setOutputs] = useState<Record<string, OutputRing>>({})
   const [summaries, setSummaries] = useState<Record<string, CodeAgentSummary>>({})
+  const [diffReview, setDiffReview] = useState<CodeAgentDiffReview | null>(null)
+  const [diffReviewBusy, setDiffReviewBusy] = useState(false)
+  const [approvedDiffReviewId, setApprovedDiffReviewId] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [busyApprovalId, setBusyApprovalId] = useState<string | null>(null)
   const [error, setError] = useState('')
@@ -186,6 +191,43 @@ function CodeAgent(): React.JSX.Element {
     }
   }
 
+  const prepareDiffReview = async (taskId: string): Promise<void> => {
+    setError('')
+    setDiffReview(null)
+    setApprovedDiffReviewId(null)
+    setDiffReviewBusy(true)
+    try {
+      setDiffReview(await window.orbit.codeAgent.prepareDiffReview(taskId))
+    } catch (reviewError: unknown) {
+      setError(errorMessage(reviewError))
+    } finally {
+      setDiffReviewBusy(false)
+    }
+  }
+
+  const markDiffReviewPageViewed = useCallback(
+    async (reviewId: string, pageIndex: number): Promise<void> => {
+      await window.orbit.codeAgent.markDiffReviewPageViewed(reviewId, pageIndex)
+    },
+    []
+  )
+
+  const approveDiffReview = useCallback(
+    async (reviewId: string, diffHash: string): Promise<void> => {
+      setDiffReviewBusy(true)
+      setError('')
+      try {
+        await window.orbit.codeAgent.approveDiffReview(reviewId, diffHash)
+        setApprovedDiffReviewId(reviewId)
+      } catch (approvalRequestError: unknown) {
+        setError(errorMessage(approvalRequestError))
+      } finally {
+        setDiffReviewBusy(false)
+      }
+    },
+    []
+  )
+
   const runFakeCli = async (): Promise<void> => {
     setBusy(true)
     setError('')
@@ -240,7 +282,9 @@ function CodeAgent(): React.JSX.Element {
   )
   const taskApprovals =
     policyState?.pendingApprovals.filter(
-      (approval) => approval.actionId === 'code-agent.run-task'
+      (approval) =>
+        approval.actionId === 'code-agent.run-task' ||
+        approval.actionId === 'code-agent.review-diff'
     ) ?? []
   const tasks = state?.tasks ?? []
   const hasActiveTasks = tasks.some(
@@ -429,6 +473,15 @@ function CodeAgent(): React.JSX.Element {
           {error}
         </p>
       )}
+      {diffReview && (
+        <CodeAgentDiffReviewCard
+          review={diffReview}
+          busy={diffReviewBusy}
+          approved={approvedDiffReviewId === diffReview.reviewId}
+          onPageViewed={markDiffReviewPageViewed}
+          onApprove={approveDiffReview}
+        />
+      )}
 
       <section className="code-agent-history" aria-labelledby="code-agent-history-title">
         <div className="section-heading">
@@ -469,6 +522,7 @@ function CodeAgent(): React.JSX.Element {
                 onKillAll={() => void killAll()}
                 onSummarize={(taskId) => void summarize(taskId)}
                 onDeleteSavedOutput={(taskId) => void deleteSavedOutput(taskId)}
+                onReviewDiff={(taskId) => void prepareDiffReview(taskId)}
               />
             )
           })

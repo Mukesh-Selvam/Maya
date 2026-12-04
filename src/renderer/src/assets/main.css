@@ -553,6 +553,85 @@ input:focus-visible {
   margin-top: 14px;
 }
 
+.code-agent-diff-review {
+  display: grid;
+  gap: 12px;
+  margin-top: 18px;
+  padding: 18px;
+  border: 1px solid #695532;
+  border-radius: 9px;
+  background: #1b1b1e;
+}
+
+.code-agent-diff-review h3 {
+  margin-top: 4px;
+  color: #f0f1f7;
+  font-size: 16px;
+}
+
+.code-agent-diff-review header p:not(.eyebrow),
+.code-agent-diff-review .setting-description {
+  margin-top: 5px;
+  color: #a9abb6;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.code-agent-diff-review code {
+  overflow-wrap: anywhere;
+  font-family: 'Cascadia Code', Consolas, monospace;
+}
+
+.code-agent-diff-risks {
+  padding: 10px 12px;
+  border: 1px solid #77574b;
+  border-radius: 7px;
+  color: #efc1a8;
+  font-size: 12px;
+}
+
+.code-agent-diff-risks ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  margin: 7px 0 0;
+  padding-left: 18px;
+}
+
+.code-agent-diff-page-count {
+  color: #e6c27f;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.code-agent-diff-page {
+  max-height: 55vh;
+  overflow: auto;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid #2c2e36;
+  border-radius: 7px;
+  background: #101115;
+  color: #d3d5df;
+  font-family: 'Cascadia Code', Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.code-agent-diff-navigation {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.code-agent-review-approved {
+  color: #a8d7b1;
+  font-size: 13px;
+}
+
 @media (max-width: 720px) {
   .code-agent-task-metadata {
     grid-template-columns: repeat(2, minmax(0, 1fr));

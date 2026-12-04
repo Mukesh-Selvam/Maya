@@ -1,4 +1,5 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -14,6 +15,7 @@ import {
   CodeAgentApprovalParamsSchema,
   CodeAgentTaskService
 } from '../../src/main/tools/code-agent/task-service'
+import { CodeAgentDiffApprovalParamsSchema } from '../../src/shared/code-agent-diff'
 import { CodeAgentWorkspaceManager } from '../../src/main/tools/code-agent/workspace-manager'
 import { CODE_AGENT_NETWORK_STATUS } from '../../src/shared/code-agent'
 
@@ -26,7 +28,7 @@ afterEach(() => {
 
 describe.skipIf(!isWindows)('Code Agent task service', () => {
   it('requires Tier 3 approval and forwards only redacted output to the renderer', async () => {
-    const root = mkdtempSync(join(process.cwd(), 'orbit-code-agent-service-'))
+    const root = createTaskTestRoot('orbit-code-agent-service-')
     createdRoots.push(root)
     const sourcePath = join(root, 'source-project')
     const managedRoot = join(root, 'managed')
@@ -45,6 +47,13 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
           description: 'Run in a restricted offline workspace.',
           tier: 3,
           inputSchema: CodeAgentApprovalParamsSchema
+        },
+        {
+          id: 'review-diff',
+          name: 'Approve Code Agent diff review',
+          description: 'Review approval only.',
+          tier: 3,
+          inputSchema: CodeAgentDiffApprovalParamsSchema
         }
       ]
     })
@@ -80,8 +89,9 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
     const serviceRef: { current: CodeAgentTaskService | undefined } = { current: undefined }
     const rawOutput = 'completed api_key=raw_secret_value_1234567890\n'
     const runner = {
-      run: vi.fn(async (request: { taskId: string }) => {
+      run: vi.fn(async (request: { taskId: string; workspacePath: string }) => {
         serviceRef.current?.markIsolationVerified(request.taskId)
+        writeFileSync(join(request.workspacePath, 'result.txt'), Buffer.alloc(40 * 1024, 0x61))
         serviceRef.current?.handleOutput(request.taskId, {
           stream: 'stdout',
           data: Buffer.from(rawOutput)
@@ -165,6 +175,33 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
       expect(planner).not.toHaveBeenCalled()
       expect(chat).not.toHaveBeenCalled()
 
+      const diffReview = await service.prepareDiffReview(task.id)
+      expect(diffReview.fileCount).toBe(1)
+      expect(diffReview.pages).toHaveLength(2)
+      expect(diffReview.pages.join('')).toContain('result.txt')
+      await expect(
+        service.approveDiffReview(diffReview.reviewId, diffReview.diffHash)
+      ).rejects.toThrow(/every diff review page/i)
+      expect(() => service.markDiffReviewPageViewed(diffReview.reviewId, 1)).toThrow(
+        /displayed in order/i
+      )
+      await service.markDiffReviewPageViewed(diffReview.reviewId, 0)
+      await expect(
+        service.approveDiffReview(diffReview.reviewId, diffReview.diffHash)
+      ).rejects.toThrow(/every diff review page/i)
+      await service.markDiffReviewPageViewed(diffReview.reviewId, 1)
+      const approvalPromise = service.approveDiffReview(diffReview.reviewId, diffReview.diffHash)
+      await waitFor(() =>
+        approvals.listPending().some((request) => request.actionId === 'code-agent.review-diff')
+      )
+      const diffApproval = approvals
+        .listPending()
+        .find((request) => request.actionId === 'code-agent.review-diff')
+      expect(diffApproval?.tier).toBe(3)
+      approvals.respond(diffApproval!.id, diffApproval!.actionHash, true)
+      await approvalPromise
+      expect(existsSync(join(sourcePath, 'result.txt'))).toBe(false)
+
       const summary = await service.summarize(task.id)
       expect(summary.label).toBe('AI summary of untrusted output')
     } finally {
@@ -174,7 +211,7 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
   })
 
   it('cancels queued Code Agent approvals without creating workspaces or starting the CLI', async () => {
-    const root = mkdtempSync(join(process.cwd(), 'orbit-code-agent-cancel-'))
+    const root = createTaskTestRoot('orbit-code-agent-cancel-')
     createdRoots.push(root)
     const sourcePath = join(root, 'source-project')
     mkdirSync(sourcePath)
@@ -278,9 +315,7 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
         service
           .getState()
           .then((state) =>
-            state.tasks.some(
-              (entry) => entry.id === killSwitchTask.id && entry.status === 'killed'
-            )
+            state.tasks.some((entry) => entry.id === killSwitchTask.id && entry.status === 'killed')
           )
       )
       expect(approvals.listPending()).toHaveLength(0)
@@ -300,4 +335,8 @@ async function waitFor(check: () => boolean | Promise<boolean>): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 10))
   }
   throw new Error('Timed out waiting for the Code Agent task state.')
+}
+
+function createTaskTestRoot(prefix: string): string {
+  return mkdtempSync(join(homedir(), 'AppData', 'Local', 'Temp', prefix))
 }

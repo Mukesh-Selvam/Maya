@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { constants as fsConstants, type Stats } from 'node:fs'
 import { mkdir, lstat, open, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -150,9 +150,19 @@ export interface ExcludedWorkspaceEntry {
 export interface CodeAgentWorkspace {
   taskId: string
   path: string
+  sourcePath: string
   copiedFiles: number
   copiedBytes: number
   excluded: ExcludedWorkspaceEntry[]
+  snapshot: CodeAgentWorkspaceSnapshotEntry[]
+}
+
+export interface CodeAgentWorkspaceSnapshotEntry {
+  path: string
+  sha256: string
+  size: number
+  sourceMode: number
+  workspaceMode: number
 }
 
 export interface CodeAgentWorkspaceManagerOptions {
@@ -200,6 +210,7 @@ interface CopyState {
   copiedFiles: number
   copiedBytes: number
   excluded: ExcludedWorkspaceEntry[]
+  snapshot: CodeAgentWorkspaceSnapshotEntry[]
 }
 
 export class CodeAgentWorkspaceManager {
@@ -239,7 +250,10 @@ export class CodeAgentWorkspaceManager {
     }
     const taskPath = normalizeWindowsPath(join(this.rootPath, taskId))
     if (!isWindowsPathInside(this.rootPath, taskPath)) {
-      throw new CodeAgentWorkspaceError('workspace_invalid', 'The task path escaped the Orbit root.')
+      throw new CodeAgentWorkspaceError(
+        'workspace_invalid',
+        'The task path escaped the Orbit root.'
+      )
     }
     return taskPath
   }
@@ -312,16 +326,19 @@ export class CodeAgentWorkspaceManager {
         taskId,
         copiedFiles: 0,
         copiedBytes: 0,
-        excluded: []
+        excluded: [],
+        snapshot: []
       }
       await this.copyDirectory(canonicalSource, '', state)
       await this.assertWorkspaceWithinLimits(taskId)
       return {
         taskId,
         path: taskPath,
+        sourcePath: canonicalSource,
         copiedFiles: state.copiedFiles,
         copiedBytes: state.copiedBytes,
-        excluded: state.excluded.sort((left, right) => left.path.localeCompare(right.path))
+        excluded: state.excluded.sort((left, right) => left.path.localeCompare(right.path)),
+        snapshot: state.snapshot.sort((left, right) => left.path.localeCompare(right.path))
       }
     } catch (error) {
       this.activeTaskIds.delete(taskId)
@@ -505,6 +522,14 @@ export class CodeAgentWorkspaceManager {
       const destination = normalizedDestinationPath
       await mkdir(dirname(destination), { recursive: true })
       await writeFile(destination, content, { flag: 'wx' })
+      const workspaceMetadata = await lstat(destination)
+      state.snapshot.push({
+        path: normalizedRelativePath,
+        sha256: createHash('sha256').update(content).digest('hex'),
+        size: content.byteLength,
+        sourceMode: metadata.mode & 0o777,
+        workspaceMode: workspaceMetadata.mode & 0o777
+      })
       state.copiedFiles += 1
       state.copiedBytes += content.byteLength
       this.assertUsageWithinLimits(state.copiedFiles, state.copiedBytes)
@@ -556,7 +581,10 @@ export class CodeAgentWorkspaceManager {
     }
     const taskPath = normalizeWindowsPath(join(this.rootPath, taskId))
     if (!isWindowsPathInside(this.rootPath, taskPath)) {
-      throw new CodeAgentWorkspaceError('workspace_invalid', 'The task path escaped the Orbit root.')
+      throw new CodeAgentWorkspaceError(
+        'workspace_invalid',
+        'The task path escaped the Orbit root.'
+      )
     }
     await assertNoReparsePointComponents(taskPath)
     return taskPath

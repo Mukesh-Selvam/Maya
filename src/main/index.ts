@@ -107,6 +107,13 @@ import {
   CodeAgentTaskIdSchema,
   CodeAgentTaskSchema
 } from '../shared/code-agent'
+import {
+  CodeAgentDiffApprovalParamsSchema,
+  CodeAgentDiffApprovalRequestSchema,
+  CodeAgentDiffReviewRequestSchema,
+  CodeAgentDiffReviewSchema,
+  CodeAgentDiffPageViewedSchema
+} from '../shared/code-agent-diff'
 import { isDevFakeCliEnabled } from './tools/code-agent/dev-fake-cli'
 import { VoiceCaptureManager } from './voice/voice-capture'
 import {
@@ -156,6 +163,9 @@ const timelineUndoArgumentsSchema = z.tuple([UndoEntrySchema.pick({ id: true }).
 const codeAgentStartArgumentsSchema = z.tuple([CodeAgentStartInputSchema])
 const codeAgentTaskIdArgumentsSchema = z.tuple([CodeAgentTaskIdSchema])
 const codeAgentFakeModeArgumentsSchema = z.tuple([CodeAgentFakeModeSchema])
+const codeAgentDiffReviewArgumentsSchema = z.tuple([CodeAgentDiffReviewRequestSchema])
+const codeAgentDiffPageViewedArgumentsSchema = z.tuple([CodeAgentDiffPageViewedSchema])
+const codeAgentDiffApprovalArgumentsSchema = z.tuple([CodeAgentDiffApprovalRequestSchema])
 const voiceMutedArgumentsSchema = z.tuple([z.boolean()])
 const killSwitch = new KillSwitch()
 const approvalCoordinator = new ApprovalCoordinator(randomUUID)
@@ -247,10 +257,7 @@ const initializeCodeAgentProcessRunner = async (): Promise<void> => {
   })
   try {
     await runner.sweepOrphans()
-    const formerUserDataRoot = join(
-      app.getPath('appData'),
-      String.fromCharCode(109, 97, 121, 97)
-    )
+    const formerUserDataRoot = join(app.getPath('appData'), String.fromCharCode(109, 97, 121, 97))
     await runner.sweepLegacyOrphans(
       join(formerUserDataRoot, 'code-agent'),
       join(formerUserDataRoot, 'code-agent', 'state')
@@ -427,6 +434,14 @@ const initializePolicyEngine = (): void => {
           'Run the selected coding CLI in its isolated ORBIT workspace. Network access is disabled.',
         tier: 3,
         inputSchema: CodeAgentApprovalParamsSchema
+      },
+      {
+        id: 'review-diff',
+        name: 'Approve Code Agent diff review',
+        description:
+          'Tier 3 on-screen approval to acknowledge a reviewed diff. This phase does not copy files to the source folder.',
+        tier: 3,
+        inputSchema: CodeAgentDiffApprovalParamsSchema
       }
     ]
   })
@@ -798,6 +813,37 @@ const registerCodeAgentIpc = (): void => {
     const [input] = codeAgentTaskIdArgumentsSchema.parse(args)
     await requireCodeAgentTaskService().cancel(input.taskId)
   })
+
+  ipcMain.handle(
+    'code-agent:prepare-diff-review',
+    async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+      requireTrustedMainWindow(event)
+      const [input] = codeAgentDiffReviewArgumentsSchema.parse(args)
+      return CodeAgentDiffReviewSchema.parse(
+        await requireCodeAgentTaskService().prepareDiffReview(input.taskId)
+      )
+    }
+  )
+
+  ipcMain.handle(
+    'code-agent:mark-diff-page-viewed',
+    (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+      requireTrustedMainWindow(event)
+      const [input] = codeAgentDiffPageViewedArgumentsSchema.parse(args)
+      requireCodeAgentTaskService().markDiffReviewPageViewed(input.reviewId, input.pageIndex)
+      return z.undefined().parse(undefined)
+    }
+  )
+
+  ipcMain.handle(
+    'code-agent:approve-diff-review',
+    async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+      requireTrustedMainWindow(event)
+      const [input] = codeAgentDiffApprovalArgumentsSchema.parse(args)
+      await requireCodeAgentTaskService().approveDiffReview(input.reviewId, input.diffHash)
+      return z.undefined().parse(undefined)
+    }
+  )
 
   ipcMain.handle('code-agent:kill-all', (event: IpcMainInvokeEvent, ...args: unknown[]): void => {
     requireTrustedMainWindow(event)

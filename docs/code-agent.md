@@ -344,8 +344,8 @@ Tier 3 approval before workspace creation, cancellation before approval,
 redacted IPC output, metadata-only persistence, explicit quarantined summary,
 and the task-service boundary from router/planner/chat APIs.
 
-Not implemented in this phase: diff review, exact-diff approval, copy-out,
-one-click revert, and a production offline CLI adapter. Task output is
+Not implemented in this phase: source copy-out, one-click revert, and a
+production offline CLI adapter. Task output is
 in-memory unless the user opts in to redacted persistence. A real offline CLI
 start has therefore not been verified by this UI phase; the restricted
 launcher is separately covered by the Phase 10c fake-CLI report above.
@@ -389,3 +389,68 @@ On this Windows 11 machine, `npm run build:fake-cli`, `npm run build`,
 `npm test`, changed-file ESLint, and changed-file Prettier checks passed.
 The full suite reported 22 test files, 164 passed, and one existing intentional
 skip for live Ollama routing. The renderer was not manually exercised.
+
+## Phase 10e commit 1: diff review only
+
+The current review path compares the task workspace to the snapshot captured
+while copying it. It never invokes Git, sends diff content to an AI provider,
+or writes files to the selected source folder. The diff is serialized as
+`orbit-code-agent-diff-v1`: paths are sorted deterministically, text hashes and
+sizes normalize CRLF/CR to LF, mode bits and rename pairs are explicit, and
+binary entries are represented by raw SHA-256 hashes and sizes. The canonical
+hash is independent of page order and is bound into a single-use Tier 3 review
+approval. Approval is only an acknowledgement in this commit; it is not
+reusable to authorize future copy-out.
+
+Review rejects more than 500 changed paths, more than 2 MiB of rendered text,
+or any changed file above 5 MiB. Oversized reviews are rejected, never
+truncated or paginated as if complete. `.git` metadata, including
+`.git/hooks`, is excluded. Symlinks/junctions, hard links, non-regular files,
+case-only collisions, stale source snapshots, and ambiguous Windows paths
+fail closed. Filename characters that are non-ASCII, control, or bidi are
+shown as visible escapes; diff text escapes controls/ANSI and bidi characters
+and redacts key-shaped strings. Risk flags cover package lifecycle scripts,
+lockfiles, CI workflows, `.husky`, VS Code task/launch files, `.npmrc`,
+`.gitattributes`, `.gitmodules`, Dockerfiles, Makefiles, scripts, executables,
+mode changes, and key-shaped additions. Every review approval is Tier 3 and
+must be made through the on-screen approval card; voice approval is not
+available.
+
+The renderer shows plain-text pages in sequence and keeps the review-approval
+button disabled until each page has been rendered and acknowledged by the
+main process. This acknowledgment supports the intended UI flow but is not
+proof that a human read the page; a compromised renderer can request page
+acknowledgments. The ordinary Tier 3 approval remains a separate explicit
+on-screen action. Review snapshots and pages are in memory for the current
+app session; historical tasks from a previous launch cannot be reviewed.
+There is no AI diff summary in this commit. Any future AI summary must pass
+through `ContentQuarantine` and carry an untrusted-content label.
+
+### Commits 2–3 design: transactional copy-out and recovery
+
+Copy-out remains absent until separately approved implementation work. The
+future transaction design is:
+
+1. Recompute the canonical diff from the current source and task snapshot;
+   reject stale snapshots and bind the exact diff hash to a fresh, single-use
+   Tier 3 approval. Copy-out is never voice-approvable.
+2. Before any source write, create a write-ahead journal and preimage backups
+   in an ORBIT-controlled, ACL-restricted directory. Record hashes and
+   transaction metadata, not source contents, in audit events.
+3. Use a transaction state machine with `prepared`, `applying`, `applied`,
+   `rolled_back`, and `reverted` states. Write each file to a same-volume
+   temporary path, flush it, and atomically rename it into place. Revalidate
+   every destination component immediately before writing.
+4. On partial failure or Alt+M, stop further writes and restore the preimages;
+   record `rolled_back` only after verifying the restored hashes. On startup,
+   scan for incomplete transactions and recover them before allowing another
+   copy-out.
+5. Provide one-click revert using the retained preimages and verify the
+   restored hashes. Define and test backup retention and deletion; never
+   silently prune a backup needed by an incomplete transaction.
+
+Required follow-up tests include crashes at each journal transition, partial
+write and rename failures, Alt+M during each state, stale approval hashes,
+startup recovery, ACL failures, backup retention/deletion, and exact revert
+hashes. This design does not claim that Windows filesystem flushes protect
+against every storage-controller failure or power-loss mode.

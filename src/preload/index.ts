@@ -12,6 +12,12 @@ import {
   CodeAgentTaskSchema
 } from '../shared/code-agent'
 import {
+  CodeAgentDiffApprovalRequestSchema,
+  CodeAgentDiffPageViewedSchema,
+  CodeAgentDiffReviewRequestSchema,
+  CodeAgentDiffReviewSchema
+} from '../shared/code-agent-diff'
+import {
   AddGatewayKeySchema,
   GatewayBudgetSchema,
   GatewayChatRequestSchema,
@@ -357,6 +363,21 @@ const orbitApi: OrbitApi = {
     },
     killAll: async () => {
       const result: unknown = await ipcRenderer.invoke('code-agent:kill-all')
+      z.undefined().parse(result)
+    },
+    prepareDiffReview: async (taskId) => {
+      const input = CodeAgentDiffReviewRequestSchema.parse({ taskId })
+      const result: unknown = await ipcRenderer.invoke('code-agent:prepare-diff-review', input)
+      return CodeAgentDiffReviewSchema.parse(result)
+    },
+    markDiffReviewPageViewed: async (reviewId, pageIndex) => {
+      const input = CodeAgentDiffPageViewedSchema.parse({ reviewId, pageIndex })
+      const result: unknown = await ipcRenderer.invoke('code-agent:mark-diff-page-viewed', input)
+      z.undefined().parse(result)
+    },
+    approveDiffReview: async (reviewId, diffHash) => {
+      const input = CodeAgentDiffApprovalRequestSchema.parse({ reviewId, diffHash })
+      const result: unknown = await ipcRenderer.invoke('code-agent:approve-diff-review', input)
       z.undefined().parse(result)
     },
     summarize: async (taskId) => {

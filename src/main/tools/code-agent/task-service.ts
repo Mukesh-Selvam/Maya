@@ -16,6 +16,10 @@ import {
   type CodeAgentSummary,
   type CodeAgentTask
 } from '../../../shared/code-agent'
+import {
+  CodeAgentDiffApprovalParamsSchema,
+  type CodeAgentDiffReview
+} from '../../../shared/code-agent-diff'
 import { redactCodeAgentSecrets, TerminalOutputSanitizer } from '../../../shared/code-agent-output'
 import { ContentQuarantine } from '../../brain/content-quarantine'
 import { ApprovalCoordinator } from '../../policy/approval-coordinator'
@@ -31,6 +35,7 @@ import {
 } from './dev-fake-cli'
 import type { CodeAgentProcessEvent, CodeAgentProcessRunner } from './process-runner'
 import { CodeAgentWorkspaceManager } from './workspace-manager'
+import { createCodeAgentDiffReview, type CodeAgentDiffSnapshot } from './diff-review'
 
 const MAX_SAFE_LINE_CHARACTERS = 16_384
 const MAX_RETAINED_OUTPUT_BYTES = 512 * 1024
@@ -116,6 +121,17 @@ export interface CodeAgentTaskServiceOptions {
 export class CodeAgentTaskService {
   private readonly tasks = new Map<string, CodeAgentTask>()
   private readonly outputs = new Map<string, TaskOutputState>()
+  private readonly diffSnapshots = new Map<string, CodeAgentDiffSnapshot>()
+  private readonly diffReviews = new Map<
+    string,
+    {
+      snapshot: CodeAgentDiffSnapshot
+      review: CodeAgentDiffReview
+      viewedPages: Set<number>
+      approvalAttempted: boolean
+    }
+  >()
+  private diffApprovalInFlight = false
   private readonly adapters: readonly CodeCliAdapter[]
   private readonly now: () => Date
   private readonly detectClis: () => Promise<DetectedCodeCli[]>
@@ -237,6 +253,8 @@ export class CodeAgentTaskService {
     this.options.store.clearCodeAgentTaskHistory()
     this.tasks.clear()
     this.outputs.clear()
+    this.diffSnapshots.clear()
+    this.diffReviews.clear()
   }
 
   private startWithCli(
@@ -333,6 +351,102 @@ export class CodeAgentTaskService {
     return summarizeUntrustedCodeAgentOutput(this.options.getQuarantine(), output)
   }
 
+  async prepareDiffReview(taskId: string): Promise<CodeAgentDiffReview> {
+    const task = this.requireTask(taskId)
+    if (isActiveStatus(task.status)) {
+      throw new Error('A task diff cannot be reviewed while the CLI is active.')
+    }
+    const snapshot = this.diffSnapshots.get(taskId)
+    if (!snapshot) {
+      throw new Error(
+        'The task snapshot is unavailable; diff review requires the current app session.'
+      )
+    }
+    if (this.diffApprovalInFlight) {
+      throw new Error('A Tier 3 diff approval is already pending.')
+    }
+    const review = await createCodeAgentDiffReview(snapshot)
+    this.diffReviews.clear()
+    this.diffReviews.set(review.reviewId, {
+      snapshot,
+      review,
+      viewedPages: new Set(),
+      approvalAttempted: false
+    })
+    return review
+  }
+
+  markDiffReviewPageViewed(reviewId: string, pageIndex: number): void {
+    const session = this.requireDiffReview(reviewId)
+    if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= session.review.pages.length) {
+      throw new Error('The diff review page is invalid.')
+    }
+    const nextPage = session.viewedPages.size
+    if (pageIndex > nextPage) {
+      throw new Error('Diff review pages must be displayed in order.')
+    }
+    session.viewedPages.add(pageIndex)
+  }
+
+  async approveDiffReview(reviewId: string, diffHash: string): Promise<void> {
+    const session = this.requireDiffReview(reviewId)
+    if (session.review.diffHash !== diffHash) {
+      throw new Error('The diff hash changed; prepare a new review before requesting approval.')
+    }
+    if (session.viewedPages.size !== session.review.pages.length) {
+      throw new Error('Every diff review page must be displayed before requesting approval.')
+    }
+    if (session.review.fileCount === 0) {
+      throw new Error('There are no changes to approve.')
+    }
+    if (session.approvalAttempted) {
+      throw new Error('This diff review already used its single approval attempt.')
+    }
+    if (this.options.killSwitch.isEnabled) {
+      throw new Error('Diff review approval is blocked by the kill switch.')
+    }
+    const task = this.requireTask(session.review.taskId)
+    const refreshed = await createCodeAgentDiffReview(session.snapshot, session.review.reviewId)
+    if (
+      refreshed.diffHash !== session.review.diffHash ||
+      refreshed.snapshotHash !== session.review.snapshotHash
+    ) {
+      throw new Error('The source or task workspace changed after review; prepare a new diff.')
+    }
+    const params = CodeAgentDiffApprovalParamsSchema.parse({
+      reviewId: refreshed.reviewId,
+      taskId: refreshed.taskId,
+      diffHash: refreshed.diffHash,
+      snapshotHash: refreshed.snapshotHash,
+      targetRoot: session.snapshot.sourceRoot,
+      fileCount: refreshed.fileCount,
+      riskFlags: refreshed.riskFlags
+    })
+    session.approvalAttempted = true
+    this.diffApprovalInFlight = true
+    try {
+      await this.options.policyEngine.execute({
+        toolId: 'code-agent',
+        actionId: 'review-diff',
+        taskId: task.id,
+        params,
+        approvalDetails: JSON.stringify({
+          purpose:
+            'Tier 3 review approval only. This commit does not copy files into the source folder.',
+          targetRoot: refreshed.targetRootDisplay,
+          diffHash: refreshed.diffHash,
+          snapshotHash: refreshed.snapshotHash,
+          changedFiles: refreshed.fileCount,
+          riskFlags: refreshed.riskFlags
+        }),
+        isCancelled: () => this.options.killSwitch.isEnabled,
+        execute: () => undefined
+      })
+    } finally {
+      this.diffApprovalInFlight = false
+    }
+  }
+
   handleOutput(taskId: string, event: CodeAgentProcessEvent): void {
     const state = this.outputs.get(taskId)
     if (!state) return
@@ -350,6 +464,8 @@ export class CodeAgentTaskService {
     for (const state of this.outputs.values()) {
       if (state.timer) clearTimeout(state.timer)
     }
+    this.diffReviews.clear()
+    this.diffSnapshots.clear()
   }
 
   private async authorizeAndRun(
@@ -378,6 +494,12 @@ export class CodeAgentTaskService {
           if (workspace.path.toLowerCase() !== task.workspacePath.toLowerCase()) {
             throw new Error('The task workspace path changed after approval.')
           }
+          this.diffSnapshots.set(task.id, {
+            taskId: task.id,
+            sourceRoot: workspace.sourcePath,
+            workspacePath: workspace.path,
+            files: workspace.snapshot
+          })
           const current = this.requireTask(task.id)
           if (current.status === 'cancelling' || this.options.killSwitch.isEnabled) {
             throw new Error('Code Agent task cancelled before CLI start.')
@@ -509,6 +631,17 @@ export class CodeAgentTaskService {
     const task = this.tasks.get(taskId)
     if (!task) throw new Error('The Code Agent task is no longer available.')
     return task
+  }
+
+  private requireDiffReview(reviewId: string): {
+    snapshot: CodeAgentDiffSnapshot
+    review: CodeAgentDiffReview
+    viewedPages: Set<number>
+    approvalAttempted: boolean
+  } {
+    const session = this.diffReviews.get(reviewId)
+    if (!session) throw new Error('The diff review is no longer available.')
+    return session
   }
 }
 
