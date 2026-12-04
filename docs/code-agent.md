@@ -444,34 +444,48 @@ preimage modes). ORBIT recomputes the plan after approval, then rechecks each
 target's content hash and mode immediately before applying it. A mismatch
 rejects the transaction before writing. New or modified files are written to a
 same-directory temporary file, flushed, hash-verified, and atomically renamed.
-Deletes use a same-directory tombstone rename before removal. Destination
-components are revalidated before staging and immediately before the final
-rename/removal. Renames are represented as the corresponding deleted and added
-paths in the transaction plan.
+Approved deletions move the verified source file to the Windows Recycle Bin
+through the injected recycle operation. The preimage backup remains in the
+transaction journal for 30 days. A recycle failure aborts copy-out and rolls
+back from that backup; there is no permanent-delete fallback. If the process
+crashes after recycling but before the journal records the file as applied,
+the `applying` journal causes startup recovery to restore the preimage. Emptying
+the Recycle Bin does not remove or invalidate the journal backup. Renames are
+represented as the corresponding deleted and added paths in the transaction
+plan.
 
-The persisted states are `prepared`, `applying`, `applied`, and `rolled_back`.
+Apply and revert approval details are plain-text, one line per affected file.
+Paths longer than 1,024 characters (including their safely escaped display
+form) are rejected before approval. The details size cap is derived from 500
+maximum-length lines; the card paginates these lines and requires every page to
+be visited before approval.
+
+The persisted copy-out states are `prepared`, `applying`, `applied`, and
+`rolled_back`.
 The journal and all preimages are durable before the first source change. An
 ordinary partial failure or kill-switch cancellation stops subsequent writes
 and restores verified preimages; a simulated/process crash leaves `applying`
 for startup recovery. Startup recovery runs before the Code Agent accepts tasks.
 It restores only files still matching either the approved postimage or the
-preimage, and fails closed if it finds an unrelated external edit. Completed
-backups are retained for 30 days; retention prunes only `applied` and
-`rolled_back` transactions, never incomplete ones.
+preimage, and fails closed if it finds an unrelated external edit. Completed backups are retained for 30 days; the later revert phase expires
+backup bytes but preserves transaction metadata so the UI can report
+`expired` or `reverted`.
 
 Hash-chained audit actions record only `transactionHash`, `diffHash`, and
 `preimageSetHash`; they contain no filenames, file contents, or backup bytes.
-Commit 2 does not add the user-facing one-click revert. That remains commit 3.
 
 Focused fake-CLI coverage is in
 `tests/code-agent/copy-out-transaction.test.ts`:
 
 - `recovers the preimage after a simulated crash during apply on startup`
+- `moves an applied deletion to Recycle Bin and restores it from backup after the bin is emptied`
+- `rolls back a deletion if Recycle Bin handling fails`
+- `recovers a deleted preimage after a crash between recycling and journal recording`
 - `rolls back all preimages when file 7 of 12 fails`
 - `rolls back on cancellation between file writes`
 - `rejects a stale source edited after approval before writing any file`
 - `revalidates the destination after a junction is swapped in following validation`
-- `retains applied preimages until expiry and then deletes the backup directory`
+- `retains transaction metadata after expiring its preimage backups`
 - `applies the current-user ACL to the transaction root and each transaction folder`
 
 Tier 3 approval races, duplicate approval, and cancellation before a delayed
@@ -484,3 +498,58 @@ test covers the post-validation/pre-write window, but Node's path-based file
 APIs do not provide directory-handle-relative atomic operations here. File and
 journal flushes also cannot guarantee survival of every storage-controller or
 power-loss failure.
+
+### Phase 10e commit 3: conflict-safe user-facing revert
+
+The Code Agent screen lists applied transactions with per-file `available`,
+`conflict`, `expired`, or `reverted` states. Revert first hashes every current
+file and mode. Any mismatch returns the complete conflict list and no source
+file is changed. The single-use Tier 3 approval binds the transaction UUID to
+the hash of the complete current file set; the source is rechecked before
+staging and immediately before every replacement or Recycle Bin operation.
+
+The approval card lists every affected path and explicitly lists newly added
+files that will be moved to the Windows Recycle Bin. ORBIT uses Electron's
+`shell.trashItem`; if recycling fails, it does not fall back to permanent
+deletion. Instead it restores the applied post-copy state and reports the
+failure.
+Approval details are one compact plain-text line per file, with paths limited
+to 1,024 characters. The list is paginated and every page must be visited
+before approval.
+
+Before reverting any source file, ORBIT snapshots and verifies every
+post-copy file under the same ACL-restricted transaction directory. The
+journal records `reverting` before source changes. Cancellation, ordinary
+partial failure, or startup recovery rolls forward to the applied post-copy
+state using those snapshots; if recovery finds unrelated content, it stops
+and fails closed rather than overwriting it. Successful completion records
+`reverted`. `reverted` history metadata remains visible after backup expiry;
+applied transactions become `expired` when their 30-day preimage backups are
+removed.
+Existing version-1 copy-out journals remain readable and are upgraded to the
+version-2 journal shape when next written.
+
+Revert audit events continue to contain only `transactionHash`, `diffHash`,
+and `preimageSetHash`. The display paths are escaped text, not Markdown or
+HTML. The Tier 3 approval is on-screen only; no voice route can approve it.
+The app's path checks reduce junction/reparse-point races, but Node's
+path-based operations cannot guarantee safety against a hostile same-user
+process racing a final filesystem check. A Recycle Bin failure is fail-closed;
+no permanent-delete fallback is provided.
+
+Focused fake-CLI tests in `tests/code-agent/copy-out-transaction.test.ts`
+cover:
+
+- `reverts a clean transaction and moves newly added files to the Recycle Bin`
+- `reports all source conflicts and changes nothing before revert`
+- `rejects a stale hash-bound revert before changing any source file`
+- `refuses revert after the preimage backup retention period expires`
+- `rejects a second revert after the transaction was reverted`
+- `rolls forward to the applied state when Alt+M cancels during revert`
+- `rolls forward an interrupted revert during startup recovery`
+
+The task-service test verifies that the approval is Tier 3, hash-bound, and
+lists new files for recycling; it also checks that a pending revert cannot be
+duplicated and that the kill switch cancels an outstanding approval. The
+renderer component test checks all four states and plain-text filename
+rendering.
