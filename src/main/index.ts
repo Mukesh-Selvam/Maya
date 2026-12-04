@@ -50,6 +50,7 @@ import {
   ConversationListQuerySchema,
   ConversationMessageSchema,
   ConversationMessagesQuerySchema,
+  ConversationRenameSchema,
   ConversationSearchSchema,
   ConversationStreamEventSchema,
   ConversationSummarySchema,
@@ -182,6 +183,7 @@ const gatewayBudgetArgumentsSchema = z.tuple([GatewayBudgetSchema])
 const gatewayChatArgumentsSchema = z.tuple([GatewayChatRequestSchema])
 const conversationListArgumentsSchema = z.tuple([ConversationListQuerySchema])
 const conversationSearchArgumentsSchema = z.tuple([ConversationSearchSchema])
+const conversationRenameArgumentsSchema = z.tuple([ConversationRenameSchema])
 const conversationMessagesArgumentsSchema = z.tuple([ConversationMessagesQuerySchema])
 const conversationIdArgumentsSchema = z.tuple([ConversationIdSchema])
 const conversationChatArgumentsSchema = z.tuple([ConversationChatRequestSchema])
@@ -1126,6 +1128,14 @@ const registerConversationIpc = (): void => {
     requireTrustedMainWindow(event)
     noArgumentsSchema.parse(args)
     return ConversationSummarySchema.parse(requireStore().createConversation(randomUUID()))
+  })
+
+  ipcMain.handle('conversations:rename', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [input] = conversationRenameArgumentsSchema.parse(args)
+    return ConversationSummarySchema.parse(
+      requireStore().renameConversation(input.conversationId, input.title)
+    )
   })
 
   ipcMain.handle('conversations:load-messages', (event: IpcMainInvokeEvent, ...args: unknown[]) => {

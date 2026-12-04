@@ -42,6 +42,7 @@ import {
   ConversationListQuerySchema,
   ConversationMessageSchema,
   ConversationMessagesQuerySchema,
+  ConversationRenameSchema,
   ConversationSearchSchema,
   ConversationStreamEventSchema,
   ConversationSummarySchema
@@ -257,6 +258,11 @@ const orbitApi: OrbitApi = {
     },
     create: async () => {
       const result: unknown = await ipcRenderer.invoke('conversations:create')
+      return ConversationSummarySchema.parse(result)
+    },
+    rename: async (conversationId, title) => {
+      const input = ConversationRenameSchema.parse({ conversationId, title })
+      const result: unknown = await ipcRenderer.invoke('conversations:rename', input)
       return ConversationSummarySchema.parse(result)
     },
     loadMessages: async (conversationId, beforeMessageId, limit) => {

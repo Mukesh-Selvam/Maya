@@ -1,0 +1,885 @@
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
+import type { ClipboardEvent, FormEvent, KeyboardEvent } from 'react'
+import { CONVERSATION_LIMITS } from '../../../shared/conversation'
+import type { ConversationMessage, ConversationSummary } from '../../../shared/conversation'
+import type { GatewayModel } from '../../../shared/gateway'
+import type { ApprovalRequest, PolicyState } from '../../../shared/policy'
+import ApprovalCard from './ApprovalCard'
+
+const MESSAGE_COLLAPSE_THRESHOLD = 2_000
+const COUNTER_WARNING_THRESHOLD = 5_000
+const ASSISTANT_ROLE = 'assistant'
+
+interface ChatViewProps {
+  isActive: boolean
+  conversationId: string | null
+  conversation: ConversationSummary | null
+  onConversationSelect: (conversation: ConversationSummary | null) => void
+  onConversationListChanged: () => void
+  onScreenChange: (screen: 'brain') => void
+}
+
+interface ActiveRequest {
+  requestId: string
+  messageId: string
+  conversationId: string
+  provider: GatewayModel['provider']
+  providerName: string
+  terminal: boolean
+}
+
+function providerLabel(model: GatewayModel): string {
+  return model.provider === 'ollama' ? 'local Ollama' : 'Google Gemini'
+}
+
+function normalizeTextForDisplay(value: string): string {
+  return value.replace(
+    /[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g,
+    (character) => `\\u${(character.codePointAt(0) ?? 0).toString(16).padStart(4, '0')}`
+  )
+}
+
+function safeTextPrefix(value: string, maximum: number): string {
+  const prefix = value.slice(0, maximum)
+  return /[\uD800-\uDBFF]$/.test(prefix) ? prefix.slice(0, -1) : prefix
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : 'The request could not be completed.'
+}
+
+function ConversationMessageView({
+  message,
+  onCopy
+}: {
+  message: ConversationMessage
+  onCopy: (message: ConversationMessage) => void
+}): React.JSX.Element {
+  const [expanded, setExpanded] = useState(false)
+  const isLong = message.content.length > MESSAGE_COLLAPSE_THRESHOLD
+  const content =
+    isLong && !expanded
+      ? `${message.content.slice(0, MESSAGE_COLLAPSE_THRESHOLD)}\n...`
+      : message.content
+  const completionLabel =
+    message.completion === 'stopped'
+      ? 'Stopped'
+      : message.completion === 'incomplete'
+        ? 'Incomplete'
+        : null
+
+  return (
+    <article className={`chat-message-card ${message.role}`} data-testid="chat-message">
+      <header className="chat-message-heading">
+        <span>{message.role === 'user' ? 'You' : 'ORBIT'}</span>
+        <div className="chat-message-actions">
+          {completionLabel && <span className="chat-completion-label">{completionLabel}</span>}
+          <button
+            type="button"
+            className="chat-copy-button"
+            aria-label={`Copy message from ${message.role === 'user' ? 'you' : 'ORBIT'}`}
+            onClick={() => onCopy(message)}
+          >
+            Copy
+          </button>
+        </div>
+      </header>
+      <p
+        className="chat-message-content"
+        {...(message.role === ASSISTANT_ROLE && message.completion === 'complete'
+          ? { 'aria-live': 'polite' as const }
+          : {})}
+      >
+        {normalizeTextForDisplay(content)}
+      </p>
+      {isLong && (
+        <button
+          type="button"
+          className="chat-expand-button"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((current) => !current)}
+        >
+          {expanded ? 'Show less' : 'Show full message'}
+        </button>
+      )}
+    </article>
+  )
+}
+
+const MemoizedConversationMessage = memo(ConversationMessageView)
+
+function ChatView({
+  isActive,
+  conversationId,
+  conversation,
+  onConversationSelect,
+  onConversationListChanged,
+  onScreenChange
+}: ChatViewProps): React.JSX.Element {
+  const [messages, setMessages] = useState<ConversationMessage[]>([])
+  const [draft, setDraft] = useState('')
+  const [models, setModels] = useState<GatewayModel[]>([])
+  const [isLoadingModels, setIsLoadingModels] = useState(true)
+  const [selectedModelId, setSelectedModelId] = useState('')
+  const [selectedKeyId, setSelectedKeyId] = useState('')
+  const [keys, setKeys] = useState<Array<{ id: string; label: string; maskedKey: string }>>([])
+  const [policyState, setPolicyState] = useState<PolicyState | null>(null)
+  const [isLoadingMessages, setIsLoadingMessages] = useState(() => Boolean(conversationId))
+  const [hasEarlierMessages, setHasEarlierMessages] = useState(false)
+  const [isLoadingEarlier, setIsLoadingEarlier] = useState(false)
+  const [isSending, setIsSending] = useState(false)
+  const [isStopping, setIsStopping] = useState(false)
+  const [isRenaming, setIsRenaming] = useState(false)
+  const [titleDraft, setTitleDraft] = useState('')
+  const [titleOverride, setTitleOverride] = useState('')
+  const [busyAction, setBusyAction] = useState('')
+  const [busyApprovalId, setBusyApprovalId] = useState<string | null>(null)
+  const [archivedConversationId, setArchivedConversationId] = useState<string | null>(null)
+  const [error, setError] = useState('')
+  const [copyError, setCopyError] = useState('')
+  const [modelError, setModelError] = useState('')
+  const [approvalError, setApprovalError] = useState('')
+  const [lastSentProvider, setLastSentProvider] = useState('')
+  const composerRef = useRef<HTMLTextAreaElement>(null)
+  const activeRequestRef = useRef<ActiveRequest | null>(null)
+  const conversationIdRef = useRef(conversationId)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+  useEffect(() => {
+    conversationIdRef.current = conversationId
+  }, [conversationId])
+
+  const selectedModel = models.find(({ id }) => id === selectedModelId) ?? null
+  const title = titleOverride || conversation?.title || 'Conversation'
+  const remainingCharacters = CONVERSATION_LIMITS.composerChars - draft.length
+  const matchingKeys =
+    selectedModel?.provider === 'gemini'
+      ? keys.filter(({ id }) => selectedModel.keyIds.includes(id))
+      : []
+  const selectedKey = matchingKeys.find(({ id }) => id === selectedKeyId) ?? matchingKeys[0] ?? null
+  const pendingApprovals =
+    policyState?.pendingApprovals.filter(({ actionId }) =>
+      ['gemini-chat', 'delete', 'clear'].includes(actionId)
+    ) ?? []
+
+  useEffect(() => {
+    if (!isActive) return
+    let isMounted = true
+    window.orbit.gateway
+      .getModels()
+      .then((availableModels) => {
+        if (!isMounted) return
+        setModels(availableModels)
+        setSelectedModelId((current) => {
+          if (current && availableModels.some(({ id }) => id === current)) return current
+          return (
+            availableModels.find(({ localOnly }) => localOnly)?.id ?? availableModels[0]?.id ?? ''
+          )
+        })
+      })
+      .catch((modelLoadError: unknown) => {
+        if (isMounted) setModelError(errorMessage(modelLoadError))
+      })
+      .finally(() => {
+        if (isMounted) setIsLoadingModels(false)
+      })
+    window.orbit.gateway
+      .getDashboard()
+      .then((dashboard) => {
+        if (!isMounted) return
+        setKeys(
+          dashboard.keys
+            .filter((key) => key.status === 'enabled' && key.health === 'healthy')
+            .map(({ id, label, maskedKey }) => ({ id, label, maskedKey }))
+        )
+      })
+      .catch((dashboardError: unknown) => {
+        if (isMounted) setModelError(errorMessage(dashboardError))
+      })
+    return () => {
+      isMounted = false
+    }
+  }, [isActive])
+
+  useEffect(() => {
+    let isMounted = true
+    let receivedUpdate = false
+    const unsubscribe = window.orbit.policy.onStateChanged((state) => {
+      receivedUpdate = true
+      if (isMounted) setPolicyState(state)
+    })
+    window.orbit.policy
+      .getState()
+      .then((state) => {
+        if (isMounted && !receivedUpdate) setPolicyState(state)
+      })
+      .catch((policyLoadError: unknown) => {
+        if (isMounted) setApprovalError(errorMessage(policyLoadError))
+      })
+    return () => {
+      isMounted = false
+      unsubscribe()
+    }
+  }, [])
+
+  useEffect(() => {
+    let isMounted = true
+    if (!conversationId) return
+    window.orbit.conversations
+      .loadMessages(conversationId, undefined, CONVERSATION_LIMITS.defaultPageSize)
+      .then((loadedMessages) => {
+        if (!isMounted || conversationIdRef.current !== conversationId) return
+        setMessages(loadedMessages)
+        setHasEarlierMessages(loadedMessages.length === CONVERSATION_LIMITS.defaultPageSize)
+      })
+      .catch((loadError: unknown) => {
+        if (isMounted && conversationIdRef.current === conversationId) {
+          setError(errorMessage(loadError))
+        }
+      })
+      .finally(() => {
+        if (isMounted && conversationIdRef.current === conversationId) {
+          setIsLoadingMessages(false)
+        }
+      })
+    return () => {
+      isMounted = false
+      const activeRequest = activeRequestRef.current
+      if (activeRequest?.conversationId === conversationId) {
+        activeRequestRef.current = null
+        void window.orbit.chat.cancel(activeRequest.requestId).catch((cancelError: unknown) => {
+          if (mountedRef.current) {
+            setError(errorMessage(cancelError))
+          } else {
+            console.error('Chat cancellation failed after conversation change.', cancelError)
+          }
+        })
+      }
+    }
+  }, [conversationId])
+
+  useEffect(() => {
+    const composer = composerRef.current
+    if (!composer) return
+    composer.style.height = 'auto'
+    composer.style.height = `${Math.min(composer.scrollHeight, 240)}px`
+  }, [draft])
+
+  const refreshSelectedConversation = useCallback(async (): Promise<void> => {
+    if (!conversationId) return
+    const conversations = await window.orbit.conversations.list(true)
+    const updated = conversations.find(({ id }) => id === conversationId)
+    if (updated) onConversationSelect(updated)
+    onConversationListChanged()
+  }, [conversationId, onConversationListChanged, onConversationSelect])
+
+  const copyMessage = useCallback(async (message: ConversationMessage): Promise<void> => {
+    setCopyError('')
+    try {
+      await navigator.clipboard.writeText(message.content)
+    } catch (copyFailure: unknown) {
+      setCopyError(errorMessage(copyFailure))
+    }
+  }, [])
+
+  const loadEarlierMessages = async (): Promise<void> => {
+    if (!conversationId || isLoadingEarlier || messages.length === 0) return
+    setIsLoadingEarlier(true)
+    setError('')
+    try {
+      const earlier = await window.orbit.conversations.loadMessages(
+        conversationId,
+        messages[0]?.id,
+        CONVERSATION_LIMITS.maxPageSize
+      )
+      if (conversationIdRef.current !== conversationId) return
+      setMessages((current) => [...earlier, ...current])
+      setHasEarlierMessages(earlier.length === CONVERSATION_LIMITS.maxPageSize)
+    } catch (loadError: unknown) {
+      setError(errorMessage(loadError))
+    } finally {
+      setIsLoadingEarlier(false)
+    }
+  }
+
+  const handleStreamEvent = (
+    activeRequest: ActiveRequest,
+    event: Parameters<Parameters<typeof window.orbit.chat.sendMessage>[1]>[0]
+  ): void => {
+    if (
+      event.requestId !== activeRequest.requestId ||
+      conversationIdRef.current !== activeRequest.conversationId
+    ) {
+      return
+    }
+    if (event.type === 'delta') {
+      setMessages((current) =>
+        current.map((message) =>
+          message.id === activeRequest.messageId
+            ? { ...message, content: message.content + event.text }
+            : message
+        )
+      )
+    } else if (event.type === 'reset') {
+      setMessages((current) =>
+        current.map((message) =>
+          message.id === activeRequest.messageId ? { ...message, content: '' } : message
+        )
+      )
+    } else if (event.type === 'done') {
+      activeRequest.terminal = true
+      setLastSentProvider(activeRequest.providerName)
+      setMessages((current) =>
+        current.map((message) =>
+          message.id === activeRequest.messageId ? { ...message, completion: 'complete' } : message
+        )
+      )
+    } else if (event.type === 'stopped') {
+      activeRequest.terminal = true
+      setMessages((current) =>
+        current.map((message) =>
+          message.id === activeRequest.messageId ? { ...message, completion: 'stopped' } : message
+        )
+      )
+    } else if (event.type === 'error') {
+      activeRequest.terminal = true
+      setError(`${event.message} (${event.code})`)
+      setMessages((current) =>
+        current.map((message) =>
+          message.id === activeRequest.messageId
+            ? { ...message, completion: 'incomplete' }
+            : message
+        )
+      )
+    }
+  }
+
+  const sendMessage = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
+    event.preventDefault()
+    const userMessage = draft.trim()
+    if (!conversationId || !userMessage || !selectedModel || isSending) return
+    if (selectedModel.provider === 'gemini' && !selectedKey) {
+      setError('Select a configured Gemini key in Gateway before sending.')
+      return
+    }
+
+    const activeRequest: ActiveRequest = {
+      requestId: crypto.randomUUID(),
+      messageId: crypto.randomUUID(),
+      conversationId,
+      provider: selectedModel.provider,
+      providerName: providerLabel(selectedModel),
+      terminal: false
+    }
+    const taskId = crypto.randomUUID()
+    activeRequestRef.current = activeRequest
+    setDraft('')
+    setError('')
+    setCopyError('')
+    setIsSending(true)
+    setLastSentProvider('')
+    setMessages((current) => [
+      ...current,
+      {
+        id: crypto.randomUUID(),
+        conversationId,
+        role: 'user',
+        content: userMessage,
+        source: 'typed',
+        completion: 'complete',
+        createdAt: new Date().toISOString()
+      },
+      {
+        id: activeRequest.messageId,
+        conversationId,
+        role: 'assistant',
+        content: '',
+        source: 'typed',
+        completion: 'streaming',
+        createdAt: new Date().toISOString()
+      }
+    ])
+
+    try {
+      const base = {
+        conversationId,
+        requestId: activeRequest.requestId,
+        taskId,
+        userMessage
+      }
+      if (selectedModel.provider === 'gemini' && selectedKey) {
+        await window.orbit.chat.sendMessage(
+          { ...base, provider: 'gemini', keyId: selectedKey.id },
+          (streamEvent) => handleStreamEvent(activeRequest, streamEvent)
+        )
+      } else {
+        await window.orbit.chat.sendMessage({ ...base, provider: 'ollama' }, (streamEvent) =>
+          handleStreamEvent(activeRequest, streamEvent)
+        )
+      }
+      await refreshSelectedConversation()
+    } catch (sendError: unknown) {
+      setError(errorMessage(sendError))
+      if (!activeRequest.terminal && conversationIdRef.current === conversationId) {
+        setMessages((current) =>
+          current.map((message) =>
+            message.id === activeRequest.messageId
+              ? { ...message, completion: 'incomplete' }
+              : message
+          )
+        )
+      }
+    } finally {
+      if (activeRequestRef.current === activeRequest) activeRequestRef.current = null
+      if (mountedRef.current && conversationIdRef.current === conversationId) {
+        setIsSending(false)
+        setIsStopping(false)
+        composerRef.current?.focus()
+      }
+      onConversationListChanged()
+    }
+  }
+
+  const stopMessage = async (): Promise<void> => {
+    const activeRequest = activeRequestRef.current
+    if (!activeRequest || isStopping) return
+    setIsStopping(true)
+    setError('')
+    try {
+      const cancelled = await window.orbit.chat.cancel(activeRequest.requestId)
+      if (!cancelled) setIsStopping(false)
+    } catch (cancelError: unknown) {
+      setError(errorMessage(cancelError))
+      setIsStopping(false)
+    }
+  }
+
+  const loadConversationListAndSelectFirst = async (): Promise<void> => {
+    const available = await window.orbit.conversations.list()
+    onConversationSelect(available[0] ?? null)
+    onConversationListChanged()
+  }
+
+  const renameConversation = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
+    event.preventDefault()
+    if (!conversationId || !titleDraft.trim() || busyAction) return
+    setBusyAction('rename')
+    setError('')
+    try {
+      const updated = await window.orbit.conversations.rename(conversationId, titleDraft)
+      setTitleOverride(updated.title)
+      onConversationSelect(updated)
+      onConversationListChanged()
+      setIsRenaming(false)
+    } catch (renameError: unknown) {
+      setError(errorMessage(renameError))
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const archiveConversation = async (): Promise<void> => {
+    if (!conversationId || busyAction) return
+    setBusyAction('archive')
+    setError('')
+    try {
+      await window.orbit.conversations.archive(conversationId)
+      setArchivedConversationId(conversationId)
+      await loadConversationListAndSelectFirst()
+    } catch (archiveError: unknown) {
+      setError(errorMessage(archiveError))
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const undoArchive = async (): Promise<void> => {
+    if (!archivedConversationId || busyAction) return
+    setBusyAction('restore')
+    setError('')
+    try {
+      await window.orbit.conversations.restore(archivedConversationId)
+      const conversations = await window.orbit.conversations.list(true)
+      const restored = conversations.find(({ id }) => id === archivedConversationId) ?? null
+      setArchivedConversationId(null)
+      onConversationSelect(restored)
+      onConversationListChanged()
+    } catch (restoreError: unknown) {
+      setError(errorMessage(restoreError))
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const deleteConversation = async (): Promise<void> => {
+    if (!conversationId || busyAction) return
+    if (
+      !window.confirm(`Delete “${title}” and all of its saved messages? This cannot be undone.`)
+    ) {
+      return
+    }
+    setBusyAction('delete')
+    setError('')
+    try {
+      await window.orbit.conversations.delete(conversationId)
+      await loadConversationListAndSelectFirst()
+    } catch (deleteError: unknown) {
+      setError(errorMessage(deleteError))
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const clearAllConversations = async (): Promise<void> => {
+    if (busyAction) return
+    setBusyAction('clear')
+    setError('')
+    try {
+      const allConversations = await window.orbit.conversations.list(true)
+      if (allConversations.length === 0) return
+      if (
+        !window.confirm(
+          `Delete all ${allConversations.length} conversations and their saved messages? This cannot be undone.`
+        )
+      ) {
+        return
+      }
+      await window.orbit.conversations.clearAll()
+      onConversationSelect(null)
+      onConversationListChanged()
+    } catch (clearError: unknown) {
+      setError(errorMessage(clearError))
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const chooseModel = (modelId: string): void => {
+    const next = models.find(({ id }) => id === modelId)
+    setSelectedModelId(modelId)
+    setLastSentProvider('')
+    if (next?.provider === 'gemini') setSelectedKeyId(next.keyIds[0] ?? '')
+  }
+
+  const submitWithKeyboard = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
+    if (event.key !== 'Enter' || !event.ctrlKey) return
+    event.preventDefault()
+    event.currentTarget.form?.requestSubmit()
+  }
+
+  const pasteIntoDraft = (event: ClipboardEvent<HTMLTextAreaElement>): void => {
+    event.preventDefault()
+    const textarea = event.currentTarget
+    const start = textarea.selectionStart ?? draft.length
+    const end = textarea.selectionEnd ?? start
+    const pastedText = event.clipboardData.getData('text')
+    const nextDraft = `${draft.slice(0, start)}${pastedText}${draft.slice(end)}`
+    setDraft(safeTextPrefix(nextDraft, CONVERSATION_LIMITS.composerChars))
+  }
+
+  const approvalDecision = async (request: ApprovalRequest, approved: boolean): Promise<void> => {
+    setBusyApprovalId(request.id)
+    setApprovalError('')
+    try {
+      setPolicyState(
+        await window.orbit.policy.respondToApproval(request.id, request.actionHash, approved)
+      )
+    } catch (decisionError: unknown) {
+      setApprovalError(errorMessage(decisionError))
+    } finally {
+      setBusyApprovalId(null)
+    }
+  }
+
+  return (
+    <main className="settings-page conversation-chat-page">
+      <header className="chat-page-header">
+        <div className="chat-title-area">
+          {isRenaming && conversationId ? (
+            <form className="chat-rename-form" onSubmit={(event) => void renameConversation(event)}>
+              <label htmlFor="conversation-title">Conversation name</label>
+              <input
+                id="conversation-title"
+                value={titleDraft}
+                maxLength={CONVERSATION_LIMITS.titleChars}
+                onChange={(event) => setTitleDraft(event.currentTarget.value)}
+                autoFocus
+              />
+              <button className="primary-button" type="submit" disabled={!titleDraft.trim()}>
+                Save name
+              </button>
+              <button
+                className="secondary-button"
+                type="button"
+                onClick={() => {
+                  setTitleDraft(title)
+                  setIsRenaming(false)
+                }}
+              >
+                Cancel
+              </button>
+            </form>
+          ) : (
+            <>
+              <h1>{conversationId ? title : 'Chat'}</h1>
+              <p className="setting-description">History is stored locally without encryption.</p>
+            </>
+          )}
+        </div>
+        <div className="chat-conversation-actions">
+          {conversationId && (
+            <>
+              <button
+                className="secondary-button"
+                type="button"
+                disabled={Boolean(busyAction)}
+                onClick={() => {
+                  setTitleDraft(title)
+                  setIsRenaming(true)
+                }}
+              >
+                Rename
+              </button>
+              <button
+                className="secondary-button"
+                type="button"
+                disabled={Boolean(busyAction)}
+                onClick={() => void archiveConversation()}
+              >
+                Archive
+              </button>
+              <button
+                className="danger-button"
+                type="button"
+                disabled={Boolean(busyAction)}
+                onClick={() => void deleteConversation()}
+              >
+                Delete
+              </button>
+            </>
+          )}
+          <button
+            className="secondary-button"
+            type="button"
+            disabled={Boolean(busyAction)}
+            onClick={() => void clearAllConversations()}
+          >
+            Clear all
+          </button>
+        </div>
+      </header>
+
+      {archivedConversationId && (
+        <div className="chat-undo-banner">
+          <span>Conversation archived.</span>
+          <button type="button" className="chat-expand-button" onClick={() => void undoArchive()}>
+            Undo
+          </button>
+        </div>
+      )}
+
+      {modelError && (
+        <p className="error-message" role="alert">
+          {modelError}
+        </p>
+      )}
+      {error && (
+        <p className="error-message" role="alert">
+          {error}
+        </p>
+      )}
+      {copyError && (
+        <p className="error-message" role="alert">
+          {copyError}
+        </p>
+      )}
+      {approvalError && (
+        <p className="error-message" role="alert">
+          {approvalError}
+        </p>
+      )}
+
+      {pendingApprovals.map((request) => (
+        <ApprovalCard
+          key={request.id}
+          request={request}
+          busy={busyApprovalId !== null}
+          details={request.details}
+          onDecision={(requestId, actionHash, approved) => {
+            const current = pendingApprovals.find(({ id }) => id === requestId)
+            if (current?.actionHash === actionHash) void approvalDecision(current, approved)
+          }}
+        />
+      ))}
+
+      <section className="chat-thread" aria-label="Conversation messages">
+        {isLoadingMessages ? (
+          <p className="chat-thread-empty">Loading conversation...</p>
+        ) : !conversationId ? (
+          <div className="chat-thread-empty">
+            <h2>Start a conversation</h2>
+            <p>This chat does not run tools yet. Use Brain for plans and tool actions.</p>
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => onScreenChange('brain')}
+            >
+              Open Brain
+            </button>
+          </div>
+        ) : messages.length === 0 ? (
+          <div className="chat-thread-empty">
+            <h2>Ask ORBIT a question</h2>
+            <p>This chat does not run tools yet. For plans or actions, open the Brain screen.</p>
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => onScreenChange('brain')}
+            >
+              Open Brain
+            </button>
+          </div>
+        ) : (
+          <>
+            {hasEarlierMessages && (
+              <button
+                className="chat-load-earlier"
+                type="button"
+                disabled={isLoadingEarlier}
+                onClick={() => void loadEarlierMessages()}
+              >
+                {isLoadingEarlier ? 'Loading earlier messages...' : 'Load earlier messages'}
+              </button>
+            )}
+            {messages.map((message) => (
+              <MemoizedConversationMessage
+                key={message.id}
+                message={message}
+                onCopy={copyMessage}
+              />
+            ))}
+            {isSending && <p className="chat-stream-status">Generating response...</p>}
+          </>
+        )}
+      </section>
+
+      <section className="chat-composer-section" aria-label="Message composer">
+        {isLoadingModels ? (
+          <p className="chat-model-empty">Loading configured models...</p>
+        ) : models.length === 0 ? (
+          <p className="chat-model-empty">No model connected</p>
+        ) : (
+          <>
+            <div className="chat-provider-row">
+              <label className="chat-model-picker">
+                Model
+                <select
+                  aria-label="Model"
+                  value={selectedModelId}
+                  onChange={(event) => chooseModel(event.currentTarget.value)}
+                  disabled={isSending}
+                >
+                  {models.map((model) => (
+                    <option key={model.id} value={model.id}>
+                      {normalizeTextForDisplay(model.model)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {selectedModel && (
+                <div className="chat-provider-indicator">
+                  <span>Provider: {providerLabel(selectedModel)}</span>
+                  {selectedModel.provider === 'gemini' && (
+                    <span>Approval required before sending to Google Gemini.</span>
+                  )}
+                  {selectedModel.provider === 'gemini' && matchingKeys.length > 1 && (
+                    <label className="chat-key-picker">
+                      Gemini key
+                      <select
+                        aria-label="Gemini key"
+                        value={selectedKey?.id ?? ''}
+                        onChange={(event) => setSelectedKeyId(event.currentTarget.value)}
+                      >
+                        {matchingKeys.map((key) => (
+                          <option key={key.id} value={key.id}>
+                            {key.label} · {key.maskedKey}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                </div>
+              )}
+              {lastSentProvider && (
+                <span className="chat-sent-indicator">Sent to {lastSentProvider}</span>
+              )}
+            </div>
+            <form className="chat-composer-form" onSubmit={(event) => void sendMessage(event)}>
+              <label className="chat-composer-label" htmlFor="chat-composer">
+                Message
+              </label>
+              <textarea
+                id="chat-composer"
+                ref={composerRef}
+                value={draft}
+                rows={1}
+                maxLength={CONVERSATION_LIMITS.composerChars}
+                placeholder="Write a message"
+                aria-describedby="chat-composer-hint"
+                onChange={(event) =>
+                  setDraft(
+                    safeTextPrefix(event.currentTarget.value, CONVERSATION_LIMITS.composerChars)
+                  )
+                }
+                onKeyDown={submitWithKeyboard}
+                onPaste={pasteIntoDraft}
+              />
+              <div className="chat-composer-footer">
+                <p id="chat-composer-hint" className="chat-composer-hint">
+                  {remainingCharacters <= COUNTER_WARNING_THRESHOLD
+                    ? `${draft.length.toLocaleString()} / ${CONVERSATION_LIMITS.composerChars.toLocaleString()} characters`
+                    : 'Ctrl+Enter to send'}
+                </p>
+                <div className="chat-composer-actions">
+                  {isSending ? (
+                    <button
+                      className="danger-button"
+                      type="button"
+                      disabled={isStopping}
+                      onClick={() => void stopMessage()}
+                    >
+                      {isStopping ? 'Stopping...' : 'Stop'}
+                    </button>
+                  ) : (
+                    <button
+                      className="primary-button"
+                      type="submit"
+                      disabled={
+                        !conversationId ||
+                        isLoadingMessages ||
+                        !draft.trim() ||
+                        !selectedModel ||
+                        (selectedModel.provider === 'gemini' && !selectedKey) ||
+                        busyAction !== ''
+                      }
+                    >
+                      Send
+                    </button>
+                  )}
+                </div>
+              </div>
+            </form>
+          </>
+        )}
+      </section>
+    </main>
+  )
+}
+
+export default ChatView

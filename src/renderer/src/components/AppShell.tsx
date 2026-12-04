@@ -1,19 +1,23 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import type { ConversationSummary } from '../../../shared/conversation'
 import type { PolicyState } from '../../../shared/policy'
 
 export type AppScreen =
-  'gateway' | 'brain' | 'memory' | 'tools' | 'code-agent' | 'timeline' | 'settings'
+  'chat' | 'gateway' | 'brain' | 'memory' | 'tools' | 'code-agent' | 'timeline' | 'settings'
 
 interface AppShellProps {
   activeScreen: AppScreen
   onScreenChange: (screen: AppScreen) => void
+  activeConversationId: string | null
+  onConversationSelect: (conversation: ConversationSummary | null) => void
+  conversationListRevision: number
   actions?: ReactNode
   children: ReactNode
 }
 
 const availableScreens: Array<{ id: AppScreen; label: string }> = [
+  { id: 'chat', label: 'Chat' },
   { id: 'gateway', label: 'Gateway' },
   { id: 'brain', label: 'Brain' },
   { id: 'memory', label: 'Memory' },
@@ -23,7 +27,7 @@ const availableScreens: Array<{ id: AppScreen; label: string }> = [
   { id: 'settings', label: 'Settings' }
 ]
 
-const comingSoonScreens = ['Chat', 'Home', 'Research', 'Scheduler', 'API Studio']
+const comingSoonScreens = ['Home', 'Research', 'Scheduler', 'API Studio']
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'The request could not be completed.'
@@ -32,12 +36,14 @@ function errorMessage(error: unknown): string {
 function AppShell({
   activeScreen,
   onScreenChange,
+  activeConversationId,
+  onConversationSelect,
+  conversationListRevision,
   actions,
   children
 }: AppShellProps): React.JSX.Element {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const [conversations, setConversations] = useState<ConversationSummary[]>([])
-  const [activeConversationId, setActiveConversationId] = useState<string | null>(null)
   const [searchText, setSearchText] = useState('')
   const [searchActive, setSearchActive] = useState(false)
   const [isLoadingConversations, setIsLoadingConversations] = useState(true)
@@ -46,6 +52,14 @@ function AppShell({
   const [policyState, setPolicyState] = useState<PolicyState | null>(null)
   const [policyError, setPolicyError] = useState('')
   const [isUpdatingPolicy, setIsUpdatingPolicy] = useState(false)
+  const activeConversationIdRef = useRef(activeConversationId)
+  const onConversationSelectRef = useRef(onConversationSelect)
+  const createdDuringInitialLoadRef = useRef(new Map<string, ConversationSummary>())
+
+  useEffect(() => {
+    activeConversationIdRef.current = activeConversationId
+    onConversationSelectRef.current = onConversationSelect
+  }, [activeConversationId, onConversationSelect])
 
   useEffect(() => {
     let isMounted = true
@@ -74,8 +88,19 @@ function AppShell({
       .list()
       .then((current) => {
         if (!isMounted) return
-        setConversations(current)
-        setActiveConversationId(current[0]?.id ?? null)
+        const merged = [
+          ...current,
+          ...[...createdDuringInitialLoadRef.current.values()].filter(
+            ({ id }) => !current.some((conversation) => conversation.id === id)
+          )
+        ]
+          .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
+          .slice(0, 500)
+        createdDuringInitialLoadRef.current.clear()
+        setConversations(merged)
+        if (!merged.some(({ id }) => id === activeConversationIdRef.current)) {
+          onConversationSelectRef.current(merged[0] ?? null)
+        }
       })
       .catch((error: unknown) => {
         if (isMounted) setConversationError(errorMessage(error))
@@ -86,7 +111,7 @@ function AppShell({
     return () => {
       isMounted = false
     }
-  }, [])
+  }, [conversationListRevision])
 
   const createConversation = async (): Promise<void> => {
     if (isCreatingConversation) return
@@ -94,9 +119,11 @@ function AppShell({
     setConversationError('')
     try {
       const created = await window.orbit.conversations.create()
+      createdDuringInitialLoadRef.current.set(created.id, created)
       setSearchText('')
       setSearchActive(false)
-      setActiveConversationId(created.id)
+      onConversationSelect(created)
+      onScreenChange('chat')
       setConversations((current) =>
         [created, ...current.filter(({ id }) => id !== created.id)].slice(0, 500)
       )
@@ -118,9 +145,9 @@ function AppShell({
         : await window.orbit.conversations.list()
       setConversations(results)
       setSearchActive(Boolean(query))
-      setActiveConversationId((current) =>
-        current && results.some(({ id }) => id === current) ? current : (results[0]?.id ?? null)
-      )
+      if (!results.some(({ id }) => id === activeConversationId)) {
+        onConversationSelect(results[0] ?? null)
+      }
     } catch (error: unknown) {
       setConversationError(errorMessage(error))
     } finally {
@@ -256,7 +283,10 @@ function AppShell({
                       aria-current={activeConversationId === conversation.id ? 'true' : undefined}
                       aria-label={`${conversation.title}. ${conversation.preview || 'No messages yet'}`}
                       title={sidebarCollapsed ? conversation.title : undefined}
-                      onClick={() => setActiveConversationId(conversation.id)}
+                      onClick={() => {
+                        onConversationSelect(conversation)
+                        onScreenChange('chat')
+                      }}
                     >
                       <span className="conversation-row-title">{conversation.title}</span>
                       <span className="conversation-row-preview">

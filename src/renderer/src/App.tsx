@@ -8,7 +8,9 @@ import Brain from './components/Brain'
 import Memory from './components/Memory'
 import CodeAgent from './components/CodeAgent'
 import AppShell, { type AppScreen } from './components/AppShell'
+import ChatView from './components/ChatView'
 import type { VoiceState } from '../../shared/voice'
+import type { ConversationSummary } from '../../shared/conversation'
 
 function VoiceControl(): React.JSX.Element {
   const [state, setState] = useState<VoiceState | null>(null)
@@ -75,10 +77,32 @@ function LiveCaption(): React.JSX.Element {
 }
 
 function App(): React.JSX.Element {
-  const [page, setPage] = useState<AppScreen>('gateway')
+  const [page, setPage] = useState<AppScreen>('chat')
+  const [conversationListRevision, setConversationListRevision] = useState(0)
+  const [activeConversation, setActiveConversation] = useState<ConversationSummary | null>(null)
+  const activeConversationId = activeConversation?.id ?? null
+
   return (
-    <AppShell activeScreen={page} onScreenChange={setPage} actions={<VoiceControl />}>
+    <AppShell
+      activeScreen={page}
+      onScreenChange={setPage}
+      activeConversationId={activeConversationId}
+      onConversationSelect={setActiveConversation}
+      conversationListRevision={conversationListRevision}
+      actions={<VoiceControl />}
+    >
       <LiveCaption />
+      <div hidden={page !== 'chat'}>
+        <ChatView
+          key={activeConversationId ?? 'new-chat'}
+          isActive={page === 'chat'}
+          conversationId={activeConversationId}
+          conversation={activeConversation}
+          onConversationSelect={setActiveConversation}
+          onConversationListChanged={() => setConversationListRevision((revision) => revision + 1)}
+          onScreenChange={setPage}
+        />
+      </div>
       <div hidden={page !== 'brain'}>
         <Brain />
       </div>

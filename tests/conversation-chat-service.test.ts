@@ -21,7 +21,8 @@ import { GatewayModelSchema, type GatewayStreamEvent } from '../src/shared/gatew
 import {
   CONVERSATION_LIMITS,
   ConversationChatRequestSchema,
-  ConversationSummarySchema
+  ConversationSummarySchema,
+  type ConversationStreamEvent
 } from '../src/shared/conversation'
 
 describe('ConversationChatService', () => {
@@ -173,6 +174,47 @@ describe('ConversationChatService', () => {
       content: 'Partial answer',
       completion: 'stopped'
     })
+  })
+
+  it('keeps a completed response when Stop arrives just after request completion', async () => {
+    const conversation = store.createConversation(randomUUID())
+    const requestId = randomUUID()
+    const taskId = randomUUID()
+    const ownerId = 12
+    const registry = new GatewayRequestRegistry()
+    const active = registry.register({
+      requestId,
+      taskId,
+      ownerId,
+      conversationId: conversation.id
+    })
+    const chat = new ConversationChatService(store, gateway, randomUUID)
+    const events: ConversationStreamEvent[] = []
+    let cancellationResult = true
+
+    await chat.sendMessage(
+      {
+        conversationId: conversation.id,
+        requestId,
+        taskId,
+        provider: 'ollama',
+        userMessage: 'Finish before Stop'
+      },
+      'typed',
+      active.controller,
+      () => {
+        const result = registry.finish(requestId, ownerId)
+        cancellationResult = registry.cancel(requestId, ownerId).cancelled
+        return result
+      },
+      (event) => events.push(event)
+    )
+
+    expect(cancellationResult).toBe(false)
+    expect(events.at(-1)).toMatchObject({ requestId, type: 'done' })
+    expect(
+      store.listConversationMessages(conversation.id).find(({ role }) => role === 'assistant')
+    ).toMatchObject({ content: 'Local answer', completion: 'complete' })
   })
 
   it('caps oversized Unicode responses without splitting a surrogate pair', async () => {

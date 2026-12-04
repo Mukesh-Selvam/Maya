@@ -62,6 +62,12 @@ export const ConversationSearchSchema = z
   .strict()
 
 export const ConversationIdSchema = z.object({ conversationId: z.string().uuid() }).strict()
+export const ConversationRenameSchema = z
+  .object({
+    conversationId: z.string().uuid(),
+    title: z.string().trim().min(1).max(CONVERSATION_LIMITS.titleChars)
+  })
+  .strict()
 export const ConversationClearParamsSchema = z
   .object({
     conversationIds: z.array(z.string().uuid()).max(CONVERSATION_LIMITS.maxConversations)
@@ -112,6 +118,7 @@ export interface ConversationApi {
   list(includeArchived?: boolean): Promise<ConversationSummary[]>
   search(query: string): Promise<ConversationSummary[]>
   create(): Promise<ConversationSummary>
+  rename(conversationId: string, title: string): Promise<ConversationSummary>
   loadMessages(
     conversationId: string,
     beforeMessageId?: string,

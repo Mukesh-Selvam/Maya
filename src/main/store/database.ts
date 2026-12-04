@@ -913,6 +913,22 @@ export class LocalStore {
     return summary
   }
 
+  renameConversation(conversationId: string, title: string): ConversationSummary {
+    const id = z.string().uuid().parse(conversationId)
+    const safeTitle = this.normalizeConversationTitle(title)
+    const result = this.database
+      .prepare(
+        `UPDATE conversations SET title = ?, updated_at = ?
+         WHERE id = ? AND archived_at IS NULL`
+      )
+      .run(safeTitle, new Date().toISOString(), id)
+    if (result.changes === 0) throw new Error('The active conversation was not found.')
+    appendAuditEntry(this.database, 'conversation.renamed', { conversationId: id })
+    const summary = this.getConversation(id)
+    if (!summary) throw new Error('The renamed conversation could not be loaded.')
+    return summary
+  }
+
   getConversation(conversationId: string): ConversationSummary | undefined {
     const id = z.string().uuid().parse(conversationId)
     const row = this.database

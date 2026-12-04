@@ -1,14 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
-import type { GatewayDashboard, GatewayKey, GatewayStreamEvent } from '../../../shared/gateway'
-import type { PolicyState } from '../../../shared/policy'
-import ApprovalCard from './ApprovalCard'
-
-interface ChatMessage {
-  id: string
-  role: 'user' | 'assistant'
-  text: string
-}
+import type { GatewayDashboard, GatewayKey } from '../../../shared/gateway'
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'An unexpected error occurred.'
@@ -29,7 +21,6 @@ function formatStatus(value: string): string {
 
 function Gateway(): React.JSX.Element {
   const [dashboard, setDashboard] = useState<GatewayDashboard | null>(null)
-  const [policyState, setPolicyState] = useState<PolicyState | null>(null)
   const [label, setLabel] = useState('')
   const [newSecret, setNewSecret] = useState('')
   const [keyError, setKeyError] = useState('')
@@ -38,15 +29,6 @@ function Gateway(): React.JSX.Element {
   const [budgetInputs, setBudgetInputs] = useState<Record<string, string>>({})
   const [rotationKeyId, setRotationKeyId] = useState<string | null>(null)
   const [rotationSecret, setRotationSecret] = useState('')
-  const [provider, setProvider] = useState<'gemini' | 'ollama'>('ollama')
-  const [selectedKeyId, setSelectedKeyId] = useState('')
-  const [prompt, setPrompt] = useState('')
-  const [messages, setMessages] = useState<ChatMessage[]>([])
-  const [isChatting, setIsChatting] = useState(false)
-  const [activeTaskId, setActiveTaskId] = useState<string | null>(null)
-  const [activePrompt, setActivePrompt] = useState('')
-  const [busyApprovalId, setBusyApprovalId] = useState<string | null>(null)
-  const [approvalError, setApprovalError] = useState('')
 
   const applyDashboard = useCallback((data: GatewayDashboard): void => {
     setDashboard(data)
@@ -58,12 +40,6 @@ function Gateway(): React.JSX.Element {
         }
       }
       return next
-    })
-    setSelectedKeyId((current) => {
-      if (data.keys.some((key) => key.id === current && key.status === 'enabled')) {
-        return current
-      }
-      return data.keys.find((key) => key.status === 'enabled' && key.health === 'healthy')?.id ?? ''
     })
   }, [])
 
@@ -93,27 +69,6 @@ function Gateway(): React.JSX.Element {
       unsubscribe()
     }
   }, [applyDashboard, refreshDashboard])
-
-  useEffect(() => {
-    let isMounted = true
-    let receivedUpdate = false
-    const unsubscribe = window.orbit.policy.onStateChanged((state) => {
-      receivedUpdate = true
-      if (isMounted) setPolicyState(state)
-    })
-    window.orbit.policy
-      .getState()
-      .then((state) => {
-        if (isMounted && !receivedUpdate) setPolicyState(state)
-      })
-      .catch((stateError: unknown) => {
-        if (isMounted) setApprovalError(errorMessage(stateError))
-      })
-    return () => {
-      isMounted = false
-      unsubscribe()
-    }
-  }, [])
 
   const updateKey = async (id: string, operation: () => Promise<GatewayKey>): Promise<void> => {
     setBusyAction(id)
@@ -177,94 +132,6 @@ function Gateway(): React.JSX.Element {
     }
   }
 
-  const handleStreamEvent = (requestId: string, event: GatewayStreamEvent): void => {
-    if (event.requestId !== requestId) return
-    if (event.type === 'delta') {
-      setMessages((current) =>
-        current.map((message, index) =>
-          index === current.length - 1 && message.role === 'assistant'
-            ? { ...message, text: message.text + event.text }
-            : message
-        )
-      )
-    } else if (event.type === 'reset') {
-      setMessages((current) =>
-        current.map((message, index) =>
-          index === current.length - 1 && message.role === 'assistant'
-            ? { ...message, text: '' }
-            : message
-        )
-      )
-    } else if (event.type === 'error') {
-      setError(`${event.message} (${event.code})`)
-    }
-  }
-
-  const sendChat = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
-    event.preventDefault()
-    const cleanPrompt = prompt.trim()
-    if (!cleanPrompt || isChatting) return
-
-    const requestId = crypto.randomUUID()
-    const taskId = crypto.randomUUID()
-    setPrompt('')
-    setError('')
-    setIsChatting(true)
-    setActiveTaskId(taskId)
-    setActivePrompt(cleanPrompt)
-    setMessages((current) => [
-      ...current,
-      { id: crypto.randomUUID(), role: 'user', text: cleanPrompt },
-      { id: requestId, role: 'assistant', text: '' }
-    ])
-    try {
-      const base = {
-        requestId,
-        taskId,
-        prompt: cleanPrompt
-      }
-      if (provider === 'gemini') {
-        if (!selectedKeyId) throw new Error('Select an enabled, validated Gemini key first.')
-        await window.orbit.gateway.streamChat(
-          { ...base, provider, keyId: selectedKeyId },
-          (streamEvent) => handleStreamEvent(requestId, streamEvent)
-        )
-      } else {
-        await window.orbit.gateway.streamChat({ ...base, provider }, (streamEvent) =>
-          handleStreamEvent(requestId, streamEvent)
-        )
-      }
-    } catch (chatError: unknown) {
-      setError(errorMessage(chatError))
-    } finally {
-      setIsChatting(false)
-      setActiveTaskId(null)
-      setActivePrompt('')
-      await refreshDashboard()
-    }
-  }
-
-  const respondToApproval = async (
-    requestId: string,
-    actionHash: string,
-    approved: boolean
-  ): Promise<void> => {
-    setBusyApprovalId(requestId)
-    setApprovalError('')
-    try {
-      setPolicyState(await window.orbit.policy.respondToApproval(requestId, actionHash, approved))
-    } catch (responseError: unknown) {
-      setApprovalError(errorMessage(responseError))
-    } finally {
-      setBusyApprovalId(null)
-    }
-  }
-
-  const cloudApprovals =
-    policyState?.pendingApprovals.filter(
-      (request) => request.actionId === 'gateway.gemini-chat' && request.taskId === activeTaskId
-    ) ?? []
-
   return (
     <main className="settings-page gateway-page">
       <header className="page-header">
@@ -275,115 +142,11 @@ function Gateway(): React.JSX.Element {
           request.
         </p>
       </header>
-
-      <section className="settings-section" aria-labelledby="chat-heading">
-        <div className="section-heading">
-          <div>
-            <p className="eyebrow">CHAT</p>
-            <h2 id="chat-heading">Test a provider</h2>
-          </div>
-          <span className={`health-pill ${dashboard?.ollamaHealth ?? 'unknown'}`}>
-            Ollama {dashboard?.ollamaHealth ?? 'checking'}
-          </span>
-        </div>
-        <div
-          className="chat-messages"
-          aria-live={messages.length > 0 && !isChatting ? 'polite' : 'off'}
-        >
-          {messages.length === 0 ? (
-            <p className="setting-description">
-              Chat is for conversation only. Use Brain for plans and tasks. Inline plan, approval,
-              and task cards are planned for a later milestone.
-            </p>
-          ) : (
-            messages.map((message) => (
-              <article className={`chat-message ${message.role}`} key={message.id}>
-                <span>{message.role === 'user' ? 'You' : 'ORBIT'}</span>
-                <p>{message.text || (isChatting && message.role === 'assistant' ? '…' : '')}</p>
-              </article>
-            ))
-          )}
-        </div>
-        {cloudApprovals.map((request) => (
-          <ApprovalCard
-            key={request.id}
-            request={request}
-            busy={busyApprovalId === request.id}
-            details={request.details ?? activePrompt}
-            onDecision={(requestId, actionHash, approved) => {
-              void respondToApproval(requestId, actionHash, approved)
-            }}
-          />
-        ))}
-        <form className="chat-form" onSubmit={(event) => void sendChat(event)}>
-          <div className="chat-controls">
-            <label>
-              Provider
-              <select
-                value={provider}
-                onChange={(event) => setProvider(event.currentTarget.value as 'gemini' | 'ollama')}
-              >
-                <option value="gemini">Google Gemini · approval required</option>
-                <option value="ollama">Ollama · local</option>
-              </select>
-            </label>
-            {provider === 'gemini' && (
-              <label>
-                Gemini key
-                <select
-                  value={selectedKeyId}
-                  onChange={(event) => setSelectedKeyId(event.currentTarget.value)}
-                  disabled={
-                    !dashboard?.keys.some(
-                      (key) => key.status === 'enabled' && key.health === 'healthy'
-                    )
-                  }
-                >
-                  <option value="">Select a ready key</option>
-                  {dashboard?.keys
-                    .filter((key) => key.status === 'enabled' && key.health === 'healthy')
-                    .map((key) => (
-                      <option key={key.id} value={key.id}>
-                        {key.label} · {key.maskedKey}
-                      </option>
-                    ))}
-                </select>
-              </label>
-            )}
-          </div>
-          <label className="chat-prompt">
-            Message
-            <textarea
-              value={prompt}
-              onChange={(event) => setPrompt(event.currentTarget.value)}
-              placeholder="Ask a question…"
-              rows={3}
-              maxLength={100_000}
-              disabled={isChatting}
-            />
-          </label>
-          <div className="chat-submit-row">
-            <p className="setting-description">
-              {provider === 'gemini'
-                ? 'Your prompt is sent to Google only after you approve it on screen.'
-                : 'Your prompt stays on this device and is sent to local Ollama.'}
-            </p>
-            <button
-              className="primary-button"
-              type="submit"
-              disabled={!prompt.trim() || isChatting}
-            >
-              {isChatting ? 'Waiting…' : 'Send'}
-            </button>
-          </div>
-        </form>
+      {error && (
         <p className="error-message" role="alert">
           {error}
         </p>
-        <p className="error-message" role="alert">
-          {approvalError}
-        </p>
-      </section>
+      )}
 
       <section className="settings-section" aria-labelledby="keys-heading">
         <div className="section-heading">

@@ -137,6 +137,19 @@ describe('LocalStore', () => {
     store.close()
   })
 
+  it('renames conversations while keeping the audit entry free of title text', () => {
+    const store = new LocalStore(databasePath)
+    store.initializeSettings({ startWithWindows: false })
+    const created = store.createConversation(randomUUID())
+    const updated = store.renameConversation(created.id, '  A private title  ')
+
+    expect(updated.title).toBe('A private title')
+    const auditText = JSON.stringify(store.listAuditEntries())
+    expect(auditText).toContain(created.id)
+    expect(auditText).not.toContain('A private title')
+    store.close()
+  })
+
   it('limits conversation fields and message pages', () => {
     const store = new LocalStore(databasePath)
     store.initializeSettings({ startWithWindows: false })

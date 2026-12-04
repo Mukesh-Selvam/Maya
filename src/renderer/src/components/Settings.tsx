@@ -267,6 +267,10 @@ function Settings(): React.JSX.Element {
           </div>
         </div>
         <p className="setting-description">One Core. Infinite Intelligence.</p>
+        <p className="setting-description" data-testid="chat-history-storage-note">
+          Chat history is stored locally on this device and is not encrypted. Voice transcripts are
+          saved only when “Remember voice chat in memory” is enabled.
+        </p>
       </section>
 
       <section className="settings-section" aria-labelledby="voice-heading">
@@ -452,15 +456,13 @@ function Settings(): React.JSX.Element {
         >
           {isDemoRunning ? 'Waiting for approval…' : 'Request fake “delete files” action'}
         </button>
-        {policyState?.pendingApprovals.some(
-          (request) => request.actionId === 'gateway.gemini-chat'
-        ) && (
+        {policyState?.pendingApprovals.some((request) => request.actionId === 'gemini-chat') && (
           <p className="setting-description policy-status">
-            A provider approval is waiting. Open Gateway to review the exact prompt before deciding.
+            A provider approval is waiting. Open Chat to review the exact prompt before deciding.
           </p>
         )}
         {policyState?.pendingApprovals
-          .filter((request) => request.actionId !== 'gateway.gemini-chat')
+          .filter((request) => request.actionId !== 'gemini-chat')
           .map((request) => (
             <ApprovalCard
               key={request.id}

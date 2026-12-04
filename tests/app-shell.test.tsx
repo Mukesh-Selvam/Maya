@@ -46,6 +46,7 @@ function renderShell({
     killSwitchEnabled: enabled
   }))
   const onScreenChange = vi.fn()
+  const onConversationSelect = vi.fn()
 
   Object.defineProperty(window, 'orbit', {
     configurable: true,
@@ -60,7 +61,13 @@ function renderShell({
   })
 
   render(
-    <AppShell activeScreen="gateway" onScreenChange={onScreenChange}>
+    <AppShell
+      activeScreen="gateway"
+      onScreenChange={onScreenChange}
+      activeConversationId={conversations[0]?.id ?? null}
+      onConversationSelect={onConversationSelect}
+      conversationListRevision={0}
+    >
       <main>Current screen</main>
     </AppShell>
   )
@@ -203,11 +210,18 @@ describe('ORBIT application shell', () => {
       }
     })
     const { rerender } = render(
-      <AppShell activeScreen="gateway" onScreenChange={onScreenChange}>
+      <AppShell
+        activeScreen="gateway"
+        onScreenChange={onScreenChange}
+        activeConversationId={null}
+        onConversationSelect={vi.fn()}
+        conversationListRevision={0}
+      >
         <main>Active view</main>
       </AppShell>
     )
     const screens: AppScreen[] = [
+      'chat',
       'gateway',
       'brain',
       'memory',
@@ -218,7 +232,13 @@ describe('ORBIT application shell', () => {
     ]
     for (const activeScreen of screens) {
       rerender(
-        <AppShell activeScreen={activeScreen} onScreenChange={onScreenChange}>
+        <AppShell
+          activeScreen={activeScreen}
+          onScreenChange={onScreenChange}
+          activeConversationId={null}
+          onConversationSelect={vi.fn()}
+          conversationListRevision={0}
+        >
           <main>{activeScreen} view</main>
         </AppShell>
       )
