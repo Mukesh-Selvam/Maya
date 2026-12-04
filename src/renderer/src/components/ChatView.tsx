@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import type { ClipboardEvent, FormEvent, KeyboardEvent } from 'react'
 import { CONVERSATION_LIMITS } from '../../../shared/conversation'
 import type { ConversationMessage, ConversationSummary } from '../../../shared/conversation'
-import type { GatewayModel } from '../../../shared/gateway'
+import type { GatewayModel, OpenAICompatibleEndpointView } from '../../../shared/gateway'
 import type { ApprovalRequest, PolicyState } from '../../../shared/policy'
 import ApprovalCard from './ApprovalCard'
 
@@ -29,7 +29,9 @@ interface ActiveRequest {
 }
 
 function providerLabel(model: GatewayModel): string {
-  return model.provider === 'ollama' ? 'local Ollama' : 'Google Gemini'
+  if (model.provider === 'ollama') return 'local Ollama'
+  if (model.provider === 'gemini') return 'Google Gemini'
+  return 'OpenAI-compatible provider'
 }
 
 function normalizeTextForDisplay(value: string): string {
@@ -44,8 +46,25 @@ function safeTextPrefix(value: string, maximum: number): string {
   return /[\uD800-\uDBFF]$/.test(prefix) ? prefix.slice(0, -1) : prefix
 }
 
+function normalizeProviderText(value: string, maximum: number): string {
+  const escaped = Array.from(safeTextPrefix(value, maximum), (character) => {
+    const codePoint = character.codePointAt(0) ?? 0
+    if (
+      codePoint <= 0x1f ||
+      (codePoint >= 0x7f && codePoint <= 0x9f) ||
+      /[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/.test(character)
+    ) {
+      return `\\u${codePoint.toString(16).padStart(4, '0')}`
+    }
+    return character
+  }).join('')
+  return safeTextPrefix(escaped, maximum)
+}
+
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : 'The request could not be completed.'
+  return error instanceof Error
+    ? normalizeProviderText(error.message, 256)
+    : 'The request could not be completed.'
 }
 
 function ConversationMessageView({
@@ -119,10 +138,21 @@ function ChatView({
   const [messages, setMessages] = useState<ConversationMessage[]>([])
   const [draft, setDraft] = useState('')
   const [models, setModels] = useState<GatewayModel[]>([])
+  const [compatibleEndpoint, setCompatibleEndpoint] = useState<OpenAICompatibleEndpointView | null>(
+    null
+  )
   const [isLoadingModels, setIsLoadingModels] = useState(true)
   const [selectedModelId, setSelectedModelId] = useState('')
   const [selectedKeyId, setSelectedKeyId] = useState('')
-  const [keys, setKeys] = useState<Array<{ id: string; label: string; maskedKey: string }>>([])
+  const [keys, setKeys] = useState<
+    Array<{
+      id: string
+      label: string
+      maskedKey: string
+      provider: 'gemini' | 'openai-compatible'
+      origin: string | null | undefined
+    }>
+  >([])
   const [policyState, setPolicyState] = useState<PolicyState | null>(null)
   const [isLoadingMessages, setIsLoadingMessages] = useState(() => Boolean(conversationId))
   const [hasEarlierMessages, setHasEarlierMessages] = useState(false)
@@ -158,14 +188,19 @@ function ChatView({
   const selectedModel = models.find(({ id }) => id === selectedModelId) ?? null
   const title = titleOverride || conversation?.title || 'Conversation'
   const remainingCharacters = CONVERSATION_LIMITS.composerChars - draft.length
-  const matchingKeys =
-    selectedModel?.provider === 'gemini'
-      ? keys.filter(({ id }) => selectedModel.keyIds.includes(id))
-      : []
+  const matchingKeys = selectedModel
+    ? keys.filter(
+        (key) =>
+          key.provider === selectedModel.provider &&
+          selectedModel.keyIds.includes(key.id) &&
+          (selectedModel.provider !== 'openai-compatible' ||
+            key.origin === compatibleEndpoint?.origin)
+      )
+    : []
   const selectedKey = matchingKeys.find(({ id }) => id === selectedKeyId) ?? matchingKeys[0] ?? null
   const pendingApprovals =
     policyState?.pendingApprovals.filter(({ actionId }) =>
-      ['gemini-chat', 'delete', 'clear'].includes(actionId)
+      ['gemini-chat', 'openai-compatible-chat', 'delete', 'clear'].includes(actionId)
     ) ?? []
 
   useEffect(() => {
@@ -190,13 +225,27 @@ function ChatView({
         if (isMounted) setIsLoadingModels(false)
       })
     window.orbit.gateway
+      .getCompatibleEndpoint()
+      .then((endpoint) => {
+        if (isMounted) setCompatibleEndpoint(endpoint)
+      })
+      .catch((endpointError: unknown) => {
+        if (isMounted) setModelError(errorMessage(endpointError))
+      })
+    window.orbit.gateway
       .getDashboard()
       .then((dashboard) => {
         if (!isMounted) return
         setKeys(
           dashboard.keys
             .filter((key) => key.status === 'enabled' && key.health === 'healthy')
-            .map(({ id, label, maskedKey }) => ({ id, label, maskedKey }))
+            .map(({ id, label, maskedKey, provider, origin }) => ({
+              id,
+              label: safeTextPrefix(label, 64),
+              maskedKey,
+              provider,
+              origin
+            }))
         )
       })
       .catch((dashboardError: unknown) => {
@@ -349,7 +398,7 @@ function ChatView({
       )
     } else if (event.type === 'error') {
       activeRequest.terminal = true
-      setError(`${event.message} (${event.code})`)
+      setError(`${normalizeProviderText(event.message, 256)} (${event.code})`)
       setMessages((current) =>
         current.map((message) =>
           message.id === activeRequest.messageId
@@ -364,17 +413,25 @@ function ChatView({
     event.preventDefault()
     const userMessage = draft.trim()
     if (!conversationId || !userMessage || !selectedModel || isSending) return
-    if (selectedModel.provider === 'gemini' && !selectedKey) {
-      setError('Select a configured Gemini key in Gateway before sending.')
+    if (selectedModel.provider !== 'ollama' && !selectedKey) {
+      setError(
+        selectedModel.provider === 'gemini'
+          ? 'Select a configured Gemini key in Gateway before sending.'
+          : 'Select a configured compatible-provider key in Gateway before sending.'
+      )
       return
     }
 
+    const compatibleDestination =
+      selectedModel.provider === 'openai-compatible' && compatibleEndpoint
+        ? ` at ${normalizeProviderText(compatibleEndpoint.host, 255)} (model ${normalizeProviderText(selectedModel.model, 128)})`
+        : ''
     const activeRequest: ActiveRequest = {
       requestId: crypto.randomUUID(),
       messageId: crypto.randomUUID(),
       conversationId,
       provider: selectedModel.provider,
-      providerName: providerLabel(selectedModel),
+      providerName: `${providerLabel(selectedModel)}${compatibleDestination}`,
       terminal: false
     }
     const taskId = crypto.randomUUID()
@@ -416,6 +473,16 @@ function ChatView({
       if (selectedModel.provider === 'gemini' && selectedKey) {
         await window.orbit.chat.sendMessage(
           { ...base, provider: 'gemini', keyId: selectedKey.id },
+          (streamEvent) => handleStreamEvent(activeRequest, streamEvent)
+        )
+      } else if (selectedModel.provider === 'openai-compatible' && selectedKey) {
+        await window.orbit.chat.sendMessage(
+          {
+            ...base,
+            provider: 'openai-compatible',
+            keyId: selectedKey.id,
+            modelId: selectedModel.model
+          },
           (streamEvent) => handleStreamEvent(activeRequest, streamEvent)
         )
       } else {
@@ -564,7 +631,9 @@ function ChatView({
     const next = models.find(({ id }) => id === modelId)
     setSelectedModelId(modelId)
     setLastSentProvider('')
-    if (next?.provider === 'gemini') setSelectedKeyId(next.keyIds[0] ?? '')
+    if (next?.provider === 'gemini' || next?.provider === 'openai-compatible') {
+      setSelectedKeyId(next.keyIds[0] ?? '')
+    }
   }
 
   const submitWithKeyboard = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
@@ -787,7 +856,7 @@ function ChatView({
                 >
                   {models.map((model) => (
                     <option key={model.id} value={model.id}>
-                      {normalizeTextForDisplay(model.model)}
+                      {normalizeProviderText(model.model, 128)}
                     </option>
                   ))}
                 </select>
@@ -797,6 +866,21 @@ function ChatView({
                   <span>Provider: {providerLabel(selectedModel)}</span>
                   {selectedModel.provider === 'gemini' && (
                     <span>Approval required before sending to Google Gemini.</span>
+                  )}
+                  {selectedModel.provider === 'openai-compatible' && (
+                    <>
+                      <span>
+                        Host:{' '}
+                        {compatibleEndpoint
+                          ? normalizeProviderText(compatibleEndpoint.host, 255)
+                          : 'Loading endpoint'}
+                      </span>
+                      <span>Model ID: {normalizeProviderText(selectedModel.model, 128)}</span>
+                      <span>
+                        Approval required. The exact conversation text and destination appear on the
+                        approval card.
+                      </span>
+                    </>
                   )}
                   {selectedModel.provider === 'gemini' && matchingKeys.length > 1 && (
                     <label className="chat-key-picker">
@@ -809,6 +893,22 @@ function ChatView({
                         {matchingKeys.map((key) => (
                           <option key={key.id} value={key.id}>
                             {key.label} · {key.maskedKey}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  {selectedModel.provider === 'openai-compatible' && matchingKeys.length > 1 && (
+                    <label className="chat-key-picker">
+                      Compatible-provider key
+                      <select
+                        aria-label="Compatible-provider key"
+                        value={selectedKey?.id ?? ''}
+                        onChange={(event) => setSelectedKeyId(event.currentTarget.value)}
+                      >
+                        {matchingKeys.map((key) => (
+                          <option key={key.id} value={key.id}>
+                            {normalizeProviderText(key.label, 64)} · {key.maskedKey}
                           </option>
                         ))}
                       </select>
@@ -865,7 +965,7 @@ function ChatView({
                         isLoadingMessages ||
                         !draft.trim() ||
                         !selectedModel ||
-                        (selectedModel.provider === 'gemini' && !selectedKey) ||
+                        (selectedModel.provider !== 'ollama' && !selectedKey) ||
                         busyAction !== ''
                       }
                     >

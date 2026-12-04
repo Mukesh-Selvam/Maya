@@ -736,6 +736,122 @@ input:focus-visible {
   margin-top: 12px;
 }
 
+.compatible-terms-note {
+  margin-top: 18px;
+  padding: 12px 14px;
+  border-left: 3px solid var(--orbit-sand);
+  background: var(--orbit-sand-soft);
+  color: var(--orbit-text);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.compatible-endpoint-form {
+  display: grid;
+  gap: 16px;
+  margin-top: 20px;
+}
+
+.compatible-endpoint-form > label,
+.compatible-price-fields label,
+.compatible-connection > label {
+  display: grid;
+  gap: 7px;
+  color: var(--orbit-text-muted);
+  font-size: 12px;
+}
+
+.compatible-endpoint-form input:not([type='radio']):not([type='checkbox']),
+.compatible-connection select {
+  width: 100%;
+  min-height: 38px;
+  padding: 0 10px;
+  border: 1px solid var(--orbit-border);
+  border-radius: 7px;
+  background: var(--orbit-surface);
+  color: var(--orbit-text);
+  font-size: 13px;
+}
+
+.compatible-host-preview {
+  color: var(--orbit-text-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.compatible-host-preview strong {
+  color: var(--orbit-text);
+  font-weight: 600;
+}
+
+.compatible-origin-confirmation,
+.compatible-pricing > label {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  color: var(--orbit-text);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.compatible-origin-confirmation input,
+.compatible-pricing input[type='radio'] {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  accent-color: var(--orbit-sage);
+}
+
+.compatible-pricing {
+  display: grid;
+  gap: 13px;
+  margin: 0;
+  padding: 14px;
+  border: 1px solid var(--orbit-border);
+  border-radius: 8px;
+}
+
+.compatible-pricing legend {
+  padding: 0 6px;
+  color: var(--orbit-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.compatible-price-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.compatible-pricing .setting-description {
+  margin: 0;
+}
+
+.compatible-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 9px;
+}
+
+.compatible-subheading {
+  margin-top: 28px;
+  color: var(--orbit-text);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.compatible-connection {
+  display: grid;
+  gap: 11px;
+  margin-top: 24px;
+  padding-top: 18px;
+  border-top: 1px solid var(--orbit-border);
+}
+
+.compatible-connection .compatible-subheading {
+  margin-top: 0;
+}
+
 .key-list {
   display: grid;
   gap: 12px;
@@ -901,6 +1017,15 @@ input:focus-visible {
 .request-table td:nth-child(4),
 .request-table td:nth-child(5) {
   font-variant-numeric: tabular-nums;
+}
+
+.request-estimate {
+  display: inline-block;
+  margin-left: 6px;
+  color: var(--orbit-sand);
+  font-size: 10px;
+  font-weight: 650;
+  text-transform: uppercase;
 }
 
 .approval-details {
@@ -2047,6 +2172,7 @@ textarea:focus-visible {
   }
 
   .key-entry-form,
+  .compatible-price-fields,
   .cost-groups {
     grid-template-columns: 1fr;
   }

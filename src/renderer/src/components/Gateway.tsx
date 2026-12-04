@@ -1,9 +1,49 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
-import type { GatewayDashboard, GatewayKey } from '../../../shared/gateway'
+import type {
+  GatewayDashboard,
+  GatewayKey,
+  OpenAICompatibleEndpointView
+} from '../../../shared/gateway'
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : 'An unexpected error occurred.'
+  const message = error instanceof Error ? error.message : 'An unexpected error occurred.'
+  return safeProviderText(message, 256)
+}
+
+function safeProviderText(value: string, maximum: number): string {
+  const normalized = Array.from(value, (character) => {
+    const codePoint = character.codePointAt(0) ?? 0
+    if (
+      codePoint <= 0x1f ||
+      (codePoint >= 0x7f && codePoint <= 0x9f) ||
+      /[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/.test(character)
+    ) {
+      return `\\u${codePoint.toString(16).padStart(4, '0')}`
+    }
+    return character
+  }).join('')
+  const prefix = normalized.slice(0, maximum)
+  return /[\uD800-\uDBFF]$/.test(prefix) ? prefix.slice(0, -1) : prefix
+}
+
+function endpointDetails(value: string): { origin: string; host: string } | null {
+  try {
+    const url = new URL(value)
+    return { origin: url.origin, host: url.hostname }
+  } catch {
+    return null
+  }
+}
+
+function dollarsToNanoUsd(value: string): number | null {
+  const match = /^(\d{1,4})(?:\.(\d{1,9}))?$/.exec(value.trim())
+  if (!match) return null
+  const whole = BigInt(match[1] ?? '0')
+  const fraction = BigInt((match[2] ?? '').padEnd(9, '0') || '0')
+  const nanoUsd = whole * 1_000_000_000n + fraction
+  if (nanoUsd <= 0n || nanoUsd > 1_000_000_000_000n) return null
+  return Number(nanoUsd)
 }
 
 function formatDollars(nanoUsd: number, precision = 2): string {
@@ -29,6 +69,24 @@ function Gateway(): React.JSX.Element {
   const [budgetInputs, setBudgetInputs] = useState<Record<string, string>>({})
   const [rotationKeyId, setRotationKeyId] = useState<string | null>(null)
   const [rotationSecret, setRotationSecret] = useState('')
+  const [compatibleEndpoint, setCompatibleEndpoint] = useState<OpenAICompatibleEndpointView | null>(
+    null
+  )
+  const [compatibleEndpointUrl, setCompatibleEndpointUrl] = useState('')
+  const [compatibleModelId, setCompatibleModelId] = useState('')
+  const [compatiblePriceMode, setCompatiblePriceMode] = useState<'rates' | 'free'>('rates')
+  const [compatibleInputPrice, setCompatibleInputPrice] = useState('')
+  const [compatibleOutputPrice, setCompatibleOutputPrice] = useState('')
+  const [privateAddressConfirmation, setPrivateAddressConfirmation] = useState('')
+  const [originChangeConfirmed, setOriginChangeConfirmed] = useState(false)
+  const [compatibleError, setCompatibleError] = useState('')
+  const [compatibleNotice, setCompatibleNotice] = useState('')
+  const [compatibleKeyLabel, setCompatibleKeyLabel] = useState('')
+  const [compatibleSecret, setCompatibleSecret] = useState('')
+  const [compatibleKeyError, setCompatibleKeyError] = useState('')
+  const [compatibleTestKeyId, setCompatibleTestKeyId] = useState('')
+  const [compatibleModelChoices, setCompatibleModelChoices] = useState<string[]>([])
+  const [compatibleTestResult, setCompatibleTestResult] = useState('')
 
   const applyDashboard = useCallback((data: GatewayDashboard): void => {
     setDashboard(data)
@@ -61,6 +119,35 @@ function Gateway(): React.JSX.Element {
       .catch((loadError: unknown) => {
         if (isMounted) setError(errorMessage(loadError))
       })
+    window.orbit.gateway
+      .getCompatibleEndpoint()
+      .then((endpoint) => {
+        if (!isMounted) return
+        setCompatibleEndpoint(endpoint)
+        if (!endpoint) return
+        setCompatibleEndpointUrl(endpoint.endpointUrl)
+        setCompatibleModelId(endpoint.modelId)
+        if (endpoint.freeNotBilled) {
+          setCompatiblePriceMode('free')
+          setCompatibleInputPrice('')
+          setCompatibleOutputPrice('')
+        } else {
+          setCompatiblePriceMode('rates')
+          setCompatibleInputPrice(
+            endpoint.inputPriceNanoUsdPerMillion === null
+              ? ''
+              : String(endpoint.inputPriceNanoUsdPerMillion / 1_000_000_000)
+          )
+          setCompatibleOutputPrice(
+            endpoint.outputPriceNanoUsdPerMillion === null
+              ? ''
+              : String(endpoint.outputPriceNanoUsdPerMillion / 1_000_000_000)
+          )
+        }
+      })
+      .catch((loadError: unknown) => {
+        if (isMounted) setCompatibleError(errorMessage(loadError))
+      })
     const unsubscribe = window.orbit.gateway.onRequestLogged(() => {
       void refreshDashboard()
     })
@@ -70,15 +157,21 @@ function Gateway(): React.JSX.Element {
     }
   }, [applyDashboard, refreshDashboard])
 
-  const updateKey = async (id: string, operation: () => Promise<GatewayKey>): Promise<void> => {
+  const updateKey = async (
+    id: string,
+    operation: () => Promise<GatewayKey>,
+    provider: GatewayKey['provider'] = 'gemini'
+  ): Promise<void> => {
     setBusyAction(id)
-    setKeyError('')
+    if (provider === 'gemini') setKeyError('')
+    else setCompatibleKeyError('')
     setError('')
     try {
       await operation()
       await refreshDashboard()
     } catch (operationError: unknown) {
-      setKeyError(errorMessage(operationError))
+      if (provider === 'gemini') setKeyError(errorMessage(operationError))
+      else setCompatibleKeyError(errorMessage(operationError))
       await refreshDashboard()
     } finally {
       setBusyAction('')
@@ -104,29 +197,155 @@ function Gateway(): React.JSX.Element {
   const saveBudget = async (key: GatewayKey): Promise<void> => {
     const dollars = Number(budgetInputs[key.id])
     if (!Number.isFinite(dollars) || dollars < 0 || dollars > 10_000) {
-      setKeyError('Enter a monthly budget from $0 to $10,000.')
+      if (key.provider === 'gemini') setKeyError('Enter a monthly budget from $0 to $10,000.')
+      else setCompatibleKeyError('Enter a monthly budget from $0 to $10,000.')
       return
     }
-    await updateKey(key.id, () =>
-      window.orbit.gateway.setMonthlyBudget(key.id, Math.round(dollars * 1_000_000_000))
+    await updateKey(
+      key.id,
+      () => window.orbit.gateway.setMonthlyBudget(key.id, Math.round(dollars * 1_000_000_000)),
+      key.provider
     )
   }
 
-  const rotateKey = async (keyId: string): Promise<void> => {
-    await updateKey(keyId, () => window.orbit.gateway.rotateKey(keyId, rotationSecret))
+  const rotateKey = async (
+    keyId: string,
+    provider: GatewayKey['provider'] = 'gemini'
+  ): Promise<void> => {
+    await updateKey(keyId, () => window.orbit.gateway.rotateKey(keyId, rotationSecret), provider)
     setRotationSecret('')
     setRotationKeyId(null)
   }
 
   const revokeKey = async (key: GatewayKey): Promise<void> => {
-    if (!window.confirm(`Remove the local Gemini key “${key.label}”?`)) return
+    const providerName = key.provider === 'gemini' ? 'Gemini' : 'compatible-provider'
+    if (!window.confirm(`Remove the local ${providerName} key "${key.label}"?`)) return
     setBusyAction(key.id)
-    setKeyError('')
+    if (key.provider === 'gemini') setKeyError('')
+    else setCompatibleKeyError('')
     try {
       await window.orbit.gateway.revokeKey(key.id)
       await refreshDashboard()
     } catch (revokeError: unknown) {
-      setKeyError(errorMessage(revokeError))
+      if (key.provider === 'gemini') setKeyError(errorMessage(revokeError))
+      else setCompatibleKeyError(errorMessage(revokeError))
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const compatibleKeys = dashboard?.keys.filter((key) => key.provider === 'openai-compatible') ?? []
+  const currentOriginKeys = compatibleKeys.filter(
+    (key) => key.origin === compatibleEndpoint?.origin && key.status !== 'revoked'
+  )
+  const endpointDraft = endpointDetails(compatibleEndpointUrl)
+  const originChanged =
+    compatibleEndpoint !== null &&
+    endpointDraft !== null &&
+    endpointDraft.origin !== compatibleEndpoint.origin
+
+  const saveCompatibleEndpoint = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
+    event.preventDefault()
+    setCompatibleError('')
+    setCompatibleNotice('')
+    setCompatibleTestResult('')
+    if (originChanged && !originChangeConfirmed) {
+      setCompatibleError(
+        'Confirm the origin change before saving. The stored key will be deleted and must be re-entered.'
+      )
+      return
+    }
+
+    const freeNotBilled = compatiblePriceMode === 'free'
+    const inputPrice = freeNotBilled ? null : dollarsToNanoUsd(compatibleInputPrice)
+    const outputPrice = freeNotBilled ? null : dollarsToNanoUsd(compatibleOutputPrice)
+    if (!freeNotBilled && (inputPrice === null || outputPrice === null)) {
+      setCompatibleError(
+        'Enter both user-entered price estimates between $0.000000001 and $1,000 per million tokens, or choose free / not billed.'
+      )
+      return
+    }
+
+    setBusyAction('compatible-endpoint')
+    try {
+      const saved = await window.orbit.gateway.configureCompatibleEndpoint({
+        endpointUrl: compatibleEndpointUrl,
+        modelId: compatibleModelId,
+        privateAddressConfirmation: privateAddressConfirmation.trim() || null,
+        freeNotBilled,
+        inputPriceNanoUsdPerMillion: inputPrice,
+        outputPriceNanoUsdPerMillion: outputPrice
+      })
+      setCompatibleEndpoint(saved)
+      setCompatibleEndpointUrl(saved.endpointUrl)
+      setCompatibleModelId(saved.modelId)
+      setOriginChangeConfirmed(false)
+      setCompatibleModelChoices([])
+      setCompatibleTestKeyId('')
+      setCompatibleNotice(
+        originChanged
+          ? 'Endpoint saved. The previous origin key was deleted and must be entered again.'
+          : 'Compatible provider endpoint saved.'
+      )
+      await refreshDashboard()
+    } catch (saveError: unknown) {
+      setCompatibleError(errorMessage(saveError))
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const addCompatibleKey = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
+    event.preventDefault()
+    setBusyAction('add-compatible-key')
+    setCompatibleKeyError('')
+    setCompatibleNotice('')
+    try {
+      const key = await window.orbit.gateway.addCompatibleKey({
+        label: compatibleKeyLabel,
+        secret: compatibleSecret
+      })
+      setCompatibleKeyLabel('')
+      setCompatibleSecret('')
+      setCompatibleTestKeyId(key.id)
+      setCompatibleNotice('Key stored in Windows safeStorage. It is not shown again.')
+      await refreshDashboard()
+    } catch (addError: unknown) {
+      setCompatibleKeyError(errorMessage(addError))
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const listCompatibleModels = async (): Promise<void> => {
+    if (!compatibleTestKeyId) return
+    setBusyAction('compatible-models')
+    setCompatibleError('')
+    setCompatibleModelChoices([])
+    try {
+      const result = await window.orbit.gateway.listCompatibleModels(compatibleTestKeyId)
+      setCompatibleModelChoices(
+        [...new Set(result.models.map((model) => safeProviderText(model, 128)))].slice(0, 256)
+      )
+    } catch (listError: unknown) {
+      setCompatibleError(errorMessage(listError))
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const testCompatibleConnection = async (): Promise<void> => {
+    if (!compatibleTestKeyId) return
+    setBusyAction('compatible-test')
+    setCompatibleError('')
+    setCompatibleTestResult('')
+    try {
+      const result = await window.orbit.gateway.testCompatibleConnection(compatibleTestKeyId)
+      setCompatibleTestResult(
+        `Connected to ${safeProviderText(result.host, 255)} with model ${safeProviderText(result.modelId, 128)}.`
+      )
+    } catch (testError: unknown) {
+      setCompatibleError(errorMessage(testError))
     } finally {
       setBusyAction('')
     }
@@ -192,13 +411,359 @@ function Gateway(): React.JSX.Element {
           {keyError}
         </p>
         <div className="key-list">
-          {dashboard?.keys.map((key) => (
+          {dashboard?.keys
+            .filter((key) => key.provider === 'gemini')
+            .map((key) => (
+              <article className="key-card" key={key.id}>
+                <div className="key-card-heading">
+                  <div>
+                    <h3>{key.label}</h3>
+                    <p className="setting-description">
+                      {key.maskedKey} · Added {new Date(key.createdAt).toLocaleDateString()}
+                    </p>
+                  </div>
+                  <span className={`health-pill ${key.health}`}>{key.health}</span>
+                </div>
+                <div className="key-metadata">
+                  <span>
+                    Status <strong>{key.status}</strong>
+                  </span>
+                  <span>
+                    This month <strong>{formatDollars(key.monthSpendNanoUsd)}</strong>
+                  </span>
+                </div>
+                <div className="key-actions">
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    disabled={busyAction === key.id || key.status === 'revoked'}
+                    onClick={() =>
+                      void updateKey(key.id, () => window.orbit.gateway.validateKey(key.id))
+                    }
+                  >
+                    Validate
+                  </button>
+                  <label className="budget-input">
+                    Monthly limit (USD)
+                    <input
+                      type="number"
+                      min="0"
+                      max="10000"
+                      step="0.01"
+                      value={budgetInputs[key.id] ?? '0.00'}
+                      disabled={key.status === 'revoked'}
+                      onChange={(event) => {
+                        const value = event.currentTarget.value
+                        setBudgetInputs((current) => ({ ...current, [key.id]: value }))
+                      }}
+                    />
+                  </label>
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    disabled={busyAction === key.id || key.status === 'revoked'}
+                    onClick={() => void saveBudget(key)}
+                  >
+                    Save limit
+                  </button>
+                  <button
+                    className={key.status === 'enabled' ? 'secondary-button' : 'primary-button'}
+                    type="button"
+                    disabled={busyAction === key.id || key.status === 'revoked'}
+                    onClick={() =>
+                      void updateKey(key.id, () =>
+                        window.orbit.gateway.setKeyEnabled(key.id, key.status !== 'enabled')
+                      )
+                    }
+                  >
+                    {key.status === 'enabled' ? 'Disable' : 'Enable'}
+                  </button>
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    disabled={busyAction === key.id || key.status === 'revoked'}
+                    onClick={() => {
+                      setRotationKeyId(rotationKeyId === key.id ? null : key.id)
+                      setRotationSecret('')
+                    }}
+                  >
+                    Rotate
+                  </button>
+                  <button
+                    className="danger-button"
+                    type="button"
+                    disabled={busyAction === key.id || key.status === 'revoked'}
+                    onClick={() => void revokeKey(key)}
+                  >
+                    Revoke
+                  </button>
+                </div>
+                {rotationKeyId === key.id && (
+                  <form
+                    className="rotation-form"
+                    onSubmit={(event) => {
+                      event.preventDefault()
+                      void rotateKey(key.id)
+                    }}
+                  >
+                    <label>
+                      Replacement key
+                      <input
+                        type="password"
+                        autoComplete="new-password"
+                        minLength={10}
+                        maxLength={2048}
+                        required
+                        value={rotationSecret}
+                        onChange={(event) => setRotationSecret(event.currentTarget.value)}
+                      />
+                    </label>
+                    <button
+                      className="primary-button"
+                      type="submit"
+                      disabled={busyAction === key.id}
+                    >
+                      Save replacement
+                    </button>
+                  </form>
+                )}
+              </article>
+            ))}
+          {dashboard?.keys.filter((key) => key.provider === 'gemini').length === 0 && (
+            <p className="setting-description">No Gemini keys stored on this device.</p>
+          )}
+        </div>
+      </section>
+
+      <section className="settings-section" aria-labelledby="compatible-heading">
+        <div className="section-heading">
+          <div>
+            <p className="eyebrow">COMPATIBLE API</p>
+            <h2 id="compatible-heading">OpenAI-compatible provider</h2>
+          </div>
+          <span className="setting-description">Credentials encrypted by Windows safeStorage</span>
+        </div>
+        <p className="compatible-terms-note">
+          Free tiers may log or use prompts. Read the provider&apos;s terms before sending anything
+          private.
+        </p>
+        <form
+          className="compatible-endpoint-form"
+          onSubmit={(event) => void saveCompatibleEndpoint(event)}
+        >
+          <label>
+            Base URL
+            <input
+              type="url"
+              maxLength={2048}
+              required
+              value={compatibleEndpointUrl}
+              onChange={(event) => {
+                setCompatibleEndpointUrl(event.currentTarget.value)
+                setOriginChangeConfirmed(false)
+              }}
+              placeholder="https://provider-host.example/v1"
+            />
+          </label>
+          <label>
+            Model ID
+            <input
+              maxLength={128}
+              required
+              value={compatibleModelId}
+              onChange={(event) => setCompatibleModelId(event.currentTarget.value)}
+              list="compatible-model-options"
+            />
+            <datalist id="compatible-model-options">
+              {compatibleModelChoices.map((model) => (
+                <option key={model} value={model} />
+              ))}
+            </datalist>
+          </label>
+          <p className="compatible-host-preview">
+            Resolved host:{' '}
+            <strong>
+              {endpointDraft ? safeProviderText(endpointDraft.host, 255) : 'Enter a valid URL'}
+            </strong>
+          </p>
+          {originChanged && (
+            <label className="compatible-origin-confirmation">
+              <input
+                type="checkbox"
+                checked={originChangeConfirmed}
+                onChange={(event) => setOriginChangeConfirmed(event.currentTarget.checked)}
+              />
+              Changing the origin deletes the stored key. I understand it must be re-entered.
+            </label>
+          )}
+          <fieldset className="compatible-pricing">
+            <legend>Pricing</legend>
+            <label>
+              <input
+                type="radio"
+                name="compatible-pricing-mode"
+                checked={compatiblePriceMode === 'rates'}
+                onChange={() => setCompatiblePriceMode('rates')}
+              />
+              Enter user-entered price estimates per million tokens
+            </label>
+            <div className="compatible-price-fields">
+              <label>
+                Input price (USD per 1M tokens)
+                <input
+                  type="number"
+                  min="0.000000001"
+                  max="1000"
+                  step="0.000000001"
+                  required={compatiblePriceMode === 'rates'}
+                  disabled={compatiblePriceMode === 'free'}
+                  value={compatibleInputPrice}
+                  onChange={(event) => setCompatibleInputPrice(event.currentTarget.value)}
+                />
+              </label>
+              <label>
+                Output price (USD per 1M tokens)
+                <input
+                  type="number"
+                  min="0.000000001"
+                  max="1000"
+                  step="0.000000001"
+                  required={compatiblePriceMode === 'rates'}
+                  disabled={compatiblePriceMode === 'free'}
+                  value={compatibleOutputPrice}
+                  onChange={(event) => setCompatibleOutputPrice(event.currentTarget.value)}
+                />
+              </label>
+            </div>
+            <p className="setting-description">
+              Prices are user-entered estimates. The request log labels token counts as
+              provider-reported or estimated. Compatible-provider costs always use these entered
+              rates.
+            </p>
+            <label>
+              <input
+                type="radio"
+                name="compatible-pricing-mode"
+                checked={compatiblePriceMode === 'free'}
+                onChange={() => setCompatiblePriceMode('free')}
+              />
+              Free / not billed
+            </label>
+          </fieldset>
+          <label>
+            Private-LAN address confirmation (enter the exact address when requested)
+            <input
+              maxLength={64}
+              value={privateAddressConfirmation}
+              onChange={(event) => setPrivateAddressConfirmation(event.currentTarget.value)}
+            />
+          </label>
+          <div className="compatible-form-actions">
+            <button
+              className="primary-button"
+              type="submit"
+              disabled={
+                busyAction === 'compatible-endpoint' || (originChanged && !originChangeConfirmed)
+              }
+            >
+              Save endpoint
+            </button>
+            {compatibleEndpoint && (
+              <button
+                className="secondary-button"
+                type="button"
+                disabled={busyAction === 'compatible-endpoint'}
+                onClick={async () => {
+                  setBusyAction('compatible-endpoint')
+                  setCompatibleError('')
+                  try {
+                    await window.orbit.gateway.clearCompatibleEndpoint()
+                    setCompatibleEndpoint(null)
+                    setCompatibleEndpointUrl('')
+                    setCompatibleModelId('')
+                    setCompatiblePriceMode('rates')
+                    setCompatibleInputPrice('')
+                    setCompatibleOutputPrice('')
+                    setCompatibleModelChoices([])
+                    setCompatibleNotice('Endpoint removed. Compatible provider keys were revoked.')
+                    await refreshDashboard()
+                  } catch (clearError: unknown) {
+                    setCompatibleError(errorMessage(clearError))
+                  } finally {
+                    setBusyAction('')
+                  }
+                }}
+              >
+                Remove endpoint
+              </button>
+            )}
+          </div>
+        </form>
+        {compatibleError && (
+          <p className="error-message" role="alert">
+            {compatibleError}
+          </p>
+        )}
+        {compatibleNotice && (
+          <p className="setting-description" role="status">
+            {compatibleNotice}
+          </p>
+        )}
+
+        <h3 className="compatible-subheading">Provider key</h3>
+        <form
+          className="key-entry-form compatible-key-entry"
+          onSubmit={(event) => void addCompatibleKey(event)}
+        >
+          <label>
+            Label
+            <input
+              value={compatibleKeyLabel}
+              onChange={(event) => setCompatibleKeyLabel(event.currentTarget.value)}
+              maxLength={64}
+              required
+              disabled={!compatibleEndpoint}
+            />
+          </label>
+          <label>
+            API key (write-only)
+            <input
+              type="password"
+              autoComplete="new-password"
+              value={compatibleSecret}
+              onChange={(event) => setCompatibleSecret(event.currentTarget.value)}
+              minLength={10}
+              maxLength={2048}
+              required
+              disabled={!compatibleEndpoint}
+            />
+          </label>
+          <button
+            className="primary-button"
+            type="submit"
+            disabled={!compatibleEndpoint || busyAction === 'add-compatible-key'}
+          >
+            {busyAction === 'add-compatible-key' ? 'Saving…' : 'Add key'}
+          </button>
+        </form>
+        <p className="setting-description key-hint">
+          Keys start disabled with a $0 monthly limit. Validate the key, set a limit, then enable
+          it. Changing the endpoint origin removes the stored secret.
+        </p>
+        {compatibleKeyError && (
+          <p className="error-message" role="alert">
+            {compatibleKeyError}
+          </p>
+        )}
+        <div className="key-list">
+          {compatibleKeys.map((key) => (
             <article className="key-card" key={key.id}>
               <div className="key-card-heading">
                 <div>
                   <h3>{key.label}</h3>
                   <p className="setting-description">
-                    {key.maskedKey} · Added {new Date(key.createdAt).toLocaleDateString()}
+                    {key.maskedKey} · {key.origin ?? 'Origin unavailable'} · Added{' '}
+                    {new Date(key.createdAt).toLocaleDateString()}
                   </p>
                 </div>
                 <span className={`health-pill ${key.health}`}>{key.health}</span>
@@ -217,7 +782,11 @@ function Gateway(): React.JSX.Element {
                   type="button"
                   disabled={busyAction === key.id || key.status === 'revoked'}
                   onClick={() =>
-                    void updateKey(key.id, () => window.orbit.gateway.validateKey(key.id))
+                    void updateKey(
+                      key.id,
+                      () => window.orbit.gateway.validateKey(key.id),
+                      key.provider
+                    )
                   }
                 >
                   Validate
@@ -250,12 +819,22 @@ function Gateway(): React.JSX.Element {
                   type="button"
                   disabled={busyAction === key.id || key.status === 'revoked'}
                   onClick={() =>
-                    void updateKey(key.id, () =>
-                      window.orbit.gateway.setKeyEnabled(key.id, key.status !== 'enabled')
+                    void updateKey(
+                      key.id,
+                      () => window.orbit.gateway.setKeyEnabled(key.id, key.status !== 'enabled'),
+                      key.provider
                     )
                   }
                 >
                   {key.status === 'enabled' ? 'Disable' : 'Enable'}
+                </button>
+                <button
+                  className="danger-button"
+                  type="button"
+                  disabled={busyAction === key.id || key.status === 'revoked'}
+                  onClick={() => void revokeKey(key)}
+                >
+                  Revoke
                 </button>
                 <button
                   className="secondary-button"
@@ -268,21 +847,13 @@ function Gateway(): React.JSX.Element {
                 >
                   Rotate
                 </button>
-                <button
-                  className="danger-button"
-                  type="button"
-                  disabled={busyAction === key.id || key.status === 'revoked'}
-                  onClick={() => void revokeKey(key)}
-                >
-                  Revoke
-                </button>
               </div>
               {rotationKeyId === key.id && (
                 <form
                   className="rotation-form"
                   onSubmit={(event) => {
                     event.preventDefault()
-                    void rotateKey(key.id)
+                    void rotateKey(key.id, key.provider)
                   }}
                 >
                   <label>
@@ -304,8 +875,58 @@ function Gateway(): React.JSX.Element {
               )}
             </article>
           ))}
-          {dashboard?.keys.length === 0 && (
-            <p className="setting-description">No Gemini keys stored on this device.</p>
+          {dashboard && compatibleKeys.length === 0 && (
+            <p className="setting-description">
+              No compatible-provider keys stored on this device.
+            </p>
+          )}
+        </div>
+
+        <div className="compatible-connection">
+          <h3 className="compatible-subheading">Manual connection checks</h3>
+          <p className="setting-description">
+            These actions run only when you click. Test connection sends a tiny fixed prompt and may
+            count against usage.
+          </p>
+          <label>
+            Key for model list and test
+            <select
+              value={compatibleTestKeyId}
+              onChange={(event) => setCompatibleTestKeyId(event.currentTarget.value)}
+              disabled={currentOriginKeys.length === 0}
+            >
+              <option value="">Select a key</option>
+              {currentOriginKeys.map((key) => (
+                <option key={key.id} value={key.id}>
+                  {safeProviderText(key.label, 64)} ({key.status}, {key.health})
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className="compatible-form-actions">
+            <button
+              className="secondary-button"
+              type="button"
+              disabled={!compatibleTestKeyId || busyAction !== '' || originChanged}
+              onClick={() => void listCompatibleModels()}
+            >
+              {busyAction === 'compatible-models' ? 'Loading models…' : 'Load model list'}
+            </button>
+            <button
+              className="secondary-button"
+              type="button"
+              disabled={
+                !compatibleTestKeyId || !compatibleEndpoint || busyAction !== '' || originChanged
+              }
+              onClick={() => void testCompatibleConnection()}
+            >
+              {busyAction === 'compatible-test' ? 'Testing…' : 'Test connection'}
+            </button>
+          </div>
+          {compatibleTestResult && (
+            <p className="setting-description" role="status">
+              {compatibleTestResult}
+            </p>
           )}
         </div>
       </section>
@@ -369,6 +990,7 @@ function Gateway(): React.JSX.Element {
                 <th>Time</th>
                 <th>Provider / model</th>
                 <th>Status</th>
+                <th>Usage basis</th>
                 <th>Tokens</th>
                 <th>Cost</th>
               </tr>
@@ -385,14 +1007,30 @@ function Gateway(): React.JSX.Element {
                     {request.errorCode ? ` · ${formatStatus(request.errorCode)}` : ''}
                   </td>
                   <td>
-                    {request.inputTokens.toLocaleString()} / {request.outputTokens.toLocaleString()}
+                    {request.usageSource === 'estimate'
+                      ? 'Estimated usage'
+                      : 'Provider-reported usage'}
+                    {request.provider === 'openai-compatible' ? ', user-entered rate estimate' : ''}
                   </td>
-                  <td>{formatDollars(request.costNanoUsd, 6)}</td>
+                  <td>
+                    {request.inputTokens.toLocaleString()} / {request.outputTokens.toLocaleString()}
+                    {request.usageSource === 'estimate' && (
+                      <span className="request-estimate">Estimate</span>
+                    )}
+                  </td>
+                  <td>
+                    {request.notBilledByProvider
+                      ? 'Not billed by this provider'
+                      : formatDollars(request.costNanoUsd, 6)}
+                    {request.usageSource === 'estimate' && (
+                      <span className="request-estimate">Estimate</span>
+                    )}
+                  </td>
                 </tr>
               ))}
               {dashboard?.requests.length === 0 && (
                 <tr>
-                  <td colSpan={5}>No requests recorded yet.</td>
+                  <td colSpan={6}>No requests recorded yet.</td>
                 </tr>
               )}
             </tbody>
@@ -408,7 +1046,12 @@ function CostGroup({
   items
 }: {
   title: string
-  items: Array<{ id: string; label: string; costNanoUsd: number }>
+  items: Array<{
+    id: string
+    label: string
+    costNanoUsd: number
+    notBilledByProvider?: boolean
+  }>
 }): React.JSX.Element {
   return (
     <div className="cost-group">
@@ -419,7 +1062,11 @@ function CostGroup({
         items.map((item) => (
           <div className="cost-row" key={item.id}>
             <span>{item.label}</span>
-            <strong>{formatDollars(item.costNanoUsd, 6)}</strong>
+            <strong>
+              {item.notBilledByProvider
+                ? 'Not billed by this provider'
+                : formatDollars(item.costNanoUsd, 6)}
+            </strong>
           </div>
         ))
       )}

@@ -33,6 +33,7 @@ const ollamaModel: GatewayModel = {
 }
 
 const geminiKeyId = 'c5945c9b-e6db-449c-b226-1da159531146'
+const compatibleKeyId = 'b8145c9b-e6db-449c-b226-1da159531147'
 const geminiModel: GatewayModel = {
   id: 'gemini',
   provider: 'gemini',
@@ -42,12 +43,44 @@ const geminiModel: GatewayModel = {
   requiresApproval: true
 }
 
+const compatibleModel: GatewayModel = {
+  id: 'openai-compatible:configured-model',
+  provider: 'openai-compatible',
+  model: 'configured-model',
+  keyIds: [compatibleKeyId],
+  localOnly: false,
+  requiresApproval: true
+}
+
+const compatibleEndpoint = {
+  endpointUrl: 'https://provider.example.test/v1',
+  origin: 'https://provider.example.test',
+  host: 'provider.example.test',
+  modelId: 'configured-model',
+  freeNotBilled: false,
+  inputPriceNanoUsdPerMillion: 100_000,
+  outputPriceNanoUsdPerMillion: 200_000
+}
+
 const dashboard: GatewayDashboard = {
   keys: [
     {
       id: geminiKeyId,
       provider: 'gemini',
       label: 'Personal',
+      maskedKey: '••••••••',
+      status: 'enabled',
+      health: 'healthy',
+      monthlyBudgetNanoUsd: 1_000_000_000,
+      monthSpendNanoUsd: 0,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      lastValidatedAt: '2026-01-01T00:00:00.000Z'
+    },
+    {
+      id: compatibleKeyId,
+      provider: 'openai-compatible',
+      origin: compatibleEndpoint.origin,
+      label: 'Compatible test key',
       maskedKey: '••••••••',
       status: 'enabled',
       health: 'healthy',
@@ -86,11 +119,15 @@ function makeMessage(
 function renderChat({
   models = [ollamaModel],
   messages = [],
-  summaries = [conversation]
+  summaries = [conversation],
+  endpoint = null,
+  policyState = emptyPolicy
 }: {
   models?: GatewayModel[]
   messages?: ConversationMessage[]
   summaries?: ConversationSummary[]
+  endpoint?: typeof compatibleEndpoint | null
+  policyState?: PolicyState
 } = {}): {
   sendMessage: ReturnType<typeof vi.fn<ChatApi['sendMessage']>>
   cancel: ReturnType<typeof vi.fn<ChatApi['cancel']>>
@@ -149,10 +186,11 @@ function renderChat({
   }
   const gateway: Partial<GatewayApi> = {
     getModels: vi.fn(async () => models),
-    getDashboard: vi.fn(async () => dashboard)
+    getDashboard: vi.fn(async () => dashboard),
+    getCompatibleEndpoint: vi.fn(async () => endpoint)
   }
   const policy: Partial<PolicyApi> = {
-    getState: vi.fn(async () => emptyPolicy),
+    getState: vi.fn(async () => policyState),
     setKillSwitch: vi.fn(async (enabled) => ({ ...emptyPolicy, killSwitchEnabled: enabled })),
     requestDemoDelete: vi.fn(async () => 'Completed'),
     respondToApproval: vi.fn(async () => emptyPolicy),
@@ -279,6 +317,73 @@ describe('ChatView', () => {
       keyId: geminiKeyId,
       userMessage: 'Cloud question'
     })
+  })
+
+  it('only exposes configured compatible models and routes chat with the model ID and origin-bound key', async () => {
+    const { sendMessage } = renderChat({
+      models: [ollamaModel, compatibleModel],
+      endpoint: compatibleEndpoint
+    })
+    await screen.findByRole('textbox', { name: 'Message' })
+    const picker = screen.getByRole('combobox', { name: 'Model' })
+    expect(picker.textContent).toContain('configured-model')
+
+    fireEvent.change(picker, { target: { value: compatibleModel.id } })
+    expect(screen.getByText('Provider: OpenAI-compatible provider')).toBeTruthy()
+    expect(screen.getByText('Host: provider.example.test')).toBeTruthy()
+    expect(screen.getByText('Model ID: configured-model')).toBeTruthy()
+
+    fireEvent.change(screen.getByRole('textbox', { name: 'Message' }), {
+      target: { value: 'Compatible question' }
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+
+    expect(
+      await screen.findByText(/Sent to OpenAI-compatible provider at provider\.example\.test/)
+    ).toBeTruthy()
+    expect(sendMessage.mock.calls[0]?.[0]).toMatchObject({
+      provider: 'openai-compatible',
+      keyId: compatibleKeyId,
+      modelId: 'configured-model',
+      userMessage: 'Compatible question'
+    })
+  })
+
+  it('keeps hostile model names as bounded plain text and shows compatible approval details', async () => {
+    const hostileModel: GatewayModel = {
+      ...compatibleModel,
+      id: 'hostile-compatible',
+      model: '<img src=x onerror=alert(1)>'.repeat(12)
+    }
+    const details =
+      'Provider: OpenAI-compatible\nHost: provider.example.test\nModel ID: configured-model\nPrompt: private text'
+    const approvalState: PolicyState = {
+      killSwitchEnabled: false,
+      pendingApprovals: [
+        {
+          id: 'dc4343cb-cb68-4f4d-8a5c-b9e67a27d142',
+          taskId: conversation.id,
+          actionId: 'openai-compatible-chat',
+          actionName: 'Compatible cloud chat',
+          description: 'Send this prompt to the configured provider.',
+          details,
+          tier: 3,
+          actionHash: 'a'.repeat(64),
+          requestedAt: '2026-01-01T00:00:00.000Z'
+        }
+      ]
+    }
+    const { container } = renderChat({
+      models: [hostileModel],
+      endpoint: compatibleEndpoint,
+      policyState: approvalState
+    })
+    await screen.findByRole('textbox', { name: 'Message' })
+
+    expect(screen.getByRole('option', { name: hostileModel.model.slice(0, 128) })).toBeTruthy()
+    expect(container.querySelector('img')).toBeNull()
+    expect(container.querySelector('.approval-details pre')?.textContent).toBe(details)
+    expect(screen.getByRole('button', { name: 'Approve' }).hasAttribute('disabled')).toBe(false)
   })
 
   it('renders hostile content as plain text and escapes bidi controls visibly', async () => {

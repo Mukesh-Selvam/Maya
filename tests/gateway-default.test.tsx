@@ -35,6 +35,7 @@ describe('Chat provider default', () => {
               requiresApproval: false
             }
           ]),
+          getCompatibleEndpoint: vi.fn(async () => null),
           getDashboard: vi.fn(async () => ({
             keys: [],
             requests: [],
