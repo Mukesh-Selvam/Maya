@@ -14,6 +14,7 @@ import {
 import {
   CodeAgentDiffApprovalRequestSchema,
   CodeAgentDiffPageViewedSchema,
+  CodeAgentDiffReviewIdSchema,
   CodeAgentDiffReviewRequestSchema,
   CodeAgentDiffReviewSchema
 } from '../shared/code-agent-diff'
@@ -378,6 +379,11 @@ const orbitApi: OrbitApi = {
     approveDiffReview: async (reviewId, diffHash) => {
       const input = CodeAgentDiffApprovalRequestSchema.parse({ reviewId, diffHash })
       const result: unknown = await ipcRenderer.invoke('code-agent:approve-diff-review', input)
+      z.undefined().parse(result)
+    },
+    cancelDiffReview: async (reviewId) => {
+      const input = CodeAgentDiffReviewIdSchema.parse({ reviewId })
+      const result: unknown = await ipcRenderer.invoke('code-agent:cancel-diff-review', input)
       z.undefined().parse(result)
     },
     summarize: async (taskId) => {

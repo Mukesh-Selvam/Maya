@@ -228,6 +228,16 @@ function CodeAgent(): React.JSX.Element {
     []
   )
 
+  const cancelDiffReview = useCallback(async (reviewId: string): Promise<void> => {
+    try {
+      await window.orbit.codeAgent.cancelDiffReview(reviewId)
+      setDiffReview(null)
+      setError('')
+    } catch (cancelError: unknown) {
+      setError(errorMessage(cancelError))
+    }
+  }, [])
+
   const runFakeCli = async (): Promise<void> => {
     setBusy(true)
     setError('')
@@ -283,8 +293,7 @@ function CodeAgent(): React.JSX.Element {
   const taskApprovals =
     policyState?.pendingApprovals.filter(
       (approval) =>
-        approval.actionId === 'code-agent.run-task' ||
-        approval.actionId === 'code-agent.review-diff'
+        approval.actionId === 'code-agent.run-task' || approval.actionId === 'code-agent.copy-out'
     ) ?? []
   const tasks = state?.tasks ?? []
   const hasActiveTasks = tasks.some(
@@ -480,6 +489,7 @@ function CodeAgent(): React.JSX.Element {
           approved={approvedDiffReviewId === diffReview.reviewId}
           onPageViewed={markDiffReviewPageViewed}
           onApprove={approveDiffReview}
+          onCancel={cancelDiffReview}
         />
       )}
 

@@ -86,18 +86,21 @@ hard disk quotas are still unsupported.
 
 ## Change control and operations still to wire
 
-When copy-out is implemented, it must use the existing policy engine's
-hash-bound, single-use approval primitive. The approval is for the hash of the
-exact diff; ORBIT must recompute and compare it immediately before copying.
-Never copy `.git`, hooks, or config. Changes to package scripts, CI workflows,
-lockfiles, executable files, and scripts must be conspicuously flagged. Diff
-content is rendered as plain text, not HTML or Markdown.
+Copy-out uses the existing policy engine's hash-bound, single-use Tier 3
+approval. Approval binds the canonical diff hash, snapshot hash, transaction
+identifier, and a hash of the changed paths' preimage hashes and modes. ORBIT
+recomputes the diff after approval and checks each target's preimage again at
+the write boundary. Never copy `.git`, hooks, or config. Changes to package
+scripts, CI workflows, lockfiles, executable files, and scripts are
+conspicuously flagged. Diff content is rendered as plain text, not HTML or
+Markdown.
 
 The future task card must show the exact CLI, resolved executable, arguments,
 and user-authored prompt verbatim. It must treat every output byte as untrusted,
 redact key-shaped text, and send content through the existing quarantine path;
 raw output must never reach the planner. Start, approval, denial, cancel, and
-copy-out audit events must store only the diff hash, not secrets or raw output.
+copy-out audit events store only transaction, diff, and preimage-set hashes,
+not secrets, paths, or raw output.
 Alt+M must cancel all tasks and terminate their process trees. None of these
 runtime behaviors is implemented by this foundation phase.
 
@@ -390,17 +393,17 @@ On this Windows 11 machine, `npm run build:fake-cli`, `npm run build`,
 The full suite reported 22 test files, 164 passed, and one existing intentional
 skip for live Ollama routing. The renderer was not manually exercised.
 
-## Phase 10e commit 1: diff review only
+## Phase 10e commit 1: diff review
 
 The current review path compares the task workspace to the snapshot captured
-while copying it. It never invokes Git, sends diff content to an AI provider,
-or writes files to the selected source folder. The diff is serialized as
+while copying it. It never invokes Git or sends diff content to an AI provider.
+The diff is serialized as
 `orbit-code-agent-diff-v1`: paths are sorted deterministically, text hashes and
 sizes normalize CRLF/CR to LF, mode bits and rename pairs are explicit, and
 binary entries are represented by raw SHA-256 hashes and sizes. The canonical
-hash is independent of page order and is bound into a single-use Tier 3 review
-approval. Approval is only an acknowledgement in this commit; it is not
-reusable to authorize future copy-out.
+hash is independent of page order. Commit 1 initially recorded review
+acknowledgment only; commit 2 now binds that exact hash into a separate
+single-use Tier 3 copy-out approval.
 
 Review rejects more than 500 changed paths, more than 2 MiB of rendered text,
 or any changed file above 5 MiB. Oversized reviews are rejected, never
@@ -426,31 +429,58 @@ app session; historical tasks from a previous launch cannot be reviewed.
 There is no AI diff summary in this commit. Any future AI summary must pass
 through `ContentQuarantine` and carry an untrusted-content label.
 
-### Commits 2–3 design: transactional copy-out and recovery
+### Phase 10e commit 2: transactional copy-out and recovery
 
-Copy-out remains absent until separately approved implementation work. The
-future transaction design is:
+`CodeAgentCopyOutTransactions` stores a journal and preimage backups under
+`userData/code-agent-transactions`. On Windows it resolves the current user SID
+and uses `icacls` to remove inherited ACLs and grant that account full access;
+failure to create the ACL fails closed. Each transaction folder receives the
+same restriction. Backups are made only after the Tier 3 approval succeeds and
+are hash-verified before the journal can enter `prepared`.
 
-1. Recompute the canonical diff from the current source and task snapshot;
-   reject stale snapshots and bind the exact diff hash to a fresh, single-use
-   Tier 3 approval. Copy-out is never voice-approvable.
-2. Before any source write, create a write-ahead journal and preimage backups
-   in an ORBIT-controlled, ACL-restricted directory. Record hashes and
-   transaction metadata, not source contents, in audit events.
-3. Use a transaction state machine with `prepared`, `applying`, `applied`,
-   `rolled_back`, and `reverted` states. Write each file to a same-volume
-   temporary path, flush it, and atomically rename it into place. Revalidate
-   every destination component immediately before writing.
-4. On partial failure or Alt+M, stop further writes and restore the preimages;
-   record `rolled_back` only after verifying the restored hashes. On startup,
-   scan for incomplete transactions and recover them before allowing another
-   copy-out.
-5. Provide one-click revert using the retained preimages and verify the
-   restored hashes. Define and test backup retention and deletion; never
-   silently prune a backup needed by an incomplete transaction.
+The approval includes the canonical diff hash, snapshot hash, transaction UUID,
+and `preimageSetHash` (the sorted changed paths, preimage SHA-256 values, and
+preimage modes). ORBIT recomputes the plan after approval, then rechecks each
+target's content hash and mode immediately before applying it. A mismatch
+rejects the transaction before writing. New or modified files are written to a
+same-directory temporary file, flushed, hash-verified, and atomically renamed.
+Deletes use a same-directory tombstone rename before removal. Destination
+components are revalidated before staging and immediately before the final
+rename/removal. Renames are represented as the corresponding deleted and added
+paths in the transaction plan.
 
-Required follow-up tests include crashes at each journal transition, partial
-write and rename failures, Alt+M during each state, stale approval hashes,
-startup recovery, ACL failures, backup retention/deletion, and exact revert
-hashes. This design does not claim that Windows filesystem flushes protect
-against every storage-controller failure or power-loss mode.
+The persisted states are `prepared`, `applying`, `applied`, and `rolled_back`.
+The journal and all preimages are durable before the first source change. An
+ordinary partial failure or kill-switch cancellation stops subsequent writes
+and restores verified preimages; a simulated/process crash leaves `applying`
+for startup recovery. Startup recovery runs before the Code Agent accepts tasks.
+It restores only files still matching either the approved postimage or the
+preimage, and fails closed if it finds an unrelated external edit. Completed
+backups are retained for 30 days; retention prunes only `applied` and
+`rolled_back` transactions, never incomplete ones.
+
+Hash-chained audit actions record only `transactionHash`, `diffHash`, and
+`preimageSetHash`; they contain no filenames, file contents, or backup bytes.
+Commit 2 does not add the user-facing one-click revert. That remains commit 3.
+
+Focused fake-CLI coverage is in
+`tests/code-agent/copy-out-transaction.test.ts`:
+
+- `recovers the preimage after a simulated crash during apply on startup`
+- `rolls back all preimages when file 7 of 12 fails`
+- `rolls back on cancellation between file writes`
+- `rejects a stale source edited after approval before writing any file`
+- `revalidates the destination after a junction is swapped in following validation`
+- `retains applied preimages until expiry and then deletes the backup directory`
+- `applies the current-user ACL to the transaction root and each transaction folder`
+
+Tier 3 approval races, duplicate approval, and cancellation before a delayed
+approval response are tested in `tests/code-agent/task-service.test.ts`.
+
+Windows does not provide a complete guarantee against a hostile process racing
+the final path check and filesystem operation through a reparse-point swap.
+The implementation revalidates at each write boundary and the junction-swap
+test covers the post-validation/pre-write window, but Node's path-based file
+APIs do not provide directory-handle-relative atomic operations here. File and
+journal flushes also cannot guarantee survival of every storage-controller or
+power-loss failure.

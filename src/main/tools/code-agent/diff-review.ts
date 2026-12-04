@@ -54,6 +54,22 @@ export interface CodeAgentDiffSnapshot {
   files: CodeAgentWorkspaceSnapshotEntry[]
 }
 
+export interface CodeAgentCopyOutPlanEntry {
+  path: string
+  expectedPreimageHash: string | null
+  expectedPreimageMode: number | null
+  content: Buffer | null
+  contentHash: string | null
+  mode: number | null
+}
+
+export interface CodeAgentCopyOutPlan {
+  diffHash: string
+  snapshotHash: string
+  preimageSetHash: string
+  files: CodeAgentCopyOutPlanEntry[]
+}
+
 interface InspectedFile {
   bytes?: Buffer
   sha256: string
@@ -248,6 +264,107 @@ export async function createCodeAgentDiffReview(
     riskFlags,
     pages
   })
+}
+
+export async function createCodeAgentCopyOutPlan(
+  snapshot: CodeAgentDiffSnapshot,
+  expectedDiffHash: string,
+  expectedSnapshotHash: string
+): Promise<CodeAgentCopyOutPlan> {
+  const review = await createCodeAgentDiffReview(snapshot)
+  if (review.diffHash !== expectedDiffHash || review.snapshotHash !== expectedSnapshotHash) {
+    throw new CodeAgentDiffError(
+      'stale_snapshot',
+      'The reviewed diff or task snapshot changed before copy-out.'
+    )
+  }
+
+  const sourceRoot = await resolveAndValidateRoot(snapshot.sourceRoot)
+  const workspaceRoot = await resolveAndValidateRoot(snapshot.workspacePath)
+  const baseline = new Map(snapshot.files.map((file) => [file.path, file]))
+  const workspaceFiles = await collectWorkspaceFiles(workspaceRoot)
+  const workspacePaths = new Set(workspaceFiles.map((file) => file.path))
+  const files: CodeAgentCopyOutPlanEntry[] = []
+
+  for (const baselineEntry of snapshot.files) {
+    const sourceFile = await inspectFile(sourceRoot, baselineEntry.path)
+    if (!sourceFile || sourceFile.sha256 !== baselineEntry.sha256) {
+      throw new CodeAgentDiffError(
+        'stale_snapshot',
+        `Source file changed after review: ${escapeCodeAgentFilename(baselineEntry.path)}`
+      )
+    }
+
+    if (!workspacePaths.has(baselineEntry.path)) {
+      files.push({
+        path: baselineEntry.path,
+        expectedPreimageHash: sourceFile.sha256,
+        expectedPreimageMode: sourceFile.mode,
+        content: null,
+        contentHash: null,
+        mode: null
+      })
+      continue
+    }
+
+    const workspaceFile = await inspectFile(workspaceRoot, baselineEntry.path)
+    if (!workspaceFile) {
+      throw new CodeAgentDiffError('stale_snapshot', 'A task workspace file disappeared.')
+    }
+    const sourceChanged = comparableHash(sourceFile) !== comparableHash(workspaceFile)
+    const modeChanged = workspaceFile.mode !== baselineEntry.workspaceMode
+    if (!sourceChanged && !modeChanged) continue
+    if (!workspaceFile.bytes) {
+      throw new CodeAgentDiffError('invalid_diff', 'A reviewed file payload is unavailable.')
+    }
+    files.push({
+      path: baselineEntry.path,
+      expectedPreimageHash: sourceFile.sha256,
+      expectedPreimageMode: sourceFile.mode,
+      content: workspaceFile.bytes,
+      contentHash: workspaceFile.sha256,
+      mode: baselineEntry.sourceMode ^ baselineEntry.workspaceMode ^ workspaceFile.mode
+    })
+  }
+
+  for (const workspaceFile of workspaceFiles) {
+    if (baseline.has(workspaceFile.path)) continue
+    if (await pathExistsWithoutReparse(sourceRoot, workspaceFile.path)) {
+      throw new CodeAgentDiffError(
+        'stale_snapshot',
+        `A new workspace path already exists in the source: ${escapeCodeAgentFilename(workspaceFile.path)}`
+      )
+    }
+    const content = await inspectFile(workspaceRoot, workspaceFile.path)
+    if (!content?.bytes) {
+      throw new CodeAgentDiffError('invalid_diff', 'A reviewed file payload is unavailable.')
+    }
+    files.push({
+      path: workspaceFile.path,
+      expectedPreimageHash: null,
+      expectedPreimageMode: null,
+      content: content.bytes,
+      contentHash: content.sha256,
+      mode: content.mode
+    })
+  }
+
+  files.sort((left, right) => comparePaths(left.path, right.path))
+  const preimageSetHash = sha256(
+    JSON.stringify(
+      files.map(({ path, expectedPreimageHash, expectedPreimageMode }) => ({
+        path,
+        expectedPreimageHash,
+        expectedPreimageMode
+      }))
+    )
+  )
+  return {
+    diffHash: review.diffHash,
+    snapshotHash: review.snapshotHash,
+    preimageSetHash,
+    files
+  }
 }
 
 export function assertNoCaseCollisions(paths: readonly string[]): void {

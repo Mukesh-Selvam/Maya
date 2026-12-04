@@ -23,11 +23,17 @@ describe('Code Agent diff review card', () => {
     }
     const onPageViewed = vi.fn(async () => undefined)
     const onApprove = vi.fn(async () => undefined)
+    const onCancel = vi.fn(async () => undefined)
     render(
-      <CodeAgentDiffReviewCard review={review} onPageViewed={onPageViewed} onApprove={onApprove} />
+      <CodeAgentDiffReviewCard
+        review={review}
+        onPageViewed={onPageViewed}
+        onApprove={onApprove}
+        onCancel={onCancel}
+      />
     )
 
-    const approveButton = screen.getByRole('button', { name: 'Approve reviewed diff (Tier 3)' })
+    const approveButton = screen.getByRole('button', { name: 'Apply reviewed changes (Tier 3)' })
     expect(approveButton.hasAttribute('disabled')).toBe(true)
     await waitFor(() => expect(onPageViewed).toHaveBeenCalledWith(review.reviewId, 0))
     expect(screen.getByText('Page 1 of 2')).toBeTruthy()
@@ -54,8 +60,14 @@ describe('Code Agent diff review card', () => {
     }
     const onPageViewed = async (): Promise<void> => undefined
     const onApprove = async (): Promise<void> => undefined
+    const onCancel = async (): Promise<void> => undefined
     const view = render(
-      <CodeAgentDiffReviewCard review={review} onPageViewed={onPageViewed} onApprove={onApprove} />
+      <CodeAgentDiffReviewCard
+        review={review}
+        onPageViewed={onPageViewed}
+        onApprove={onApprove}
+        onCancel={onCancel}
+      />
     )
 
     expect(view.container.querySelector('img')).toBeNull()

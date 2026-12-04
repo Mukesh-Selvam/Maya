@@ -98,6 +98,7 @@ import {
   CodeAgentApprovalParamsSchema
 } from './tools/code-agent/task-service'
 import { CodeAgentWorkspaceManager } from './tools/code-agent/workspace-manager'
+import { CodeAgentCopyOutTransactions } from './tools/code-agent/copy-out-transaction'
 import {
   CodeAgentFakeModeSchema,
   CodeAgentOutputBatchSchema,
@@ -111,6 +112,7 @@ import {
   CodeAgentDiffApprovalParamsSchema,
   CodeAgentDiffApprovalRequestSchema,
   CodeAgentDiffReviewRequestSchema,
+  CodeAgentDiffReviewIdSchema,
   CodeAgentDiffReviewSchema,
   CodeAgentDiffPageViewedSchema
 } from '../shared/code-agent-diff'
@@ -164,6 +166,7 @@ const codeAgentStartArgumentsSchema = z.tuple([CodeAgentStartInputSchema])
 const codeAgentTaskIdArgumentsSchema = z.tuple([CodeAgentTaskIdSchema])
 const codeAgentFakeModeArgumentsSchema = z.tuple([CodeAgentFakeModeSchema])
 const codeAgentDiffReviewArgumentsSchema = z.tuple([CodeAgentDiffReviewRequestSchema])
+const codeAgentDiffReviewIdArgumentsSchema = z.tuple([CodeAgentDiffReviewIdSchema])
 const codeAgentDiffPageViewedArgumentsSchema = z.tuple([CodeAgentDiffPageViewedSchema])
 const codeAgentDiffApprovalArgumentsSchema = z.tuple([CodeAgentDiffApprovalRequestSchema])
 const voiceMutedArgumentsSchema = z.tuple([z.boolean()])
@@ -436,10 +439,10 @@ const initializePolicyEngine = (): void => {
         inputSchema: CodeAgentApprovalParamsSchema
       },
       {
-        id: 'review-diff',
-        name: 'Approve Code Agent diff review',
+        id: 'copy-out',
+        name: 'Apply Code Agent changes to source',
         description:
-          'Tier 3 on-screen approval to acknowledge a reviewed diff. This phase does not copy files to the source folder.',
+          'Tier 3 on-screen approval to apply the exact reviewed diff transactionally to the selected source folder.',
         tier: 3,
         inputSchema: CodeAgentDiffApprovalParamsSchema
       }
@@ -546,6 +549,10 @@ const initializeCodeAgentTaskService = async (): Promise<void> => {
   const service = new CodeAgentTaskService({
     runner: codeAgentProcessRunner,
     workspaceManager,
+    copyOutTransactions: new CodeAgentCopyOutTransactions({
+      rootPath: join(app.getPath('userData'), 'code-agent-transactions'),
+      audit: (action, payload) => requireStore().appendAuditEntry(action, payload)
+    }),
     store: requireStore(),
     policyEngine: requirePolicyEngine(),
     approvals: approvalCoordinator,
@@ -841,6 +848,16 @@ const registerCodeAgentIpc = (): void => {
       requireTrustedMainWindow(event)
       const [input] = codeAgentDiffApprovalArgumentsSchema.parse(args)
       await requireCodeAgentTaskService().approveDiffReview(input.reviewId, input.diffHash)
+      return z.undefined().parse(undefined)
+    }
+  )
+
+  ipcMain.handle(
+    'code-agent:cancel-diff-review',
+    (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+      requireTrustedMainWindow(event)
+      const [input] = codeAgentDiffReviewIdArgumentsSchema.parse(args)
+      requireCodeAgentTaskService().cancelDiffReview(input.reviewId)
       return z.undefined().parse(undefined)
     }
   )

@@ -59,8 +59,10 @@ export const CodeAgentDiffApprovalParamsSchema = z
   .object({
     reviewId: z.string().uuid(),
     taskId: z.string().uuid(),
+    transactionId: z.string().uuid(),
     diffHash: Sha256Schema,
     snapshotHash: Sha256Schema,
+    preimageSetHash: Sha256Schema,
     targetRoot: z.string().min(1).max(32_000),
     fileCount: z.number().int().min(1).max(500),
     riskFlags: z.array(RiskFlagSchema).max(15)

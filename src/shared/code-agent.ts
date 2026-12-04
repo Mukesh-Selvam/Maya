@@ -125,6 +125,7 @@ export interface CodeAgentApi {
   prepareDiffReview(taskId: string): Promise<CodeAgentDiffReview>
   markDiffReviewPageViewed(reviewId: string, pageIndex: number): Promise<void>
   approveDiffReview(reviewId: string, diffHash: string): Promise<void>
+  cancelDiffReview(reviewId: string): Promise<void>
   summarize(taskId: string): Promise<CodeAgentSummary>
   deleteSavedOutput(taskId: string): Promise<void>
   clearHistory(): Promise<void>

@@ -7,6 +7,7 @@ interface CodeAgentDiffReviewCardProps {
   approved?: boolean
   onPageViewed: (reviewId: string, pageIndex: number) => Promise<void>
   onApprove: (reviewId: string, diffHash: string) => Promise<void>
+  onCancel: (reviewId: string) => Promise<void>
 }
 
 function CodeAgentDiffReviewCard({
@@ -14,7 +15,8 @@ function CodeAgentDiffReviewCard({
   busy = false,
   approved = false,
   onPageViewed,
-  onApprove
+  onApprove,
+  onCancel
 }: CodeAgentDiffReviewCardProps): React.JSX.Element {
   const [pageIndex, setPageIndex] = useState(0)
   const [viewedPages, setViewedPages] = useState<Set<number>>(() => new Set())
@@ -52,7 +54,7 @@ function CodeAgentDiffReviewCard({
         <h3 id={`diff-review-${review.reviewId}`}>Review diff</h3>
         <p>Source folder: {review.targetRootDisplay}</p>
         <p>
-          {review.fileCount} changed {review.fileCount === 1 ? 'file' : 'files'} · Tier 3 review
+          {review.fileCount} changed {review.fileCount === 1 ? 'file' : 'files'} · Tier 3 copy-out
           approval
         </p>
         <p>
@@ -115,8 +117,7 @@ function CodeAgentDiffReviewCard({
         </p>
       ) : approved ? (
         <p className="code-agent-review-approved" role="status">
-          Review approval recorded. No source files were changed; copy-out is not enabled in this
-          commit.
+          Approved changes were applied and verified. Preimage backups are retained for recovery.
         </p>
       ) : (
         <>
@@ -126,7 +127,14 @@ function CodeAgentDiffReviewCard({
             disabled={!allPagesViewed || markingPage || busy || Boolean(error)}
             onClick={() => void onApprove(review.reviewId, review.diffHash)}
           >
-            {busy ? 'Waiting for Tier 3 approval…' : 'Approve reviewed diff (Tier 3)'}
+            {busy ? 'Waiting for Tier 3 approval…' : 'Apply reviewed changes (Tier 3)'}
+          </button>
+          <button
+            className="secondary-button"
+            type="button"
+            onClick={() => void onCancel(review.reviewId)}
+          >
+            Cancel copy-out approval
           </button>
           {!allPagesViewed && (
             <p className="setting-description">
@@ -136,7 +144,8 @@ function CodeAgentDiffReviewCard({
         </>
       )}
       <p className="setting-description">
-        Plain text only. This records review approval; it does not write to the source folder.
+        Plain text review. Copy-out creates verified preimage backups and can be rolled back on
+        failure or kill-switch activation.
       </p>
     </section>
   )

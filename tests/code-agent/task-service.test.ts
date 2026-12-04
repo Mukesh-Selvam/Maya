@@ -1,4 +1,5 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -17,9 +18,11 @@ import {
 } from '../../src/main/tools/code-agent/task-service'
 import { CodeAgentDiffApprovalParamsSchema } from '../../src/shared/code-agent-diff'
 import { CodeAgentWorkspaceManager } from '../../src/main/tools/code-agent/workspace-manager'
+import { CodeAgentCopyOutTransactions } from '../../src/main/tools/code-agent/copy-out-transaction'
 import { CODE_AGENT_NETWORK_STATUS } from '../../src/shared/code-agent'
 
 const isWindows = process.platform === 'win32'
+const fakeCliPath = join(process.cwd(), 'tests', 'fakes', 'code-agent-cli.mjs')
 const createdRoots: string[] = []
 
 afterEach(() => {
@@ -49,9 +52,9 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
           inputSchema: CodeAgentApprovalParamsSchema
         },
         {
-          id: 'review-diff',
-          name: 'Approve Code Agent diff review',
-          description: 'Review approval only.',
+          id: 'copy-out',
+          name: 'Apply Code Agent changes to source',
+          description: 'Apply the reviewed changes transactionally.',
           tier: 3,
           inputSchema: CodeAgentDiffApprovalParamsSchema
         }
@@ -88,10 +91,20 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
     const outputBatches: Array<{ taskId: string; text: string }> = []
     const serviceRef: { current: CodeAgentTaskService | undefined } = { current: undefined }
     const rawOutput = 'completed api_key=raw_secret_value_1234567890\n'
+    let runnerInvocation = 0
     const runner = {
       run: vi.fn(async (request: { taskId: string; workspacePath: string }) => {
+        runnerInvocation += 1
         serviceRef.current?.markIsolationVerified(request.taskId)
-        writeFileSync(join(request.workspacePath, 'result.txt'), Buffer.alloc(40 * 1024, 0x61))
+        const fixtureArguments =
+          runnerInvocation === 1
+            ? ['large', 'result.txt', String(40 * 1024)]
+            : ['write', 'result.txt', `result-${runnerInvocation}`]
+        execFileSync(process.execPath, [fakeCliPath, 'diff-fixture', ...fixtureArguments], {
+          cwd: request.workspacePath,
+          encoding: 'utf8',
+          shell: false
+        })
         serviceRef.current?.handleOutput(request.taskId, {
           stream: 'stdout',
           data: Buffer.from(rawOutput)
@@ -120,6 +133,11 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
         rootPath: join(managedRoot, 'tasks'),
         applicationRoot: join(root, 'orbit-app'),
         protectedRoots: [join(root, 'orbit-app')]
+      }),
+      copyOutTransactions: new CodeAgentCopyOutTransactions({
+        rootPath: join(root, 'managed', 'transactions'),
+        audit: (action, payload) => store.appendAuditEntry(action, payload),
+        secureDirectory: async () => undefined
       }),
       store,
       policyEngine,
@@ -192,18 +210,109 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
       await service.markDiffReviewPageViewed(diffReview.reviewId, 1)
       const approvalPromise = service.approveDiffReview(diffReview.reviewId, diffReview.diffHash)
       await waitFor(() =>
-        approvals.listPending().some((request) => request.actionId === 'code-agent.review-diff')
+        approvals.listPending().some((request) => request.actionId === 'code-agent.copy-out')
       )
       const diffApproval = approvals
         .listPending()
-        .find((request) => request.actionId === 'code-agent.review-diff')
+        .find((request) => request.actionId === 'code-agent.copy-out')
       expect(diffApproval?.tier).toBe(3)
+      await expect(
+        service.approveDiffReview(diffReview.reviewId, diffReview.diffHash)
+      ).rejects.toThrow(/single approval attempt/i)
       approvals.respond(diffApproval!.id, diffApproval!.actionHash, true)
       await approvalPromise
-      expect(existsSync(join(sourcePath, 'result.txt'))).toBe(false)
-
+      expect(existsSync(join(sourcePath, 'result.txt'))).toBe(true)
+      expect(readFileSync(join(sourcePath, 'result.txt'))).toEqual(
+        readFileSync(join(task.workspacePath, 'result.txt'))
+      )
       const summary = await service.summarize(task.id)
       expect(summary.label).toBe('AI summary of untrusted output')
+
+      const startAndFinishTask = async (message: string): Promise<CodeAgentTask> => {
+        const nextTask = await service.start({
+          adapterId: adapter.id,
+          sourcePath,
+          message,
+          saveRedactedOutput: false
+        })
+        await waitFor(() =>
+          approvals.listPending().some((request) => request.actionId === 'code-agent.run-task')
+        )
+        const runApproval = approvals
+          .listPending()
+          .find((request) => request.actionId === 'code-agent.run-task')
+        approvals.respond(runApproval!.id, runApproval!.actionHash, true)
+        await waitFor(() =>
+          tasks.some((entry) => entry.id === nextTask.id && entry.status === 'finished')
+        )
+        return nextTask
+      }
+
+      const cancelledTask = await startAndFinishTask('Create a review to cancel')
+      const cancelledReview = await service.prepareDiffReview(cancelledTask.id)
+      for (let pageIndex = 0; pageIndex < cancelledReview.pages.length; pageIndex += 1) {
+        await service.markDiffReviewPageViewed(cancelledReview.reviewId, pageIndex)
+      }
+      const cancelledApprovalPromise = service.approveDiffReview(
+        cancelledReview.reviewId,
+        cancelledReview.diffHash
+      )
+      await waitFor(() =>
+        approvals.listPending().some((request) => request.actionId === 'code-agent.copy-out')
+      )
+      const cancelledApproval = approvals
+        .listPending()
+        .find((request) => request.actionId === 'code-agent.copy-out')
+      service.cancelDiffReview(cancelledReview.reviewId)
+      expect(approvals.respond(cancelledApproval!.id, cancelledApproval!.actionHash, true)).toEqual(
+        { accepted: false, reason: 'cancelled' }
+      )
+      await expect(cancelledApprovalPromise).rejects.toThrow()
+      expect(readFileSync(join(sourcePath, 'result.txt'), 'utf8')).toBe('a'.repeat(40 * 1024))
+
+      const staleTask = await startAndFinishTask('Create a review with a stale preimage')
+      const staleReview = await service.prepareDiffReview(staleTask.id)
+      for (let pageIndex = 0; pageIndex < staleReview.pages.length; pageIndex += 1) {
+        await service.markDiffReviewPageViewed(staleReview.reviewId, pageIndex)
+      }
+      const staleApprovalPromise = service.approveDiffReview(
+        staleReview.reviewId,
+        staleReview.diffHash
+      )
+      await waitFor(() =>
+        approvals.listPending().some((request) => request.actionId === 'code-agent.copy-out')
+      )
+      const staleApproval = approvals
+        .listPending()
+        .find((request) => request.actionId === 'code-agent.copy-out')
+      writeFileSync(join(sourcePath, 'result.txt'), 'external edit after approval request')
+      approvals.respond(staleApproval!.id, staleApproval!.actionHash, true)
+      await expect(staleApprovalPromise).rejects.toThrow(/changed|stale|preimage/i)
+      expect(readFileSync(join(sourcePath, 'result.txt'), 'utf8')).toBe(
+        'external edit after approval request'
+      )
+
+      const racedTask = await startAndFinishTask('Create a review for the kill switch race')
+      const racedReview = await service.prepareDiffReview(racedTask.id)
+      for (let pageIndex = 0; pageIndex < racedReview.pages.length; pageIndex += 1) {
+        await service.markDiffReviewPageViewed(racedReview.reviewId, pageIndex)
+      }
+      const racedApprovalPromise = service.approveDiffReview(
+        racedReview.reviewId,
+        racedReview.diffHash
+      )
+      await waitFor(() =>
+        approvals.listPending().some((request) => request.actionId === 'code-agent.copy-out')
+      )
+      const racedApproval = approvals
+        .listPending()
+        .find((request) => request.actionId === 'code-agent.copy-out')
+      approvals.respond(racedApproval!.id, racedApproval!.actionHash, true)
+      killSwitch.engage()
+      await expect(racedApprovalPromise).rejects.toThrow()
+      expect(readFileSync(join(sourcePath, 'result.txt'), 'utf8')).toBe(
+        'external edit after approval request'
+      )
     } finally {
       service.dispose()
       store.close()
@@ -258,6 +367,11 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
         rootPath: join(root, 'managed', 'tasks'),
         applicationRoot: join(root, 'orbit-app'),
         protectedRoots: [join(root, 'orbit-app')]
+      }),
+      copyOutTransactions: new CodeAgentCopyOutTransactions({
+        rootPath: join(root, 'managed', 'transactions'),
+        audit: (action, payload) => store.appendAuditEntry(action, payload),
+        secureDirectory: async () => undefined
       }),
       store,
       policyEngine: new PolicyEngine({

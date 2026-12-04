@@ -35,7 +35,12 @@ import {
 } from './dev-fake-cli'
 import type { CodeAgentProcessEvent, CodeAgentProcessRunner } from './process-runner'
 import { CodeAgentWorkspaceManager } from './workspace-manager'
-import { createCodeAgentDiffReview, type CodeAgentDiffSnapshot } from './diff-review'
+import {
+  createCodeAgentCopyOutPlan,
+  createCodeAgentDiffReview,
+  type CodeAgentDiffSnapshot
+} from './diff-review'
+import { CodeAgentCopyOutTransactions } from './copy-out-transaction'
 
 const MAX_SAFE_LINE_CHARACTERS = 16_384
 const MAX_RETAINED_OUTPUT_BYTES = 512 * 1024
@@ -105,6 +110,7 @@ export interface CodeAgentTaskServiceOptions {
   runner: Pick<CodeAgentProcessRunner, 'run' | 'cancel'>
   workspaceManager: CodeAgentWorkspaceManager
   store: LocalStore
+  copyOutTransactions: CodeAgentCopyOutTransactions
   policyEngine: PolicyEngine
   approvals: ApprovalCoordinator
   killSwitch: KillSwitch
@@ -129,6 +135,7 @@ export class CodeAgentTaskService {
       review: CodeAgentDiffReview
       viewedPages: Set<number>
       approvalAttempted: boolean
+      cancelled: boolean
     }
   >()
   private diffApprovalInFlight = false
@@ -147,6 +154,7 @@ export class CodeAgentTaskService {
   }
 
   async initialize(): Promise<void> {
+    await this.options.copyOutTransactions.initialize()
     await this.options.workspaceManager.initialize()
     for (const previous of this.options.store.listCodeAgentTasks()) {
       if (
@@ -371,13 +379,15 @@ export class CodeAgentTaskService {
       snapshot,
       review,
       viewedPages: new Set(),
-      approvalAttempted: false
+      approvalAttempted: false,
+      cancelled: false
     })
     return review
   }
 
   markDiffReviewPageViewed(reviewId: string, pageIndex: number): void {
     const session = this.requireDiffReview(reviewId)
+    if (session.cancelled) throw new Error('The diff review was cancelled.')
     if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= session.review.pages.length) {
       throw new Error('The diff review page is invalid.')
     }
@@ -390,6 +400,7 @@ export class CodeAgentTaskService {
 
   async approveDiffReview(reviewId: string, diffHash: string): Promise<void> {
     const session = this.requireDiffReview(reviewId)
+    if (session.cancelled) throw new Error('The diff review was cancelled.')
     if (session.review.diffHash !== diffHash) {
       throw new Error('The diff hash changed; prepare a new review before requesting approval.')
     }
@@ -402,8 +413,9 @@ export class CodeAgentTaskService {
     if (session.approvalAttempted) {
       throw new Error('This diff review already used its single approval attempt.')
     }
+    session.approvalAttempted = true
     if (this.options.killSwitch.isEnabled) {
-      throw new Error('Diff review approval is blocked by the kill switch.')
+      throw new Error('Copy-out approval is blocked by the kill switch.')
     }
     const task = this.requireTask(session.review.taskId)
     const refreshed = await createCodeAgentDiffReview(session.snapshot, session.review.reviewId)
@@ -413,38 +425,74 @@ export class CodeAgentTaskService {
     ) {
       throw new Error('The source or task workspace changed after review; prepare a new diff.')
     }
+    const plan = await createCodeAgentCopyOutPlan(
+      session.snapshot,
+      refreshed.diffHash,
+      refreshed.snapshotHash
+    )
+    const transactionId = randomUUID()
     const params = CodeAgentDiffApprovalParamsSchema.parse({
       reviewId: refreshed.reviewId,
       taskId: refreshed.taskId,
+      transactionId,
       diffHash: refreshed.diffHash,
       snapshotHash: refreshed.snapshotHash,
+      preimageSetHash: plan.preimageSetHash,
       targetRoot: session.snapshot.sourceRoot,
       fileCount: refreshed.fileCount,
       riskFlags: refreshed.riskFlags
     })
-    session.approvalAttempted = true
     this.diffApprovalInFlight = true
     try {
       await this.options.policyEngine.execute({
         toolId: 'code-agent',
-        actionId: 'review-diff',
+        actionId: 'copy-out',
         taskId: task.id,
         params,
         approvalDetails: JSON.stringify({
-          purpose:
-            'Tier 3 review approval only. This commit does not copy files into the source folder.',
+          purpose: 'Tier 3 approval to transactionally apply the exact reviewed changes.',
           targetRoot: refreshed.targetRootDisplay,
           diffHash: refreshed.diffHash,
           snapshotHash: refreshed.snapshotHash,
+          preimageSetHash: plan.preimageSetHash,
+          transactionId,
           changedFiles: refreshed.fileCount,
           riskFlags: refreshed.riskFlags
         }),
-        isCancelled: () => this.options.killSwitch.isEnabled,
-        execute: () => undefined
+        isCancelled: () => this.options.killSwitch.isEnabled || session.cancelled,
+        execute: async () => {
+          if (this.options.killSwitch.isEnabled || session.cancelled) {
+            throw new Error('Copy-out was cancelled before the first write.')
+          }
+          const currentPlan = await createCodeAgentCopyOutPlan(
+            session.snapshot,
+            refreshed.diffHash,
+            refreshed.snapshotHash
+          )
+          if (currentPlan.preimageSetHash !== plan.preimageSetHash) {
+            throw new Error('The approved preimages changed before copy-out.')
+          }
+          await this.options.copyOutTransactions.apply({
+            transactionId,
+            taskId: task.id,
+            sourceRoot: session.snapshot.sourceRoot,
+            diffHash: refreshed.diffHash,
+            preimageSetHash: plan.preimageSetHash,
+            files: currentPlan.files,
+            isCancelled: () => this.options.killSwitch.isEnabled || session.cancelled
+          })
+        }
       })
     } finally {
       this.diffApprovalInFlight = false
     }
+  }
+
+  cancelDiffReview(reviewId: string): void {
+    const session = this.requireDiffReview(reviewId)
+    if (session.cancelled) return
+    session.cancelled = true
+    this.options.approvals.cancelTask(session.review.taskId)
   }
 
   handleOutput(taskId: string, event: CodeAgentProcessEvent): void {
@@ -638,6 +686,7 @@ export class CodeAgentTaskService {
     review: CodeAgentDiffReview
     viewedPages: Set<number>
     approvalAttempted: boolean
+    cancelled: boolean
   } {
     const session = this.diffReviews.get(reviewId)
     if (!session) throw new Error('The diff review is no longer available.')
