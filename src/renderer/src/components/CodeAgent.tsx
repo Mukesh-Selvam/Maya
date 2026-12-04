@@ -9,12 +9,13 @@ import {
   type CodeAgentSummary,
   type CodeAgentTask
 } from '../../../shared/code-agent'
-import type { CodeAgentDiffReview } from '../../../shared/code-agent-diff'
+import type { CodeAgentDiffReview, CodeAgentRevertStatus } from '../../../shared/code-agent-diff'
 import { redactCodeAgentSecrets, sanitizeCodeAgentText } from '../../../shared/code-agent-output'
 import type { PolicyState } from '../../../shared/policy'
 import ApprovalCard from './ApprovalCard'
 import CodeAgentTaskCard from './CodeAgentTaskCard'
 import CodeAgentDiffReviewCard from './CodeAgentDiffReviewCard'
+import CodeAgentRevertCard from './CodeAgentRevertCard'
 import { appendOutputRing } from './code-agent-output-ring'
 
 interface OutputRing {
@@ -46,6 +47,8 @@ function CodeAgent(): React.JSX.Element {
   const [diffReview, setDiffReview] = useState<CodeAgentDiffReview | null>(null)
   const [diffReviewBusy, setDiffReviewBusy] = useState(false)
   const [approvedDiffReviewId, setApprovedDiffReviewId] = useState<string | null>(null)
+  const [revertStatuses, setRevertStatuses] = useState<CodeAgentRevertStatus[]>([])
+  const [busyRevertId, setBusyRevertId] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [busyApprovalId, setBusyApprovalId] = useState<string | null>(null)
   const [error, setError] = useState('')
@@ -55,6 +58,10 @@ function CodeAgent(): React.JSX.Element {
     setState((current) =>
       current ? { ...current, tasks: mergeTask(current.tasks, task) } : current
     )
+  }, [])
+
+  const refreshReverts = useCallback(async (): Promise<void> => {
+    setRevertStatuses(await window.orbit.codeAgent.listReverts())
   }, [])
 
   useEffect(() => {
@@ -106,6 +113,14 @@ function CodeAgent(): React.JSX.Element {
       })
       .catch((loadError: unknown) => {
         if (mounted) setApprovalError(errorMessage(loadError))
+      })
+    window.orbit.codeAgent
+      .listReverts()
+      .then((statuses) => {
+        if (mounted) setRevertStatuses(statuses)
+      })
+      .catch((loadError: unknown) => {
+        if (mounted) setError(errorMessage(loadError))
       })
     return () => {
       mounted = false
@@ -219,13 +234,14 @@ function CodeAgent(): React.JSX.Element {
       try {
         await window.orbit.codeAgent.approveDiffReview(reviewId, diffHash)
         setApprovedDiffReviewId(reviewId)
+        await refreshReverts()
       } catch (approvalRequestError: unknown) {
         setError(errorMessage(approvalRequestError))
       } finally {
         setDiffReviewBusy(false)
       }
     },
-    []
+    [refreshReverts]
   )
 
   const cancelDiffReview = useCallback(async (reviewId: string): Promise<void> => {
@@ -233,6 +249,35 @@ function CodeAgent(): React.JSX.Element {
       await window.orbit.codeAgent.cancelDiffReview(reviewId)
       setDiffReview(null)
       setError('')
+    } catch (cancelError: unknown) {
+      setError(errorMessage(cancelError))
+    }
+  }, [])
+
+  const requestRevert = useCallback(
+    async (transactionId: string, currentHashSetHash: string): Promise<void> => {
+      setBusyRevertId(transactionId)
+      setError('')
+      try {
+        await window.orbit.codeAgent.revert(transactionId, currentHashSetHash)
+        await refreshReverts()
+      } catch (revertError: unknown) {
+        setError(errorMessage(revertError))
+        try {
+          await refreshReverts()
+        } catch (refreshError: unknown) {
+          setError(errorMessage(refreshError))
+        }
+      } finally {
+        setBusyRevertId(null)
+      }
+    },
+    [refreshReverts]
+  )
+
+  const cancelRevert = useCallback(async (transactionId: string): Promise<void> => {
+    try {
+      await window.orbit.codeAgent.cancelRevert(transactionId)
     } catch (cancelError: unknown) {
       setError(errorMessage(cancelError))
     }
@@ -293,7 +338,9 @@ function CodeAgent(): React.JSX.Element {
   const taskApprovals =
     policyState?.pendingApprovals.filter(
       (approval) =>
-        approval.actionId === 'code-agent.run-task' || approval.actionId === 'code-agent.copy-out'
+        approval.actionId === 'code-agent.run-task' ||
+        approval.actionId === 'code-agent.copy-out' ||
+        approval.actionId === 'code-agent.revert'
     ) ?? []
   const tasks = state?.tasks ?? []
   const hasActiveTasks = tasks.some(
@@ -492,6 +539,17 @@ function CodeAgent(): React.JSX.Element {
           onCancel={cancelDiffReview}
         />
       )}
+      <CodeAgentRevertCard
+        statuses={revertStatuses}
+        busyTransactionId={busyRevertId}
+        onRefresh={() => {
+          void refreshReverts().catch((loadError: unknown) => setError(errorMessage(loadError)))
+        }}
+        onRevert={(transactionId, currentHashSetHash) =>
+          void requestRevert(transactionId, currentHashSetHash)
+        }
+        onCancel={(transactionId) => void cancelRevert(transactionId)}
+      />
 
       <section className="code-agent-history" aria-labelledby="code-agent-history-title">
         <div className="section-heading">

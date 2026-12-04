@@ -18,8 +18,12 @@ import {
 } from '../../../shared/code-agent'
 import {
   CodeAgentDiffApprovalParamsSchema,
-  type CodeAgentDiffReview
+  CodeAgentRevertApprovalParamsSchema,
+  CodeAgentRevertRequestSchema,
+  type CodeAgentDiffReview,
+  type CodeAgentRevertStatus
 } from '../../../shared/code-agent-diff'
+import { formatApplyApprovalDetails, formatRevertApprovalDetails } from './approval-details'
 import { redactCodeAgentSecrets, TerminalOutputSanitizer } from '../../../shared/code-agent-output'
 import { ContentQuarantine } from '../../brain/content-quarantine'
 import { ApprovalCoordinator } from '../../policy/approval-coordinator'
@@ -139,6 +143,7 @@ export class CodeAgentTaskService {
     }
   >()
   private diffApprovalInFlight = false
+  private readonly revertAttempts = new Map<string, { cancelled: boolean }>()
   private readonly adapters: readonly CodeCliAdapter[]
   private readonly now: () => Date
   private readonly detectClis: () => Promise<DetectedCodeCli[]>
@@ -442,6 +447,7 @@ export class CodeAgentTaskService {
       fileCount: refreshed.fileCount,
       riskFlags: refreshed.riskFlags
     })
+    const approvalDetails = formatApplyApprovalDetails(plan.files)
     this.diffApprovalInFlight = true
     try {
       await this.options.policyEngine.execute({
@@ -449,16 +455,7 @@ export class CodeAgentTaskService {
         actionId: 'copy-out',
         taskId: task.id,
         params,
-        approvalDetails: JSON.stringify({
-          purpose: 'Tier 3 approval to transactionally apply the exact reviewed changes.',
-          targetRoot: refreshed.targetRootDisplay,
-          diffHash: refreshed.diffHash,
-          snapshotHash: refreshed.snapshotHash,
-          preimageSetHash: plan.preimageSetHash,
-          transactionId,
-          changedFiles: refreshed.fileCount,
-          riskFlags: refreshed.riskFlags
-        }),
+        approvalDetails,
         isCancelled: () => this.options.killSwitch.isEnabled || session.cancelled,
         execute: async () => {
           if (this.options.killSwitch.isEnabled || session.cancelled) {
@@ -493,6 +490,71 @@ export class CodeAgentTaskService {
     if (session.cancelled) return
     session.cancelled = true
     this.options.approvals.cancelTask(session.review.taskId)
+  }
+
+  async getRevertStatuses(): Promise<CodeAgentRevertStatus[]> {
+    return this.options.copyOutTransactions.listRevertStatuses()
+  }
+
+  async revertTransaction(transactionId: string, currentHashSetHash: string): Promise<void> {
+    const request = CodeAgentRevertRequestSchema.parse({ transactionId, currentHashSetHash })
+    if (this.revertAttempts.has(request.transactionId)) {
+      throw new Error('A revert approval is already pending for this transaction.')
+    }
+    if (this.options.killSwitch.isEnabled) {
+      throw new Error('Revert approval is blocked by the kill switch.')
+    }
+    const attempt = { cancelled: false }
+    this.revertAttempts.set(request.transactionId, attempt)
+    try {
+      const status = await this.options.copyOutTransactions.getRevertStatus(request.transactionId)
+      if (
+        status.state !== 'available' ||
+        status.currentHashSetHash !== request.currentHashSetHash
+      ) {
+        throw new Error('The transaction changed or is not available; refresh its status.')
+      }
+      const approvalDetails = formatRevertApprovalDetails(status.files)
+      const recycleBinPaths = status.files
+        .filter((file) => file.action === 'move-to-recycle-bin')
+        .map((file) => file.path)
+      const params = CodeAgentRevertApprovalParamsSchema.parse({
+        transactionId: request.transactionId,
+        currentHashSetHash: request.currentHashSetHash,
+        fileCount: status.files.length,
+        recycleBinPaths
+      })
+      if (attempt.cancelled || this.options.killSwitch.isEnabled) {
+        throw new Error('Revert was cancelled before approval was requested.')
+      }
+      await this.options.policyEngine.execute({
+        toolId: 'code-agent',
+        actionId: 'revert',
+        taskId: request.transactionId,
+        params,
+        approvalDetails,
+        isCancelled: () => this.options.killSwitch.isEnabled || attempt.cancelled,
+        execute: async () => {
+          if (this.options.killSwitch.isEnabled || attempt.cancelled) {
+            throw new Error('Revert was cancelled before the first file.')
+          }
+          await this.options.copyOutTransactions.revert({
+            transactionId: request.transactionId,
+            currentHashSetHash: request.currentHashSetHash,
+            isCancelled: () => this.options.killSwitch.isEnabled || attempt.cancelled
+          })
+        }
+      })
+    } finally {
+      this.revertAttempts.delete(request.transactionId)
+    }
+  }
+
+  cancelRevert(transactionId: string): void {
+    const attempt = this.revertAttempts.get(transactionId)
+    if (!attempt) return
+    attempt.cancelled = true
+    this.options.approvals.cancelTask(transactionId)
   }
 
   handleOutput(taskId: string, event: CodeAgentProcessEvent): void {

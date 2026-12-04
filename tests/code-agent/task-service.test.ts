@@ -1,5 +1,13 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readFileSync } from 'node:fs'
+import {
+  mkdtempSync,
+  mkdirSync,
+  rmSync,
+  writeFileSync,
+  existsSync,
+  readFileSync,
+  renameSync
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -16,7 +24,11 @@ import {
   CodeAgentApprovalParamsSchema,
   CodeAgentTaskService
 } from '../../src/main/tools/code-agent/task-service'
-import { CodeAgentDiffApprovalParamsSchema } from '../../src/shared/code-agent-diff'
+import {
+  CodeAgentDiffApprovalParamsSchema,
+  CodeAgentRevertApprovalParamsSchema
+} from '../../src/shared/code-agent-diff'
+import type { ApprovalRequest } from '../../src/shared/policy'
 import { CodeAgentWorkspaceManager } from '../../src/main/tools/code-agent/workspace-manager'
 import { CodeAgentCopyOutTransactions } from '../../src/main/tools/code-agent/copy-out-transaction'
 import { CODE_AGENT_NETWORK_STATUS } from '../../src/shared/code-agent'
@@ -57,6 +69,13 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
           description: 'Apply the reviewed changes transactionally.',
           tier: 3,
           inputSchema: CodeAgentDiffApprovalParamsSchema
+        },
+        {
+          id: 'revert',
+          name: 'Revert Code Agent changes',
+          description: 'Restore approved preimages.',
+          tier: 3,
+          inputSchema: CodeAgentRevertApprovalParamsSchema
         }
       ]
     })
@@ -88,7 +107,9 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
       launchable: true
     }
     const tasks: Array<{ id: string; status: string }> = []
+    const taskStatusWaiters = new Set<TaskStatusWaiter>()
     const outputBatches: Array<{ taskId: string; text: string }> = []
+    const outputWaiters = new Set<OutputWaiter>()
     const serviceRef: { current: CodeAgentTaskService | undefined } = { current: undefined }
     const rawOutput = 'completed api_key=raw_secret_value_1234567890\n'
     let runnerInvocation = 0
@@ -137,6 +158,7 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
       copyOutTransactions: new CodeAgentCopyOutTransactions({
         rootPath: join(root, 'managed', 'transactions'),
         audit: (action, payload) => store.appendAuditEntry(action, payload),
+        recycleFile: async (path) => fakeRecycle(root, path),
         secureDirectory: async () => undefined
       }),
       store,
@@ -145,8 +167,26 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
       killSwitch,
       adapters: [adapter],
       detectClis: async () => [detectedCli],
-      onTaskChanged: (task) => tasks.push({ id: task.id, status: task.status }),
-      onOutput: (batch) => outputBatches.push({ taskId: batch.taskId, text: batch.text }),
+      onTaskChanged: (task) => {
+        const state = { id: task.id, status: task.status }
+        tasks.push(state)
+        for (const waiter of taskStatusWaiters) {
+          if (waiter.id === state.id && waiter.status === state.status) {
+            taskStatusWaiters.delete(waiter)
+            waiter.resolve()
+          }
+        }
+      },
+      onOutput: (batch) => {
+        const output = { taskId: batch.taskId, text: batch.text }
+        outputBatches.push(output)
+        for (const waiter of outputWaiters) {
+          if (waiter.taskId === output.taskId) {
+            outputWaiters.delete(waiter)
+            waiter.resolve()
+          }
+        }
+      },
       getQuarantine: () => quarantine
     })
     serviceRef.current = service
@@ -163,8 +203,9 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
       expect(existsSync(task.workspacePath)).toBe(false)
       expect(runner.run).not.toHaveBeenCalled()
 
-      await waitFor(() => approvals.listPending().length === 1)
-      const approval = approvals.listPending()[0]
+      const taskFinished = waitForTaskStatus(taskStatusWaiters, tasks, task.id, 'finished')
+      const taskOutputReceived = waitForTaskOutput(outputWaiters, outputBatches, task.id)
+      const approval = await waitForApproval(approvals, (request) => request.taskId === task.id)
       expect(approval?.tier).toBe(3)
       const details = JSON.parse(approval?.details ?? '{}') as {
         exactArgumentList: string[]
@@ -176,15 +217,9 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
       expect(details.network).toBe(CODE_AGENT_NETWORK_STATUS)
 
       approvals.respond(approval!.id, approval!.actionHash, true)
-      await waitFor(() =>
-        tasks.some((entry) => entry.id === task.id && entry.status === 'finished')
-      )
-      await waitFor(() => outputBatches.some((batch) => batch.taskId === task.id))
-
-      const visibleOutput = outputBatches
-        .filter((batch) => batch.taskId === task.id)
-        .map((batch) => batch.text)
-        .join('')
+      await taskFinished
+      await taskOutputReceived
+      const visibleOutput = outputBatches.find((batch) => batch.taskId === task.id)?.text ?? ''
       expect(visibleOutput).toContain('[REDACTED]')
       expect(visibleOutput).not.toContain('raw_secret_value_1234567890')
       expect(store.listCodeAgentTasks()[0]?.saveRedactedOutput).toBe(false)
@@ -209,13 +244,12 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
       ).rejects.toThrow(/every diff review page/i)
       await service.markDiffReviewPageViewed(diffReview.reviewId, 1)
       const approvalPromise = service.approveDiffReview(diffReview.reviewId, diffReview.diffHash)
-      await waitFor(() =>
-        approvals.listPending().some((request) => request.actionId === 'code-agent.copy-out')
+      const diffApproval = await waitForApproval(
+        approvals,
+        (request) => request.actionId === 'code-agent.copy-out'
       )
-      const diffApproval = approvals
-        .listPending()
-        .find((request) => request.actionId === 'code-agent.copy-out')
       expect(diffApproval?.tier).toBe(3)
+      expect(diffApproval?.details).toBe('APPLY: result.txt')
       await expect(
         service.approveDiffReview(diffReview.reviewId, diffReview.diffHash)
       ).rejects.toThrow(/single approval attempt/i)
@@ -223,6 +257,38 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
       await approvalPromise
       expect(existsSync(join(sourcePath, 'result.txt'))).toBe(true)
       expect(readFileSync(join(sourcePath, 'result.txt'))).toEqual(
+        readFileSync(join(task.workspacePath, 'result.txt'))
+      )
+      const appliedTransaction = (await service.getRevertStatuses()).find(
+        (status) => status.taskId === task.id
+      )
+      expect(appliedTransaction?.state).toBe('available')
+      const revertPromise = service.revertTransaction(
+        appliedTransaction!.transactionId,
+        appliedTransaction!.currentHashSetHash!
+      )
+      const revertApproval = await waitForApproval(
+        approvals,
+        (request) => request.actionId === 'code-agent.revert'
+      )
+      expect(revertApproval?.tier).toBe(3)
+      expect(revertApproval?.details).toBe('MOVE TO RECYCLE BIN: result.txt')
+      await expect(
+        service.revertTransaction(
+          appliedTransaction!.transactionId,
+          appliedTransaction!.currentHashSetHash!
+        )
+      ).rejects.toThrow(/already pending/i)
+      approvals.respond(revertApproval!.id, revertApproval!.actionHash, true)
+      await revertPromise
+      expect(existsSync(join(sourcePath, 'result.txt'))).toBe(false)
+      expect(
+        (await service.getRevertStatuses()).find(
+          (status) => status.transactionId === appliedTransaction!.transactionId
+        )?.state
+      ).toBe('reverted')
+      writeFileSync(
+        join(sourcePath, 'result.txt'),
         readFileSync(join(task.workspacePath, 'result.txt'))
       )
       const summary = await service.summarize(task.id)
@@ -235,16 +301,13 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
           message,
           saveRedactedOutput: false
         })
-        await waitFor(() =>
-          approvals.listPending().some((request) => request.actionId === 'code-agent.run-task')
+        const taskFinished = waitForTaskStatus(taskStatusWaiters, tasks, nextTask.id, 'finished')
+        const runApproval = await waitForApproval(
+          approvals,
+          (request) => request.actionId === 'code-agent.run-task'
         )
-        const runApproval = approvals
-          .listPending()
-          .find((request) => request.actionId === 'code-agent.run-task')
         approvals.respond(runApproval!.id, runApproval!.actionHash, true)
-        await waitFor(() =>
-          tasks.some((entry) => entry.id === nextTask.id && entry.status === 'finished')
-        )
+        await taskFinished
         return nextTask
       }
 
@@ -257,12 +320,10 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
         cancelledReview.reviewId,
         cancelledReview.diffHash
       )
-      await waitFor(() =>
-        approvals.listPending().some((request) => request.actionId === 'code-agent.copy-out')
+      const cancelledApproval = await waitForApproval(
+        approvals,
+        (request) => request.actionId === 'code-agent.copy-out'
       )
-      const cancelledApproval = approvals
-        .listPending()
-        .find((request) => request.actionId === 'code-agent.copy-out')
       service.cancelDiffReview(cancelledReview.reviewId)
       expect(approvals.respond(cancelledApproval!.id, cancelledApproval!.actionHash, true)).toEqual(
         { accepted: false, reason: 'cancelled' }
@@ -279,18 +340,45 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
         staleReview.reviewId,
         staleReview.diffHash
       )
-      await waitFor(() =>
-        approvals.listPending().some((request) => request.actionId === 'code-agent.copy-out')
+      const staleApproval = await waitForApproval(
+        approvals,
+        (request) => request.actionId === 'code-agent.copy-out'
       )
-      const staleApproval = approvals
-        .listPending()
-        .find((request) => request.actionId === 'code-agent.copy-out')
       writeFileSync(join(sourcePath, 'result.txt'), 'external edit after approval request')
       approvals.respond(staleApproval!.id, staleApproval!.actionHash, true)
       await expect(staleApprovalPromise).rejects.toThrow(/changed|stale|preimage/i)
       expect(readFileSync(join(sourcePath, 'result.txt'), 'utf8')).toBe(
         'external edit after approval request'
       )
+
+      const killSwitchRevertTask = await startAndFinishTask('Create a transaction for kill switch')
+      const killSwitchRevertReview = await service.prepareDiffReview(killSwitchRevertTask.id)
+      for (let pageIndex = 0; pageIndex < killSwitchRevertReview.pages.length; pageIndex += 1) {
+        await service.markDiffReviewPageViewed(killSwitchRevertReview.reviewId, pageIndex)
+      }
+      const killSwitchCopyPromise = service.approveDiffReview(
+        killSwitchRevertReview.reviewId,
+        killSwitchRevertReview.diffHash
+      )
+      const killSwitchCopyApproval = await waitForApproval(
+        approvals,
+        (request) => request.actionId === 'code-agent.copy-out'
+      )
+      approvals.respond(killSwitchCopyApproval!.id, killSwitchCopyApproval!.actionHash, true)
+      await killSwitchCopyPromise
+      const killSwitchTransaction = (await service.getRevertStatuses()).find(
+        (status) => status.taskId === killSwitchRevertTask.id
+      )!
+      const killSwitchRevertPromise = service.revertTransaction(
+        killSwitchTransaction.transactionId,
+        killSwitchTransaction.currentHashSetHash!
+      )
+      await waitForApproval(approvals, (request) => request.actionId === 'code-agent.revert')
+      killSwitch.engage()
+      await expect(killSwitchRevertPromise).rejects.toThrow()
+      expect(readFileSync(join(sourcePath, 'result.txt'), 'utf8')).toBe('result-4')
+      writeFileSync(join(sourcePath, 'result.txt'), 'external edit after approval request')
+      killSwitch.release()
 
       const racedTask = await startAndFinishTask('Create a review for the kill switch race')
       const racedReview = await service.prepareDiffReview(racedTask.id)
@@ -301,12 +389,10 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
         racedReview.reviewId,
         racedReview.diffHash
       )
-      await waitFor(() =>
-        approvals.listPending().some((request) => request.actionId === 'code-agent.copy-out')
+      const racedApproval = await waitForApproval(
+        approvals,
+        (request) => request.actionId === 'code-agent.copy-out'
       )
-      const racedApproval = approvals
-        .listPending()
-        .find((request) => request.actionId === 'code-agent.copy-out')
       approvals.respond(racedApproval!.id, racedApproval!.actionHash, true)
       killSwitch.engage()
       await expect(racedApprovalPromise).rejects.toThrow()
@@ -356,11 +442,20 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
           description: 'Run in a restricted offline workspace.',
           tier: 3,
           inputSchema: CodeAgentApprovalParamsSchema
+        },
+        {
+          id: 'revert',
+          name: 'Revert Code Agent changes',
+          description: 'Restore approved preimages.',
+          tier: 3,
+          inputSchema: CodeAgentRevertApprovalParamsSchema
         }
       ]
     })
     manifests.seal()
     const runner = { run: vi.fn(), cancel: vi.fn(async () => undefined) }
+    const tasks: Array<{ id: string; status: string }> = []
+    const taskStatusWaiters = new Set<TaskStatusWaiter>()
     const service = new CodeAgentTaskService({
       runner,
       workspaceManager: new CodeAgentWorkspaceManager({
@@ -371,6 +466,7 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
       copyOutTransactions: new CodeAgentCopyOutTransactions({
         rootPath: join(root, 'managed', 'transactions'),
         audit: (action, payload) => store.appendAuditEntry(action, payload),
+        recycleFile: async (path) => fakeRecycle(root, path),
         secureDirectory: async () => undefined
       }),
       store,
@@ -386,7 +482,16 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
       killSwitch,
       adapters: [adapter],
       detectClis: async () => [detectedCli],
-      onTaskChanged: () => undefined,
+      onTaskChanged: (task) => {
+        const state = { id: task.id, status: task.status }
+        tasks.push(state)
+        for (const waiter of taskStatusWaiters) {
+          if (waiter.id === state.id && waiter.status === state.status) {
+            taskStatusWaiters.delete(waiter)
+            waiter.resolve()
+          }
+        }
+      },
       onOutput: () => undefined,
       getQuarantine: () =>
         new ContentQuarantine({
@@ -401,17 +506,12 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
         message: 'Stop before execution',
         saveRedactedOutput: false
       })
-      await waitFor(() => approvals.listPending().length === 1)
+      await waitForApproval(approvals, (request) => request.taskId === task.id)
       expect(approvals.listPending()).toHaveLength(1)
 
+      const taskKilled = waitForTaskStatus(taskStatusWaiters, tasks, task.id, 'killed')
       await service.cancel(task.id)
-      await waitFor(() =>
-        service
-          .getState()
-          .then((state) =>
-            state.tasks.some((entry) => entry.id === task.id && entry.status === 'killed')
-          )
-      )
+      await taskKilled
       expect(approvals.listPending()).toHaveLength(0)
       expect(runner.run).not.toHaveBeenCalled()
       expect(runner.cancel).toHaveBeenCalledWith(task.id, 'user')
@@ -423,15 +523,15 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
         message: 'Stop with kill switch',
         saveRedactedOutput: false
       })
-      await waitFor(() => approvals.listPending().length === 1)
-      killSwitch.engage()
-      await waitFor(() =>
-        service
-          .getState()
-          .then((state) =>
-            state.tasks.some((entry) => entry.id === killSwitchTask.id && entry.status === 'killed')
-          )
+      await waitForApproval(approvals, (request) => request.taskId === killSwitchTask.id)
+      const killSwitchTaskKilled = waitForTaskStatus(
+        taskStatusWaiters,
+        tasks,
+        killSwitchTask.id,
+        'killed'
       )
+      killSwitch.engage()
+      await killSwitchTaskKilled
       expect(approvals.listPending()).toHaveLength(0)
       expect(runner.run).not.toHaveBeenCalled()
       expect(runner.cancel).toHaveBeenCalledWith(killSwitchTask.id, 'kill-switch')
@@ -443,14 +543,60 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
   })
 })
 
-async function waitFor(check: () => boolean | Promise<boolean>): Promise<void> {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    if (await check()) return
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-  throw new Error('Timed out waiting for the Code Agent task state.')
+interface TaskStatusWaiter {
+  id: string
+  status: string
+  resolve: () => void
+}
+
+interface OutputWaiter {
+  taskId: string
+  resolve: () => void
+}
+
+function waitForTaskStatus(
+  waiters: Set<TaskStatusWaiter>,
+  tasks: readonly { id: string; status: string }[],
+  id: string,
+  status: string
+): Promise<void> {
+  if (tasks.some((task) => task.id === id && task.status === status)) return Promise.resolve()
+  return new Promise((resolve) => waiters.add({ id, status, resolve }))
+}
+
+function waitForApproval(
+  approvals: ApprovalCoordinator,
+  predicate: (request: ApprovalRequest) => boolean
+): Promise<ApprovalRequest> {
+  const findRequest = (): ApprovalRequest | undefined => approvals.listPending().find(predicate)
+  const existing = findRequest()
+  if (existing) return Promise.resolve(existing)
+  return new Promise((resolve) => {
+    const unsubscribe = approvals.subscribe(() => {
+      const request = findRequest()
+      if (request) {
+        unsubscribe()
+        resolve(request)
+      }
+    })
+  })
+}
+
+function waitForTaskOutput(
+  waiters: Set<OutputWaiter>,
+  batches: readonly { taskId: string; text: string }[],
+  taskId: string
+): Promise<void> {
+  if (batches.some((batch) => batch.taskId === taskId)) return Promise.resolve()
+  return new Promise((resolve) => waiters.add({ taskId, resolve }))
 }
 
 function createTaskTestRoot(prefix: string): string {
   return mkdtempSync(join(homedir(), 'AppData', 'Local', 'Temp', prefix))
+}
+
+async function fakeRecycle(root: string, path: string): Promise<void> {
+  const recycleRoot = join(root, 'fake-recycle-bin')
+  mkdirSync(recycleRoot, { recursive: true })
+  renameSync(path, join(recycleRoot, randomUUID()))
 }

@@ -16,7 +16,10 @@ import {
   CodeAgentDiffPageViewedSchema,
   CodeAgentDiffReviewIdSchema,
   CodeAgentDiffReviewRequestSchema,
-  CodeAgentDiffReviewSchema
+  CodeAgentDiffReviewSchema,
+  CodeAgentRevertCancelSchema,
+  CodeAgentRevertRequestSchema,
+  CodeAgentRevertStatusSchema
 } from '../shared/code-agent-diff'
 import {
   AddGatewayKeySchema,
@@ -384,6 +387,20 @@ const orbitApi: OrbitApi = {
     cancelDiffReview: async (reviewId) => {
       const input = CodeAgentDiffReviewIdSchema.parse({ reviewId })
       const result: unknown = await ipcRenderer.invoke('code-agent:cancel-diff-review', input)
+      z.undefined().parse(result)
+    },
+    listReverts: async () => {
+      const result: unknown = await ipcRenderer.invoke('code-agent:list-reverts')
+      return z.array(CodeAgentRevertStatusSchema).parse(result)
+    },
+    revert: async (transactionId, currentHashSetHash) => {
+      const input = CodeAgentRevertRequestSchema.parse({ transactionId, currentHashSetHash })
+      const result: unknown = await ipcRenderer.invoke('code-agent:revert', input)
+      z.undefined().parse(result)
+    },
+    cancelRevert: async (transactionId) => {
+      const input = CodeAgentRevertCancelSchema.parse({ transactionId })
+      const result: unknown = await ipcRenderer.invoke('code-agent:cancel-revert', input)
       z.undefined().parse(result)
     },
     summarize: async (taskId) => {

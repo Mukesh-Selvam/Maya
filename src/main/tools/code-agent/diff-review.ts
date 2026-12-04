@@ -3,6 +3,7 @@ import { constants as fsConstants, type Dirent, type Stats } from 'node:fs'
 import { lstat, open, opendir, realpath } from 'node:fs/promises'
 import { extname, win32 } from 'node:path'
 import {
+  CODE_AGENT_APPROVAL_MAX_FILES,
   CodeAgentDiffReviewSchema,
   escapeCodeAgentDiffText,
   escapeCodeAgentFilename,
@@ -20,7 +21,7 @@ import {
 
 export const CODE_AGENT_DIFF_VERSION = 'orbit-code-agent-diff-v1'
 export const CODE_AGENT_DIFF_LIMITS = Object.freeze({
-  maxFiles: 500,
+  maxFiles: CODE_AGENT_APPROVAL_MAX_FILES,
   maxTextBytes: 2 * 1024 * 1024,
   maxFileBytes: 5 * 1024 * 1024,
   pageBytes: 32 * 1024

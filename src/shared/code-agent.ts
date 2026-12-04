@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import type { CodeAgentDiffReview } from './code-agent-diff'
+import type { CodeAgentDiffReview, CodeAgentRevertStatus } from './code-agent-diff'
 
 export const CodeAgentTaskStatusSchema = z.enum([
   'queued',
@@ -126,6 +126,9 @@ export interface CodeAgentApi {
   markDiffReviewPageViewed(reviewId: string, pageIndex: number): Promise<void>
   approveDiffReview(reviewId: string, diffHash: string): Promise<void>
   cancelDiffReview(reviewId: string): Promise<void>
+  listReverts(): Promise<CodeAgentRevertStatus[]>
+  revert(transactionId: string, currentHashSetHash: string): Promise<void>
+  cancelRevert(transactionId: string): Promise<void>
   summarize(taskId: string): Promise<CodeAgentSummary>
   deleteSavedOutput(taskId: string): Promise<void>
   clearHistory(): Promise<void>

@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { chmod, mkdir, rename, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve } from 'node:path'
 
 const [mode, ...args] = process.argv.slice(2)
@@ -36,6 +36,8 @@ if (mode === 'argv') {
   await writeFile(args[0], 'child completed')
 } else if (mode === 'diff-fixture') {
   const [operation, ...fixtureArgs] = args
+  /** @returns {string} */
+  // eslint-disable-next-line @typescript-eslint/explicit-function-return-type -- The runtime JS fixture's JSDoc return annotation is not recognized by this rule.
   const fixturePath = (value) => {
     if (!value || isAbsolute(value)) throw new Error('Fixture paths must be relative.')
     const path = resolve(process.cwd(), value)
@@ -53,6 +55,8 @@ if (mode === 'argv') {
     const path = fixturePath(fixtureArgs[0])
     await mkdir(dirname(path), { recursive: true })
     await writeFile(path, fixtureArgs[1] ?? '', 'utf8')
+  } else if (operation === 'delete') {
+    await rm(fixturePath(fixtureArgs[0]))
   } else if (operation === 'binary') {
     const path = fixturePath(fixtureArgs[0])
     await mkdir(dirname(path), { recursive: true })

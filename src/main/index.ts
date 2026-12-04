@@ -114,7 +114,11 @@ import {
   CodeAgentDiffReviewRequestSchema,
   CodeAgentDiffReviewIdSchema,
   CodeAgentDiffReviewSchema,
-  CodeAgentDiffPageViewedSchema
+  CodeAgentDiffPageViewedSchema,
+  CodeAgentRevertApprovalParamsSchema,
+  CodeAgentRevertCancelSchema,
+  CodeAgentRevertRequestSchema,
+  CodeAgentRevertStatusSchema
 } from '../shared/code-agent-diff'
 import { isDevFakeCliEnabled } from './tools/code-agent/dev-fake-cli'
 import { VoiceCaptureManager } from './voice/voice-capture'
@@ -169,6 +173,8 @@ const codeAgentDiffReviewArgumentsSchema = z.tuple([CodeAgentDiffReviewRequestSc
 const codeAgentDiffReviewIdArgumentsSchema = z.tuple([CodeAgentDiffReviewIdSchema])
 const codeAgentDiffPageViewedArgumentsSchema = z.tuple([CodeAgentDiffPageViewedSchema])
 const codeAgentDiffApprovalArgumentsSchema = z.tuple([CodeAgentDiffApprovalRequestSchema])
+const codeAgentRevertArgumentsSchema = z.tuple([CodeAgentRevertRequestSchema])
+const codeAgentRevertCancelArgumentsSchema = z.tuple([CodeAgentRevertCancelSchema])
 const voiceMutedArgumentsSchema = z.tuple([z.boolean()])
 const killSwitch = new KillSwitch()
 const approvalCoordinator = new ApprovalCoordinator(randomUUID)
@@ -445,6 +451,14 @@ const initializePolicyEngine = (): void => {
           'Tier 3 on-screen approval to apply the exact reviewed diff transactionally to the selected source folder.',
         tier: 3,
         inputSchema: CodeAgentDiffApprovalParamsSchema
+      },
+      {
+        id: 'revert',
+        name: 'Revert Code Agent changes',
+        description:
+          'Tier 3 on-screen approval to restore copy-out preimages and move newly added files to the Recycle Bin.',
+        tier: 3,
+        inputSchema: CodeAgentRevertApprovalParamsSchema
       }
     ]
   })
@@ -551,7 +565,8 @@ const initializeCodeAgentTaskService = async (): Promise<void> => {
     workspaceManager,
     copyOutTransactions: new CodeAgentCopyOutTransactions({
       rootPath: join(app.getPath('userData'), 'code-agent-transactions'),
-      audit: (action, payload) => requireStore().appendAuditEntry(action, payload)
+      audit: (action, payload) => requireStore().appendAuditEntry(action, payload),
+      recycleFile: (path) => shell.trashItem(path)
     }),
     store: requireStore(),
     policyEngine: requirePolicyEngine(),
@@ -861,6 +876,34 @@ const registerCodeAgentIpc = (): void => {
       return z.undefined().parse(undefined)
     }
   )
+
+  ipcMain.handle(
+    'code-agent:list-reverts',
+    async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+      requireTrustedMainWindow(event)
+      noArgumentsSchema.parse(args)
+      return z
+        .array(CodeAgentRevertStatusSchema)
+        .parse(await requireCodeAgentTaskService().getRevertStatuses())
+    }
+  )
+
+  ipcMain.handle('code-agent:revert', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [input] = codeAgentRevertArgumentsSchema.parse(args)
+    await requireCodeAgentTaskService().revertTransaction(
+      input.transactionId,
+      input.currentHashSetHash
+    )
+    return z.undefined().parse(undefined)
+  })
+
+  ipcMain.handle('code-agent:cancel-revert', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [input] = codeAgentRevertCancelArgumentsSchema.parse(args)
+    requireCodeAgentTaskService().cancelRevert(input.transactionId)
+    return z.undefined().parse(undefined)
+  })
 
   ipcMain.handle('code-agent:kill-all', (event: IpcMainInvokeEvent, ...args: unknown[]): void => {
     requireTrustedMainWindow(event)

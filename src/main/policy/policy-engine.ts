@@ -6,6 +6,7 @@ import {
   type PolicyDenialReason,
   type PolicyTier
 } from '../../shared/policy'
+import { MAX_CODE_AGENT_APPROVAL_DETAILS_LENGTH } from '../../shared/code-agent-diff'
 import type { ApprovalRequestInput, ApprovalResult } from './approval-coordinator'
 import { createActionHash } from './action-hash'
 import { KillSwitch } from './kill-switch'
@@ -20,7 +21,7 @@ const PolicyInvocationSchema = z
     params: z.unknown(),
     execute: z.custom<(params: unknown) => unknown>((value) => typeof value === 'function'),
     isCancelled: z.custom<() => boolean>((value) => typeof value === 'function').optional(),
-    approvalDetails: z.string().max(100_000).optional(),
+    approvalDetails: z.string().max(MAX_CODE_AGENT_APPROVAL_DETAILS_LENGTH).optional(),
     undo: z
       .custom<(params: unknown) => void | Promise<void>>((value) => typeof value === 'function')
       .optional()

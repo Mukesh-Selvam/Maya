@@ -401,6 +401,38 @@ input:focus-visible {
   background: rgba(25, 26, 32, 0.9);
 }
 
+.code-agent-revert-transaction {
+  margin-top: 14px;
+  padding: 18px;
+  border: 1px solid #30323b;
+  border-radius: 11px;
+  background: rgba(25, 26, 32, 0.9);
+}
+
+.code-agent-revert-files {
+  display: grid;
+  gap: 8px;
+  margin: 14px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.code-agent-revert-files li {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: start;
+  padding: 9px 0;
+  border-top: 1px solid #2c2e36;
+  color: #b9bbc6;
+  font-size: 12px;
+}
+
+.code-agent-revert-files code {
+  overflow-wrap: anywhere;
+  color: #e0e1e8;
+}
+
 .code-agent-task-heading {
   display: flex;
   align-items: flex-start;
@@ -953,6 +985,18 @@ input:focus-visible {
   font: inherit;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.approval-details-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.approval-details-pagination .secondary-button {
+  padding: 5px 9px;
+  font-size: 11px;
 }
 
 .tool-section-description {

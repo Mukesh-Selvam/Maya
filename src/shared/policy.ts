@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { MAX_CODE_AGENT_APPROVAL_DETAILS_LENGTH } from './code-agent-diff'
 
 export const PolicyTierSchema = z.union([
   z.literal(0),
@@ -41,7 +42,7 @@ export const ApprovalRequestSchema = z
     actionId: z.string().min(1).max(128),
     actionName: z.string().min(1).max(128),
     description: z.string().min(1).max(500),
-    details: z.string().max(100_000).optional(),
+    details: z.string().max(MAX_CODE_AGENT_APPROVAL_DETAILS_LENGTH).optional(),
     tier: z.union([z.literal(2), z.literal(3)]),
     actionHash: z.string().regex(/^[a-f0-9]{64}$/),
     requestedAt: z.string().datetime()

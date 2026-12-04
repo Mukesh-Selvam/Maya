@@ -221,6 +221,21 @@ describe('PolicyEngine', () => {
     )
   })
 
+  it('passes approval details to the approval card but never includes them in audit entries', async () => {
+    const approvalDetails = 'private approval-only detail'
+    let receivedDetails: string | undefined
+    const approvals = createApprovalRequester(async (input) => {
+      receivedDetails = input.details
+      return { approved: true }
+    })
+    const { engine, auditEntries } = createPolicyEngine(approvals)
+
+    await engine.execute(createInvocation({ approvalDetails }))
+
+    expect(receivedDetails).toBe(approvalDetails)
+    expect(JSON.stringify(auditEntries)).not.toContain(approvalDetails)
+  })
+
   it('audits cancellation before an approval card with a stable reason and no params', async () => {
     const coordinator = new ApprovalCoordinator()
     let cancellationChecks = 0
