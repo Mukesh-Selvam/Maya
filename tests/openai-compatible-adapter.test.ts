@@ -6,10 +6,15 @@ import {
 import type {
   OpenAICompatibleHostResolver,
   OpenAICompatibleHttpRequest,
+  OpenAICompatibleHttpRequestInput,
   OpenAICompatibleHttpResponse
 } from '../src/main/gateway/adapters/openai-compatible'
 import { GatewayProviderError } from '../src/main/gateway/provider'
 import type { GatewayUsage } from '../src/main/gateway/provider'
+import {
+  OpenAICompatibleEndpointSchema,
+  OpenAICompatibleProviderConfigSchema
+} from '../src/shared/gateway'
 import type { OpenAICompatibleEndpointInput } from '../src/shared/gateway'
 
 const publicAddress = { address: '1.1.1.1', family: 4 }
@@ -17,6 +22,7 @@ const endpoint: OpenAICompatibleEndpointInput = {
   endpointUrl: 'https://api.example.test/v1',
   modelId: 'configured-model',
   privateAddressConfirmation: null,
+  freeNotBilled: false,
   inputPriceNanoUsdPerMillion: 100_000,
   outputPriceNanoUsdPerMillion: 200_000
 }
@@ -124,7 +130,10 @@ describe('OpenAI-compatible adapter', () => {
     await expect(collect(adapter, config)).rejects.toMatchObject<Partial<GatewayProviderError>>({
       code,
       responseBytesReceived: true,
-      message: expect.not.stringContaining(secret)
+      message:
+        status === 302
+          ? 'The provider redirected the request. Redirects are not followed.'
+          : expect.not.stringContaining(secret)
     })
   })
 
@@ -154,6 +163,89 @@ describe('OpenAI-compatible adapter', () => {
     expect(responseStopped).toBe(true)
   })
 
+  it('pins each request to its first validated DNS result', async () => {
+    let resolutionCount = 0
+    const resolveHost: OpenAICompatibleHostResolver = async () => {
+      resolutionCount += 1
+      return resolutionCount === 1 ? [publicAddress] : [{ address: '10.1.2.3', family: 4 }]
+    }
+    const request: OpenAICompatibleHttpRequest = async (_url, input) => {
+      expect(input.addresses).toEqual([publicAddress])
+      return makeResponse(200, ['data: [DONE]\n\n'])
+    }
+    const requestSpy = vi.fn(request)
+    const adapter = createAdapter(requestSpy, resolveHost)
+    const config = OpenAICompatibleProviderConfigSchema.parse({
+      ...endpoint,
+      origin: 'https://api.example.test'
+    })
+
+    await collect(adapter, config)
+
+    expect(resolutionCount).toBe(1)
+    expect(requestSpy).toHaveBeenCalledOnce()
+  })
+
+  it('rejects zero, negative and fractional entered prices', () => {
+    for (const invalidPrice of [0, -1, 1.5]) {
+      expect(
+        OpenAICompatibleEndpointSchema.safeParse({
+          ...endpoint,
+          inputPriceNanoUsdPerMillion: invalidPrice
+        }).success
+      ).toBe(false)
+    }
+    expect(
+      OpenAICompatibleEndpointSchema.safeParse({
+        ...endpoint,
+        freeNotBilled: true,
+        inputPriceNanoUsdPerMillion: null,
+        outputPriceNanoUsdPerMillion: null
+      }).success
+    ).toBe(true)
+    expect(
+      OpenAICompatibleEndpointSchema.safeParse({
+        ...endpoint,
+        freeNotBilled: true
+      }).success
+    ).toBe(false)
+  })
+
+  it('keeps prompt and output-token limits in force for a not-billed endpoint', async () => {
+    let requestBody: string | undefined
+    const request: OpenAICompatibleHttpRequest = async (
+      _url,
+      input: OpenAICompatibleHttpRequestInput
+    ) => {
+      requestBody = input.body
+      return makeResponse(200, ['data: [DONE]\n\n'])
+    }
+    const requestSpy = vi.fn(request)
+    const adapter = createAdapter(requestSpy)
+    const config = await adapter.normalizeAndValidateEndpoint({
+      ...endpoint,
+      freeNotBilled: true,
+      inputPriceNanoUsdPerMillion: null,
+      outputPriceNanoUsdPerMillion: null
+    })
+
+    await collect(adapter, config)
+    expect(JSON.parse(requestBody ?? '{}')).toMatchObject({
+      max_tokens: OPENAI_COMPATIBLE_LIMITS.maxOutputTokens
+    })
+    await expect(
+      adapter
+        .streamChat(
+          'x'.repeat(OPENAI_COMPATIBLE_LIMITS.maxInputTokens + 1),
+          'safe-test-key-value',
+          undefined,
+          config
+        )
+        .next()
+    ).rejects.toMatchObject({ code: 'token_limit' })
+    expect(requestSpy).toHaveBeenCalledOnce()
+  })
+
   it('rejects credentials, insecure remote endpoints, and private DNS answers', async () => {
     const request = vi.fn(async () => makeResponse(200, []))
     const adapter = createAdapter(request)
@@ -163,20 +255,45 @@ describe('OpenAI-compatible adapter', () => {
         ...endpoint,
         endpointUrl: 'https://user:pass@api.example.test/v1'
       })
-    ).rejects.toMatchObject({ code: 'endpoint_invalid' })
+    ).rejects.toMatchObject({
+      code: 'endpoint_invalid',
+      message: 'The provider URL must not include username or password credentials.'
+    })
+    await expect(
+      adapter.normalizeAndValidateEndpoint({
+        ...endpoint,
+        endpointUrl: 'https://api.example.test/v1?token=hidden'
+      })
+    ).rejects.toMatchObject({
+      code: 'endpoint_invalid',
+      message: 'Remove query parameters from the provider endpoint URL.'
+    })
+    await expect(
+      adapter.normalizeAndValidateEndpoint({
+        ...endpoint,
+        endpointUrl: 'https://api.example.test/v1#fragment'
+      })
+    ).rejects.toMatchObject({
+      code: 'endpoint_invalid',
+      message: 'Remove the fragment from the provider endpoint URL.'
+    })
     await expect(
       adapter.normalizeAndValidateEndpoint({
         ...endpoint,
         endpointUrl: 'http://api.example.test/v1'
       })
-    ).rejects.toMatchObject({ code: 'endpoint_https_required' })
+    ).rejects.toMatchObject({
+      code: 'endpoint_https_required',
+      message: 'Remote provider endpoints must use HTTPS. HTTP is allowed only for loopback.'
+    })
 
     const privateDnsAdapter = createAdapter(request, async () => [
       publicAddress,
       { address: '10.1.2.3', family: 4 }
     ])
     await expect(privateDnsAdapter.normalizeAndValidateEndpoint(endpoint)).rejects.toMatchObject({
-      code: 'endpoint_address_blocked'
+      code: 'endpoint_address_blocked',
+      message: 'Remote provider names cannot resolve to loopback or private addresses.'
     })
     expect(request).not.toHaveBeenCalled()
   })
@@ -193,6 +310,42 @@ describe('OpenAI-compatible adapter', () => {
 
     await expect(adapter.normalizeAndValidateEndpoint(endpoint)).rejects.toMatchObject({
       code: 'endpoint_address_blocked'
+    })
+  })
+
+  it('rejects remote public IP literals but permits loopback literals', async () => {
+    const request = vi.fn(async () => makeResponse(200, []))
+    const adapter = createAdapter(request)
+
+    await expect(
+      adapter.normalizeAndValidateEndpoint({
+        ...endpoint,
+        endpointUrl: 'https://1.1.1.1/v1'
+      })
+    ).rejects.toMatchObject({
+      code: 'endpoint_ip_literal_remote',
+      message:
+        'Remote provider endpoints must use a hostname because TLS certificates cannot be validated for IP literals.'
+    })
+
+    const loopback = await adapter.normalizeAndValidateEndpoint({
+      ...endpoint,
+      endpointUrl: 'http://127.0.0.1:11434/v1'
+    })
+    expect(loopback.origin).toBe('http://127.0.0.1:11434')
+    expect(request).not.toHaveBeenCalled()
+  })
+
+  it('explains that link-local and metadata-service hosts are blocked', async () => {
+    const adapter = createAdapter(
+      vi.fn(async () => makeResponse(200, [])),
+      async () => [{ address: '169.254.169.254', family: 4 }]
+    )
+
+    await expect(adapter.normalizeAndValidateEndpoint(endpoint)).rejects.toMatchObject({
+      code: 'endpoint_address_blocked',
+      message:
+        'The provider host resolves to a link-local, cloud metadata, or reserved address, which is blocked.'
     })
   })
 
@@ -242,7 +395,10 @@ describe('OpenAI-compatible adapter', () => {
         ...endpoint,
         endpointUrl: 'https://192.168.1.12/v1'
       })
-    ).rejects.toMatchObject({ code: 'private_address_confirmation_required' })
+    ).rejects.toMatchObject({
+      code: 'private_address_confirmation_required',
+      message: 'Confirm the private provider address by entering 192.168.1.12.'
+    })
 
     const config = await adapter.normalizeAndValidateEndpoint({
       ...endpoint,

@@ -406,6 +406,85 @@ const migrations = [
         updated_at TEXT NOT NULL
       );
     `
+  },
+  {
+    version: 11,
+    sql: `
+      ALTER TABLE gateway_provider_config RENAME TO gateway_provider_config_old;
+
+      CREATE TABLE gateway_provider_config (
+        provider TEXT PRIMARY KEY NOT NULL CHECK (provider = 'openai-compatible'),
+        endpoint_url TEXT NOT NULL CHECK (length(endpoint_url) <= 2048),
+        origin TEXT NOT NULL CHECK (length(origin) <= 512),
+        model_id TEXT NOT NULL CHECK (length(model_id) BETWEEN 1 AND 128),
+        private_address_confirmation TEXT,
+        input_price_nano_usd_per_million INTEGER
+          CHECK (input_price_nano_usd_per_million IS NULL OR input_price_nano_usd_per_million >= 0),
+        output_price_nano_usd_per_million INTEGER
+          CHECK (output_price_nano_usd_per_million IS NULL OR output_price_nano_usd_per_million >= 0),
+        updated_at TEXT NOT NULL
+      );
+
+      INSERT INTO gateway_provider_config
+        (provider, endpoint_url, origin, model_id, private_address_confirmation,
+         input_price_nano_usd_per_million, output_price_nano_usd_per_million, updated_at)
+      SELECT provider, endpoint_url, origin, model_id, private_address_confirmation,
+             input_price_nano_usd_per_million, output_price_nano_usd_per_million, updated_at
+      FROM gateway_provider_config_old;
+
+      DROP TABLE gateway_provider_config_old;
+    `
+  },
+  {
+    version: 12,
+    sql: `
+      ALTER TABLE gateway_provider_config RENAME TO gateway_provider_config_old;
+
+      CREATE TABLE gateway_provider_config (
+        provider TEXT PRIMARY KEY NOT NULL CHECK (provider = 'openai-compatible'),
+        endpoint_url TEXT NOT NULL CHECK (length(endpoint_url) <= 2048),
+        origin TEXT NOT NULL CHECK (length(origin) <= 512),
+        model_id TEXT NOT NULL CHECK (length(model_id) BETWEEN 1 AND 128),
+        private_address_confirmation TEXT,
+        free_not_billed INTEGER NOT NULL DEFAULT 0 CHECK (free_not_billed IN (0, 1)),
+        input_price_nano_usd_per_million INTEGER
+          CHECK (input_price_nano_usd_per_million IS NULL OR input_price_nano_usd_per_million > 0),
+        output_price_nano_usd_per_million INTEGER
+          CHECK (output_price_nano_usd_per_million IS NULL OR output_price_nano_usd_per_million > 0),
+        updated_at TEXT NOT NULL,
+        CHECK (
+          free_not_billed = 0 OR
+          (input_price_nano_usd_per_million IS NULL AND
+           output_price_nano_usd_per_million IS NULL)
+        )
+      );
+
+      INSERT INTO gateway_provider_config
+        (provider, endpoint_url, origin, model_id, private_address_confirmation,
+         free_not_billed, input_price_nano_usd_per_million,
+         output_price_nano_usd_per_million, updated_at)
+      SELECT provider, endpoint_url, origin, model_id, private_address_confirmation,
+             CASE WHEN input_price_nano_usd_per_million = 0
+                        AND output_price_nano_usd_per_million = 0 THEN 1 ELSE 0 END,
+             CASE WHEN input_price_nano_usd_per_million > 0
+                        OR output_price_nano_usd_per_million > 0
+                  THEN CASE WHEN input_price_nano_usd_per_million > 0
+                            THEN input_price_nano_usd_per_million ELSE NULL END
+                  ELSE NULL END,
+             CASE WHEN input_price_nano_usd_per_million > 0
+                        OR output_price_nano_usd_per_million > 0
+                  THEN CASE WHEN output_price_nano_usd_per_million > 0
+                            THEN output_price_nano_usd_per_million ELSE NULL END
+                  ELSE NULL END,
+             updated_at
+      FROM gateway_provider_config_old;
+
+      DROP TABLE gateway_provider_config_old;
+
+      ALTER TABLE gateway_requests
+        ADD COLUMN not_billed_by_provider INTEGER NOT NULL DEFAULT 0
+        CHECK (not_billed_by_provider IN (0, 1));
+    `
   }
 ] as const
 
@@ -470,6 +549,7 @@ export interface GatewayRequestRecord {
   inputTokens: number
   outputTokens: number
   usageSource?: 'reported' | 'estimate'
+  notBilledByProvider?: boolean
   costNanoUsd: number
   latencyMs: number
   status: 'success' | 'failed' | 'blocked' | 'cached' | 'cancelled'
@@ -547,6 +627,7 @@ interface GatewayRequestRow {
   input_tokens: number
   output_tokens: number
   usage_source: 'reported' | 'estimate'
+  not_billed_by_provider: number
   cost_nano_usd: number
   latency_ms: number
   status: GatewayRequestRecord['status']
@@ -562,6 +643,7 @@ interface GatewayCostGroupRow {
   id: string
   label: string
   cost_nano_usd: number
+  not_billed_by_provider: number
 }
 
 interface ApprovedFolderRow {
@@ -630,9 +712,24 @@ interface ConversationMessageRow {
 }
 
 export interface GatewayCostGroups {
-  byProvider: Array<{ id: string; label: string; costNanoUsd: number }>
-  byTool: Array<{ id: string; label: string; costNanoUsd: number }>
-  byKey: Array<{ id: string; label: string; costNanoUsd: number }>
+  byProvider: Array<{
+    id: string
+    label: string
+    costNanoUsd: number
+    notBilledByProvider: boolean
+  }>
+  byTool: Array<{
+    id: string
+    label: string
+    costNanoUsd: number
+    notBilledByProvider: boolean
+  }>
+  byKey: Array<{
+    id: string
+    label: string
+    costNanoUsd: number
+    notBilledByProvider: boolean
+  }>
 }
 
 export type AuditPayload = Record<string, string | number | boolean | null>
@@ -1394,7 +1491,7 @@ export class LocalStore {
   getOpenAICompatibleConfig(): OpenAICompatibleProviderConfig | undefined {
     const row = this.database
       .prepare(
-        `SELECT endpoint_url, origin, model_id, private_address_confirmation,
+        `SELECT endpoint_url, origin, model_id, private_address_confirmation, free_not_billed,
                 input_price_nano_usd_per_million, output_price_nano_usd_per_million
          FROM gateway_provider_config WHERE provider = 'openai-compatible'`
       )
@@ -1404,6 +1501,7 @@ export class LocalStore {
           origin: string
           model_id: string
           private_address_confirmation: string | null
+          free_not_billed: number
           input_price_nano_usd_per_million: number | null
           output_price_nano_usd_per_million: number | null
         }
@@ -1414,6 +1512,7 @@ export class LocalStore {
       origin: row.origin,
       modelId: row.model_id,
       privateAddressConfirmation: row.private_address_confirmation,
+      freeNotBilled: row.free_not_billed === 1,
       inputPriceNanoUsdPerMillion: row.input_price_nano_usd_per_million,
       outputPriceNanoUsdPerMillion: row.output_price_nano_usd_per_million
     })
@@ -1438,20 +1537,22 @@ export class LocalStore {
         .prepare(
           `INSERT INTO gateway_provider_config
             (provider, endpoint_url, origin, model_id, private_address_confirmation,
-             input_price_nano_usd_per_million, output_price_nano_usd_per_million, updated_at)
+             free_not_billed, input_price_nano_usd_per_million,
+             output_price_nano_usd_per_million, updated_at)
            VALUES ('openai-compatible', @endpointUrl, @origin, @modelId,
-                   @privateAddressConfirmation, @inputPriceNanoUsdPerMillion,
+                   @privateAddressConfirmation, @freeNotBilled, @inputPriceNanoUsdPerMillion,
                    @outputPriceNanoUsdPerMillion, @updatedAt)
            ON CONFLICT(provider) DO UPDATE SET
              endpoint_url = excluded.endpoint_url,
              origin = excluded.origin,
              model_id = excluded.model_id,
              private_address_confirmation = excluded.private_address_confirmation,
+             free_not_billed = excluded.free_not_billed,
              input_price_nano_usd_per_million = excluded.input_price_nano_usd_per_million,
              output_price_nano_usd_per_million = excluded.output_price_nano_usd_per_million,
              updated_at = excluded.updated_at`
         )
-        .run({ ...config, updatedAt })
+        .run({ ...config, freeNotBilled: config.freeNotBilled ? 1 : 0, updatedAt })
       if (originChanged) {
         appendAuditEntry(this.database, 'gateway.compatible_origin_changed', {
           provider: 'openai-compatible',
@@ -1527,7 +1628,16 @@ export class LocalStore {
           .prepare(
             `UPDATE gateway_keys SET status = 'enabled', updated_at = ?
              WHERE id = ? AND health = 'healthy' AND encrypted_secret IS NOT NULL
-               AND monthly_budget_nano_usd > 0 AND revoked_at IS NULL`
+               AND revoked_at IS NULL
+               AND (
+                 monthly_budget_nano_usd > 0 OR
+                 (provider = 'openai-compatible' AND EXISTS (
+                   SELECT 1 FROM gateway_provider_config
+                   WHERE provider = 'openai-compatible'
+                     AND origin = gateway_keys.origin
+                     AND free_not_billed = 1
+                 ))
+               )`
           )
           .run(updatedAt, id)
       : this.database
@@ -1539,7 +1649,11 @@ export class LocalStore {
     if (result.changes === 0) {
       const current = this.getGatewayKey(id)
       if (!current) throw new Error('The key was not found.')
-      if (enabled) throw new Error('Validate the key and set a monthly budget before enabling it.')
+      if (enabled) {
+        throw new Error(
+          'Validate the key and set a monthly budget, or configure free / not billed pricing, before enabling it.'
+        )
+      }
       if (current.status === 'revoked') throw new Error('The key has been revoked.')
       throw new Error('The key could not be disabled.')
     }
@@ -1600,18 +1714,24 @@ export class LocalStore {
       .prepare(
         `INSERT INTO gateway_requests
           (id, created_at, provider, model, key_id, tool, input_tokens, output_tokens, usage_source,
-           cost_nano_usd, latency_ms, status, error_code)
+           cost_nano_usd, latency_ms, status, error_code, not_billed_by_provider)
          VALUES (@id, @createdAt, @provider, @model, @keyId, @tool, @inputTokens,
-           @outputTokens, @usageSource, @costNanoUsd, @latencyMs, @status, @errorCode)`
+           @outputTokens, @usageSource, @costNanoUsd, @latencyMs, @status, @errorCode,
+           @notBilledByProvider)`
       )
-      .run({ usageSource: 'reported', ...request })
+      .run({
+        usageSource: request.usageSource ?? 'reported',
+        ...request,
+        notBilledByProvider: request.notBilledByProvider ? 1 : 0
+      })
   }
 
   listGatewayRequests(limit = 50): GatewayRequestRecord[] {
     const rows = this.database
       .prepare(
         `SELECT id, created_at, provider, model, key_id, tool, input_tokens, output_tokens,
-                usage_source, cost_nano_usd, latency_ms, status, error_code
+                usage_source, cost_nano_usd, latency_ms, status, error_code,
+                not_billed_by_provider
          FROM gateway_requests ORDER BY created_at DESC LIMIT ?`
       )
       .all(limit) as GatewayRequestRow[]
@@ -1625,6 +1745,7 @@ export class LocalStore {
       inputTokens: row.input_tokens,
       outputTokens: row.output_tokens,
       usageSource: row.usage_source,
+      notBilledByProvider: row.not_billed_by_provider === 1,
       costNanoUsd: row.cost_nano_usd,
       latencyMs: row.latency_ms,
       status: row.status,
@@ -1648,27 +1769,33 @@ export class LocalStore {
       rows.map((row) => ({
         id: row.id,
         label: row.label,
-        costNanoUsd: row.cost_nano_usd
+        costNanoUsd: row.cost_nano_usd,
+        notBilledByProvider: row.not_billed_by_provider === 1
       }))
     const byProvider = this.database
       .prepare(
-        `SELECT provider AS id, provider AS label, SUM(cost_nano_usd) AS cost_nano_usd
+        `SELECT provider || CASE WHEN not_billed_by_provider = 1 THEN ':not-billed' ELSE '' END AS id,
+                provider AS label, SUM(cost_nano_usd) AS cost_nano_usd,
+                not_billed_by_provider
          FROM gateway_requests WHERE created_at >= ?
-         GROUP BY provider ORDER BY cost_nano_usd DESC`
+         GROUP BY provider, not_billed_by_provider ORDER BY cost_nano_usd DESC`
       )
       .all(monthStart) as GatewayCostGroupRow[]
     const byTool = this.database
       .prepare(
-        `SELECT tool AS id, tool AS label, SUM(cost_nano_usd) AS cost_nano_usd
+        `SELECT tool || CASE WHEN not_billed_by_provider = 1 THEN ':not-billed' ELSE '' END AS id,
+                tool AS label, SUM(cost_nano_usd) AS cost_nano_usd,
+                not_billed_by_provider
          FROM gateway_requests WHERE created_at >= ?
-         GROUP BY tool ORDER BY cost_nano_usd DESC`
+         GROUP BY tool, not_billed_by_provider ORDER BY cost_nano_usd DESC`
       )
       .all(monthStart) as GatewayCostGroupRow[]
     const byKey = this.database
       .prepare(
         `SELECT COALESCE(gateway_requests.key_id, 'revoked-key') AS id,
                 COALESCE(gateway_keys.label, 'Revoked key') AS label,
-                SUM(gateway_requests.cost_nano_usd) AS cost_nano_usd
+                SUM(gateway_requests.cost_nano_usd) AS cost_nano_usd,
+                0 AS not_billed_by_provider
          FROM gateway_requests LEFT JOIN gateway_keys ON gateway_keys.id = gateway_requests.key_id
          WHERE gateway_requests.created_at >= ? AND gateway_requests.provider = 'gemini'
          GROUP BY gateway_requests.key_id, gateway_keys.label

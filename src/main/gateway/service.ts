@@ -119,8 +119,9 @@ export class GatewayService {
     const compatibleConfig = this.store.getOpenAICompatibleConfig()
     if (
       compatibleConfig &&
-      compatibleConfig.inputPriceNanoUsdPerMillion !== null &&
-      compatibleConfig.outputPriceNanoUsdPerMillion !== null
+      (compatibleConfig.freeNotBilled ||
+        (compatibleConfig.inputPriceNanoUsdPerMillion !== null &&
+          compatibleConfig.outputPriceNanoUsdPerMillion !== null))
     ) {
       const compatibleKeyIds = this.vault
         .listKeys()
@@ -129,7 +130,8 @@ export class GatewayService {
             key.provider === 'openai-compatible' &&
             key.origin === compatibleConfig.origin &&
             key.status === 'enabled' &&
-            key.health === 'healthy'
+            key.health === 'healthy' &&
+            (key.monthlyBudgetNanoUsd > 0 || compatibleConfig.freeNotBilled)
         )
         .map((key) => key.id)
       if (compatibleKeyIds.length > 0) {
@@ -157,6 +159,7 @@ export class GatewayService {
       origin: config.origin,
       host: url.hostname,
       modelId: config.modelId,
+      freeNotBilled: config.freeNotBilled,
       inputPriceNanoUsdPerMillion: config.inputPriceNanoUsdPerMillion,
       outputPriceNanoUsdPerMillion: config.outputPriceNanoUsdPerMillion
     })
@@ -427,6 +430,9 @@ export class GatewayService {
           tool: 'chat',
           inputTokens: 0,
           outputTokens: 0,
+          notBilledByProvider:
+            request.provider === 'openai-compatible' &&
+            this.store.getOpenAICompatibleConfig()?.freeNotBilled === true,
           costNanoUsd: 0,
           latencyMs: 0,
           status: 'blocked',

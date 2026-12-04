@@ -72,6 +72,7 @@ export const GatewayRequestLogSchema = z
     inputTokens: z.number().int().nonnegative(),
     outputTokens: z.number().int().nonnegative(),
     usageSource: z.enum(['reported', 'estimate']).optional(),
+    notBilledByProvider: z.boolean().optional(),
     costNanoUsd: z.number().int().nonnegative(),
     latencyMs: z.number().int().nonnegative(),
     status: GatewayRequestStatusSchema,
@@ -91,7 +92,8 @@ export const GatewayCostGroupSchema = z
   .object({
     id: z.string().min(1).max(128),
     label: z.string().min(1).max(128),
-    costNanoUsd: z.number().int().nonnegative()
+    costNanoUsd: z.number().int().nonnegative(),
+    notBilledByProvider: z.boolean().default(false)
   })
   .strict()
 
@@ -108,20 +110,38 @@ export const GatewayDashboardSchema = z
   .strict()
 export type GatewayDashboard = z.infer<typeof GatewayDashboardSchema>
 
-export const OpenAICompatibleEndpointSchema = z
+const OpenAICompatibleEndpointBaseSchema = z
   .object({
     endpointUrl: z.string().trim().min(1).max(2_048),
     modelId: ProviderModelIdSchema,
     privateAddressConfirmation: z.string().trim().max(64).nullable(),
+    freeNotBilled: z.boolean(),
     inputPriceNanoUsdPerMillion: z.number().int().positive().max(1_000_000_000_000).nullable(),
     outputPriceNanoUsdPerMillion: z.number().int().positive().max(1_000_000_000_000).nullable()
   })
   .strict()
+const compatiblePricingIsValid = (input: {
+  freeNotBilled: boolean
+  inputPriceNanoUsdPerMillion: number | null
+  outputPriceNanoUsdPerMillion: number | null
+}): boolean =>
+  !input.freeNotBilled ||
+  (input.inputPriceNanoUsdPerMillion === null && input.outputPriceNanoUsdPerMillion === null)
+
+export const OpenAICompatibleEndpointSchema = OpenAICompatibleEndpointBaseSchema.refine(
+  compatiblePricingIsValid,
+  'Free / not billed must be selected separately from price estimates.'
+)
 export type OpenAICompatibleEndpointInput = z.infer<typeof OpenAICompatibleEndpointSchema>
 
-export const OpenAICompatibleProviderConfigSchema = OpenAICompatibleEndpointSchema.extend({
+export const OpenAICompatibleProviderConfigSchema = OpenAICompatibleEndpointBaseSchema.extend({
   origin: z.string().url()
-}).strict()
+})
+  .strict()
+  .refine(
+    compatiblePricingIsValid,
+    'Free / not billed must be selected separately from price estimates.'
+  )
 export type OpenAICompatibleProviderConfig = z.infer<typeof OpenAICompatibleProviderConfigSchema>
 
 export const OpenAICompatibleEndpointViewSchema = z
@@ -130,6 +150,7 @@ export const OpenAICompatibleEndpointViewSchema = z
     origin: z.string().url(),
     host: z.string().min(1).max(255),
     modelId: ProviderModelIdSchema,
+    freeNotBilled: z.boolean(),
     inputPriceNanoUsdPerMillion: z.number().int().positive().nullable(),
     outputPriceNanoUsdPerMillion: z.number().int().positive().nullable()
   })

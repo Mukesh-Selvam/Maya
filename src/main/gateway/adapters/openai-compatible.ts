@@ -120,20 +120,29 @@ export class OpenAICompatibleAdapter implements GatewayProvider {
       throw new GatewayProviderError('endpoint_invalid', false, 'Enter a valid provider endpoint.')
     }
 
-    if (
-      url.username ||
-      url.password ||
-      url.search ||
-      url.hash ||
-      !url.hostname ||
-      url.hostname.length > 255 ||
-      url.hostname.includes('%')
-    ) {
+    if (url.username || url.password) {
       throw new GatewayProviderError(
         'endpoint_invalid',
         false,
-        'The provider endpoint cannot contain credentials, query parameters, or fragments.'
+        'The provider URL must not include username or password credentials.'
       )
+    }
+    if (url.search) {
+      throw new GatewayProviderError(
+        'endpoint_invalid',
+        false,
+        'Remove query parameters from the provider endpoint URL.'
+      )
+    }
+    if (url.hash) {
+      throw new GatewayProviderError(
+        'endpoint_invalid',
+        false,
+        'Remove the fragment from the provider endpoint URL.'
+      )
+    }
+    if (!url.hostname || url.hostname.length > 255 || url.hostname.includes('%')) {
+      throw new GatewayProviderError('endpoint_invalid', false, 'Enter a valid provider endpoint.')
     }
 
     const host = unbracketHost(url.hostname)
@@ -144,7 +153,14 @@ export class OpenAICompatibleAdapter implements GatewayProvider {
       throw new GatewayProviderError(
         'endpoint_address_blocked',
         false,
-        'Link-local, metadata, and reserved addresses are not allowed.'
+        'The provider endpoint uses a link-local, cloud metadata, or reserved address, which is blocked.'
+      )
+    }
+    if (family > 0 && !literalClass?.loopback && !literalClass?.private) {
+      throw new GatewayProviderError(
+        'endpoint_ip_literal_remote',
+        false,
+        'Remote provider endpoints must use a hostname because TLS certificates cannot be validated for IP literals.'
       )
     }
     if (
@@ -189,7 +205,7 @@ export class OpenAICompatibleAdapter implements GatewayProvider {
       throw new GatewayProviderError(
         'endpoint_address_blocked',
         false,
-        'Link-local, metadata, and reserved addresses are not allowed.'
+        'The provider host resolves to a link-local, cloud metadata, or reserved address, which is blocked.'
       )
     }
 
@@ -511,6 +527,7 @@ export class OpenAICompatibleAdapter implements GatewayProvider {
       endpointUrl: config.endpointUrl,
       modelId: config.modelId,
       privateAddressConfirmation: config.privateAddressConfirmation,
+      freeNotBilled: config.freeNotBilled,
       inputPriceNanoUsdPerMillion: config.inputPriceNanoUsdPerMillion,
       outputPriceNanoUsdPerMillion: config.outputPriceNanoUsdPerMillion
     })

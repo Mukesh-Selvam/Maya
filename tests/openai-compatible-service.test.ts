@@ -12,8 +12,9 @@ import type {
 import { GatewayKeyVault } from '../src/main/gateway/key-vault'
 import { GatewayService } from '../src/main/gateway/service'
 import { ApprovalCoordinator } from '../src/main/policy/approval-coordinator'
-import { KillSwitch } from '../src/main/policy/kill-switch'
+import { engageKillSwitch, KillSwitch } from '../src/main/policy/kill-switch'
 import { PolicyEngine } from '../src/main/policy/policy-engine'
+import { GatewayRequestRegistry } from '../src/main/gateway/request-registry'
 import { ToolManifestRegistry } from '../src/main/policy/tool-manifest'
 import { InMemoryUndoJournal } from '../src/main/policy/undo-journal'
 import { LocalStore } from '../src/main/store/database'
@@ -43,6 +44,7 @@ describe('OpenAI-compatible gateway service', () => {
         origin: 'https://api.example.test',
         modelId: 'configured-model',
         privateAddressConfirmation: null,
+        freeNotBilled: false,
         inputPriceNanoUsdPerMillion: 100_000,
         outputPriceNanoUsdPerMillion: 200_000
       },
@@ -57,10 +59,13 @@ describe('OpenAI-compatible gateway service', () => {
 
   const createService = (
     request: OpenAICompatibleHttpRequest,
-    approvals = new ApprovalCoordinator()
+    approvals = new ApprovalCoordinator(),
+    killSwitch = new KillSwitch(),
+    resolveHost: OpenAICompatibleHostResolver = resolver
   ): {
     service: GatewayService
     approvals: ApprovalCoordinator
+    killSwitch: KillSwitch
     keyId: string
     auditEntries: unknown[]
   } => {
@@ -108,11 +113,11 @@ describe('OpenAI-compatible gateway service', () => {
       approvals,
       audit: { record: (entry) => auditEntries.push(entry) },
       undoJournal: new InMemoryUndoJournal(),
-      killSwitch: new KillSwitch(),
+      killSwitch,
       manifests,
       createId: randomUUID
     })
-    const adapter = new OpenAICompatibleAdapter(resolver, request)
+    const adapter = new OpenAICompatibleAdapter(resolveHost, request)
     return {
       service: new GatewayService(
         store,
@@ -142,10 +147,38 @@ describe('OpenAI-compatible gateway service', () => {
         adapter
       ),
       approvals,
+      killSwitch,
       keyId: key.id,
       auditEntries
     }
   }
+
+  it('includes a configured free model only when its key is enabled and healthy', async () => {
+    store.setOpenAICompatibleConfig(
+      {
+        endpointUrl: 'https://api.example.test/v1',
+        origin: 'https://api.example.test',
+        modelId: 'configured-model',
+        privateAddressConfirmation: null,
+        freeNotBilled: true,
+        inputPriceNanoUsdPerMillion: null,
+        outputPriceNanoUsdPerMillion: null
+      },
+      new Date().toISOString()
+    )
+    const { service } = createService(async () => {
+      throw new Error('Model catalog loading must not make a network request.')
+    })
+
+    await expect(service.getModels()).resolves.toContainEqual({
+      id: 'openai-compatible:configured-model',
+      provider: 'openai-compatible',
+      model: 'configured-model',
+      keyIds: [expect.any(String)],
+      localOnly: false,
+      requiresApproval: true
+    })
+  })
 
   it('shows exact outbound text for explicit approval and audits metadata only', async () => {
     let authorizationHeader: string | undefined
@@ -228,6 +261,113 @@ describe('OpenAI-compatible gateway service', () => {
         code: 'voice_not_allowed'
       }
     ])
+  })
+
+  it('does not contact the compatible endpoint during service initialization or local catalog reads', async () => {
+    const request = vi.fn<OpenAICompatibleHttpRequest>(async () => {
+      throw new Error('Startup must not make a cloud request.')
+    })
+    const resolveHost = vi.fn<OpenAICompatibleHostResolver>(async () => [
+      { address: '1.1.1.1', family: 4 }
+    ])
+    const { service } = createService(
+      request,
+      new ApprovalCoordinator(),
+      new KillSwitch(),
+      resolveHost
+    )
+
+    await service.getModels()
+    expect(service.getCompatibleEndpoint()?.host).toBe('api.example.test')
+    expect(resolveHost).not.toHaveBeenCalled()
+    expect(request).not.toHaveBeenCalled()
+  })
+
+  it('blocks compatible chat and test connections when the kill switch is already engaged', async () => {
+    const request = vi.fn<OpenAICompatibleHttpRequest>(async () => {
+      throw new Error('The kill switch must block network access.')
+    })
+    const approvals = new ApprovalCoordinator()
+    const killSwitch = new KillSwitch()
+    killSwitch.engage()
+    const { service, keyId } = createService(request, approvals, killSwitch)
+    const events: GatewayStreamEvent[] = []
+
+    await service.streamChat(
+      {
+        requestId: randomUUID(),
+        taskId: randomUUID(),
+        provider: 'openai-compatible',
+        keyId,
+        modelId: 'configured-model',
+        prompt
+      },
+      (event) => events.push(event)
+    )
+    await expect(service.testCompatibleConnection(keyId)).rejects.toMatchObject({
+      code: 'kill_switch'
+    })
+
+    expect(events).toMatchObject([{ type: 'error', code: 'kill_switch' }])
+    expect(approvals.listPending()).toEqual([])
+    expect(request).not.toHaveBeenCalled()
+  })
+
+  it('stops an approved test connection when the kill switch cancels active gateway requests', async () => {
+    let markStreaming: () => void = () => {}
+    const streaming = new Promise<void>((resolve) => {
+      markStreaming = resolve
+    })
+    let stopped = false
+    let continuedAfterAbort = false
+    const request = vi.fn<OpenAICompatibleHttpRequest>(async (_url, input) => ({
+      statusCode: 200,
+      body: (async function* () {
+        yield new TextEncoder().encode('data: {"choices":[{"delta":{"content":"connected"}}]}\n\n')
+        markStreaming()
+        await new Promise<void>((resolve) => {
+          input.signal?.addEventListener('abort', resolve, { once: true })
+        })
+        if (input.signal?.aborted) {
+          stopped = true
+          throw input.signal.reason
+        }
+        continuedAfterAbort = true
+      })(),
+      dispose: vi.fn()
+    }))
+    const approvals = new ApprovalCoordinator()
+    const killSwitch = new KillSwitch()
+    const { service, keyId } = createService(request, approvals, killSwitch)
+    const registry = new GatewayRequestRegistry()
+    const requestId = randomUUID()
+    const taskId = randomUUID()
+    const active = registry.register({
+      requestId,
+      taskId,
+      ownerId: 1,
+      conversationId: null
+    })
+    const operation = service.testCompatibleConnection(keyId, {
+      requestId,
+      taskId,
+      signal: active.controller.signal
+    })
+
+    await vi.waitFor(() => expect(approvals.listPending()).toHaveLength(1))
+    const approval = approvals.listPending()[0]
+    approvals.respond(approval.id, approval.actionHash, true)
+    await streaming
+    engageKillSwitch(
+      killSwitch,
+      () => {},
+      () => registry.cancelAll()
+    )
+
+    await expect(operation).rejects.toThrow('stopped by ORBIT')
+    expect(request).toHaveBeenCalledOnce()
+    expect(stopped).toBe(true)
+    expect(continuedAfterAbort).toBe(false)
   })
 
   it('only performs the fixed test-connection request after an explicit user call and approval', async () => {

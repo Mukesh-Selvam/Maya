@@ -152,25 +152,49 @@ export class GatewayPipeline {
       try {
         key = this.vault.getKey(request.keyId)
       } catch {
-        this.recordBlocked(request, null, 'key_not_found', model)
+        this.recordBlocked(
+          request,
+          null,
+          'key_not_found',
+          model,
+          compatibleConfig?.freeNotBilled === true
+        )
         throw new GatewayPipelineError('key_not_found', 'The selected provider key was not found.')
       }
       if (key.provider !== request.provider) {
-        this.recordBlocked(request, keyId, 'key_provider_mismatch', model)
+        this.recordBlocked(
+          request,
+          keyId,
+          'key_provider_mismatch',
+          model,
+          compatibleConfig?.freeNotBilled === true
+        )
         throw new GatewayPipelineError(
           'key_provider_mismatch',
           'The selected key belongs to a different provider.'
         )
       }
       if (request.provider === 'openai-compatible' && key.origin !== compatibleConfig?.origin) {
-        this.recordBlocked(request, keyId, 'key_origin_mismatch', model)
+        this.recordBlocked(
+          request,
+          keyId,
+          'key_origin_mismatch',
+          model,
+          compatibleConfig?.freeNotBilled === true
+        )
         throw new GatewayPipelineError(
           'key_origin_mismatch',
           'The selected key is bound to a different provider origin.'
         )
       }
       if (key.status !== 'enabled' || key.health !== 'healthy') {
-        this.recordBlocked(request, keyId, 'key_not_ready', model)
+        this.recordBlocked(
+          request,
+          keyId,
+          'key_not_ready',
+          model,
+          compatibleConfig?.freeNotBilled === true
+        )
         throw new GatewayPipelineError(
           'key_not_ready',
           'Validate and enable this provider key first.'
@@ -179,6 +203,7 @@ export class GatewayPipeline {
 
       if (
         request.provider === 'openai-compatible' &&
+        compatibleConfig?.freeNotBilled !== true &&
         (compatibleConfig?.inputPriceNanoUsdPerMillion == null ||
           compatibleConfig.outputPriceNanoUsdPerMillion == null)
       ) {
@@ -189,16 +214,21 @@ export class GatewayPipeline {
         )
       }
 
+      const noChargeCompatibleRequest =
+        request.provider === 'openai-compatible' && compatibleConfig?.freeNotBilled === true
       const monthlyBudget = key.monthlyBudgetNanoUsd
-      const currentSpend = this.store.getGatewayMonthSpend(key.id, this.monthStart())
+      const currentSpend = noChargeCompatibleRequest
+        ? 0
+        : this.store.getGatewayMonthSpend(key.id, this.monthStart())
       const maxSpend =
         request.provider === 'openai-compatible'
           ? this.estimateCompatibleMaxSpend(request.prompt, compatibleConfig!)
           : this.estimateMaxSpend(request.prompt)
       const estimatedReservation = maxSpend * this.maxAttempts
       if (
-        monthlyBudget <= 0 ||
-        currentSpend + this.reservedForKey(key.id) + estimatedReservation > monthlyBudget
+        !noChargeCompatibleRequest &&
+        (monthlyBudget <= 0 ||
+          currentSpend + this.reservedForKey(key.id) + estimatedReservation > monthlyBudget)
       ) {
         this.recordBlocked(request, keyId, 'budget_exceeded', model)
         throw new GatewayPipelineError(
@@ -206,8 +236,10 @@ export class GatewayPipeline {
           'This key has insufficient monthly budget remaining for a safe request estimate.'
         )
       }
-      reservationId = this.createId()
-      this.reserve(key.id, reservationId, estimatedReservation)
+      if (!noChargeCompatibleRequest) {
+        reservationId = this.createId()
+        this.reserve(key.id, reservationId, estimatedReservation)
+      }
     }
 
     try {
@@ -222,6 +254,8 @@ export class GatewayPipeline {
           inputTokens: cached.usage.inputTokens,
           outputTokens: cached.usage.outputTokens,
           usageSource: cached.usage.source ?? 'reported',
+          notBilledByProvider:
+            request.provider === 'openai-compatible' && compatibleConfig?.freeNotBilled === true,
           costNanoUsd: 0,
           latencyMs: 0,
           status: 'cached',
@@ -234,7 +268,13 @@ export class GatewayPipeline {
       if (
         !this.takeToken(request.provider === 'ollama' ? 'ollama' : `${request.provider}:${keyId}`)
       ) {
-        this.recordBlocked(request, keyId, 'rate_limited', model)
+        this.recordBlocked(
+          request,
+          keyId,
+          'rate_limited',
+          model,
+          compatibleConfig?.freeNotBilled === true
+        )
         throw new GatewayPipelineError('rate_limited', 'Orbit is sending requests too quickly.')
       }
 
@@ -299,6 +339,8 @@ export class GatewayPipeline {
             inputTokens: failedUsage.inputTokens,
             outputTokens: failedUsage.outputTokens,
             usageSource: failedUsage.source,
+            notBilledByProvider:
+              request.provider === 'openai-compatible' && compatibleConfig?.freeNotBilled === true,
             costNanoUsd: this.cost(request.provider, failedUsage, compatibleConfig),
             latencyMs: Math.max(0, Math.round(this.now() - startedAt)),
             status: cancelled ? 'cancelled' : 'failed',
@@ -329,6 +371,8 @@ export class GatewayPipeline {
           inputTokens: result.usage.inputTokens,
           outputTokens: result.usage.outputTokens,
           usageSource: result.usage.source ?? 'reported',
+          notBilledByProvider:
+            request.provider === 'openai-compatible' && compatibleConfig?.freeNotBilled === true,
           costNanoUsd,
           latencyMs: Math.max(0, Math.round(this.now() - startedAt)),
           status: 'success',
@@ -483,7 +527,8 @@ export class GatewayPipeline {
     request: GatewayChatRequest,
     keyId: string | null,
     errorCode: string,
-    model: string
+    model: string,
+    notBilledByProvider = false
   ): void {
     this.recordRequest({
       provider: request.provider,
@@ -493,6 +538,7 @@ export class GatewayPipeline {
       inputTokens: 0,
       outputTokens: 0,
       usageSource: 'reported',
+      notBilledByProvider,
       costNanoUsd: 0,
       latencyMs: 0,
       status: 'blocked',
@@ -536,6 +582,7 @@ export class GatewayPipeline {
   ): number {
     if (provider === 'ollama') return 0
     if (provider === 'openai-compatible') {
+      if (compatibleConfig?.freeNotBilled) return 0
       const inputPrice = compatibleConfig?.inputPriceNanoUsdPerMillion
       const outputPrice = compatibleConfig?.outputPriceNanoUsdPerMillion
       if (inputPrice == null || outputPrice == null) {
@@ -545,7 +592,7 @@ export class GatewayPipeline {
         )
       }
       const price = usage.inputTokens * inputPrice + usage.outputTokens * outputPrice
-      return Math.max(1, Math.ceil(price / 1_000_000))
+      return Math.ceil(price / 1_000_000)
     }
     return (
       usage.inputTokens * GEMINI_INPUT_NANO_USD_PER_TOKEN +
@@ -565,12 +612,13 @@ export class GatewayPipeline {
     prompt: string,
     config: OpenAICompatibleProviderConfig
   ): number {
-    if (config.inputPriceNanoUsdPerMillion == null || config.outputPriceNanoUsdPerMillion == null) {
-      return Number.MAX_SAFE_INTEGER
-    }
     const estimatedInputTokens = estimateTokens(prompt.length)
     if (estimatedInputTokens > OPENAI_COMPATIBLE_LIMITS.maxInputTokens) {
       throw new GatewayPipelineError('token_limit', 'The prompt exceeds the token limit.')
+    }
+    if (config.freeNotBilled) return 0
+    if (config.inputPriceNanoUsdPerMillion == null || config.outputPriceNanoUsdPerMillion == null) {
+      return Number.MAX_SAFE_INTEGER
     }
     return Math.max(
       1,

@@ -103,7 +103,14 @@ export class GatewayKeyVault {
     if (key.status !== 'enabled' || key.health !== 'healthy') {
       throw new Error('Enable a validated key before using it.')
     }
-    if (key.monthlyBudgetNanoUsd <= 0) {
+    const config =
+      key.provider === 'openai-compatible' ? this.store.getOpenAICompatibleConfig() : undefined
+    const explicitlyFree =
+      key.provider === 'openai-compatible' &&
+      key.origin === expectedOrigin &&
+      config?.origin === key.origin &&
+      config.freeNotBilled
+    if (key.monthlyBudgetNanoUsd <= 0 && !explicitlyFree) {
       throw new Error('Set a positive monthly budget before using this key.')
     }
     if (!key.encryptedSecret) throw new Error('The key has been revoked.')

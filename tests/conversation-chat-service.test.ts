@@ -309,6 +309,7 @@ describe('ConversationChatService', () => {
         origin: 'https://api.example.test',
         modelId: 'configured-model',
         privateAddressConfirmation: null,
+        freeNotBilled: false,
         inputPriceNanoUsdPerMillion: 100_000,
         outputPriceNanoUsdPerMillion: 200_000
       },

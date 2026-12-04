@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import Database from 'better-sqlite3'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { GatewayKeyVault } from '../src/main/gateway/key-vault'
 import { GatewayPipeline, GatewayPipelineError } from '../src/main/gateway/pipeline'
@@ -52,7 +53,8 @@ describe('Gateway key vault and pipeline', () => {
     prices: { input: number | null; output: number | null } = {
       input: 100_000,
       output: 200_000
-    }
+    },
+    freeNotBilled = false
   ): void => {
     store.setOpenAICompatibleConfig(
       {
@@ -60,6 +62,7 @@ describe('Gateway key vault and pipeline', () => {
         origin,
         modelId: 'configured-model',
         privateAddressConfirmation: null,
+        freeNotBilled,
         inputPriceNanoUsdPerMillion: prices.input,
         outputPriceNanoUsdPerMillion: prices.output
       },
@@ -77,6 +80,46 @@ describe('Gateway key vault and pipeline', () => {
     vault.setEnabled(key.id, true)
     return key.id
   }
+
+  it('migrates legacy zero prices to the explicit not-billed setting', () => {
+    const legacyPath = join(directory, 'legacy.sqlite')
+    new LocalStore(legacyPath).close()
+    const legacyDatabase = new Database(legacyPath)
+    legacyDatabase.exec(`
+      ALTER TABLE gateway_requests DROP COLUMN not_billed_by_provider;
+      ALTER TABLE gateway_provider_config RENAME TO gateway_provider_config_current;
+      CREATE TABLE gateway_provider_config (
+        provider TEXT PRIMARY KEY NOT NULL CHECK (provider = 'openai-compatible'),
+        endpoint_url TEXT NOT NULL CHECK (length(endpoint_url) <= 2048),
+        origin TEXT NOT NULL CHECK (length(origin) <= 512),
+        model_id TEXT NOT NULL CHECK (length(model_id) BETWEEN 1 AND 128),
+        private_address_confirmation TEXT,
+        input_price_nano_usd_per_million INTEGER
+          CHECK (input_price_nano_usd_per_million IS NULL OR input_price_nano_usd_per_million >= 0),
+        output_price_nano_usd_per_million INTEGER
+          CHECK (output_price_nano_usd_per_million IS NULL OR output_price_nano_usd_per_million >= 0),
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO gateway_provider_config VALUES (
+        'openai-compatible', 'https://api.example.test/v1', 'https://api.example.test',
+        'configured-model', NULL, 0, 0, '2026-01-01T00:00:00.000Z'
+      );
+      DROP TABLE gateway_provider_config_current;
+      DELETE FROM schema_migrations WHERE version = 12;
+    `)
+    legacyDatabase.close()
+
+    const upgradedStore = new LocalStore(legacyPath)
+    try {
+      expect(upgradedStore.getOpenAICompatibleConfig()).toMatchObject({
+        freeNotBilled: true,
+        inputPriceNanoUsdPerMillion: null,
+        outputPriceNanoUsdPerMillion: null
+      })
+    } finally {
+      upgradedStore.close()
+    }
+  })
 
   it('encrypts the stored value and only returns masked key metadata', () => {
     const key = vault.addKey({ label: 'Personal', secret: 'private-test-secret-value' })
@@ -219,6 +262,114 @@ describe('Gateway key vault and pipeline', () => {
       costNanoUsd: 0,
       errorCode: 'budget_exceeded'
     })
+  })
+
+  it('records an explicit not-billed call without cost metering or a paid budget', async () => {
+    configureCompatible('https://api.example.test', { input: null, output: null }, true)
+    expect(store.getOpenAICompatibleConfig()).toMatchObject({
+      freeNotBilled: true,
+      inputPriceNanoUsdPerMillion: null,
+      outputPriceNanoUsdPerMillion: null
+    })
+    const keyId = createReadyCompatibleKey()
+    vault.setMonthlyBudget({ keyId, monthlyBudgetNanoUsd: 0 })
+    vault.setEnabled(keyId, true)
+    expect(vault.getKey(keyId).status).toBe('enabled')
+    const compatible = createProvider('openai-compatible', async function* () {
+      yield 'No-charge response'
+      return { inputTokens: 10, outputTokens: 4, source: 'reported' }
+    })
+    const pipeline = new GatewayPipeline(store, vault, {
+      gemini: createProvider('gemini', async function* () {
+        yield 'unused'
+        return { inputTokens: 0, outputTokens: 0 }
+      }),
+      ollama: createProvider('ollama', async function* () {
+        yield 'unused'
+        return { inputTokens: 0, outputTokens: 0 }
+      }),
+      openaiCompatible: compatible
+    })
+
+    await pipeline.run(
+      {
+        requestId: randomUUID(),
+        taskId: randomUUID(),
+        provider: 'openai-compatible',
+        keyId,
+        modelId: 'configured-model',
+        prompt: 'hello'
+      },
+      () => {}
+    )
+
+    expect(compatible.calls).toBe(1)
+    expect(store.listGatewayRequests()[0]).toMatchObject({
+      status: 'success',
+      usageSource: 'reported',
+      costNanoUsd: 0,
+      notBilledByProvider: true
+    })
+    expect(
+      store.getGatewayCostGroups(new Date().toISOString().slice(0, 7) + '-01').byProvider
+    ).toContainEqual(
+      expect.objectContaining({
+        label: 'openai-compatible',
+        costNanoUsd: 0,
+        notBilledByProvider: true
+      })
+    )
+  })
+
+  it('keeps request caps active for not-billed compatible requests', async () => {
+    configureCompatible('https://api.example.test', { input: null, output: null }, true)
+    const keyId = createReadyCompatibleKey()
+    vault.setMonthlyBudget({ keyId, monthlyBudgetNanoUsd: 0 })
+    vault.setEnabled(keyId, true)
+    const compatible = createProvider('openai-compatible', async function* () {
+      yield 'Not billed'
+      return { inputTokens: 2, outputTokens: 2, source: 'reported' }
+    })
+    const pipeline = new GatewayPipeline(
+      store,
+      vault,
+      {
+        gemini: createProvider('gemini', async function* () {
+          yield 'unused'
+          return { inputTokens: 0, outputTokens: 0 }
+        }),
+        ollama: createProvider('ollama', async function* () {
+          yield 'unused'
+          return { inputTokens: 0, outputTokens: 0 }
+        }),
+        openaiCompatible: compatible
+      },
+      () => {},
+      { now: () => 1_000 }
+    )
+
+    for (let index = 0; index < 6; index += 1) {
+      const request = pipeline.run(
+        {
+          requestId: randomUUID(),
+          taskId: randomUUID(),
+          provider: 'openai-compatible',
+          keyId,
+          modelId: 'configured-model',
+          prompt: `request ${index}`
+        },
+        () => {}
+      )
+      if (index < 5) await request
+      else {
+        await expect(request).rejects.toMatchObject({ code: 'rate_limited' })
+      }
+    }
+
+    expect(compatible.calls).toBe(5)
+    expect(store.listGatewayRequests().filter((request) => request.status === 'blocked')).toEqual([
+      expect.objectContaining({ errorCode: 'rate_limited', notBilledByProvider: true })
+    ])
   })
 
   it('revokes an origin-bound key and never calls the provider after the endpoint origin changes', async () => {
