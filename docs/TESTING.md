@@ -1,8 +1,8 @@
 # ORBIT testing and manual checks
 
 Commands below run from the project root in PowerShell. Validation results
-listed here are the latest recorded repository evidence before this docs-only
-pass; this documentation change has not rerun tests.
+listed here are the latest recorded repository evidence; see the implementation
+status and task report for the current run.
 
 ## Automated commands
 
@@ -35,15 +35,19 @@ For isolated coverage, use the relevant selectors:
 npx vitest run tests/policy.test.ts tests/action-hash.test.ts tests/trusted-sender.test.ts
 npx vitest run tests/gateway.test.ts tests/gateway-adapters.test.ts tests/gateway-service-cancellation.test.ts
 npx vitest run tests/brain.test.ts tests/brain-injection.test.ts tests/store.test.ts
+npx vitest run tests/conversation-chat-service.test.ts tests/gateway-request-registry.test.ts tests/store.test.ts
 npx vitest run tests/code-agent
 npx vitest run tests/voice
 npx vitest run tests/system.test.ts tests/tools.test.ts
 ```
 
-The recorded baseline was `npm run typecheck`, `npm test` (30 files, 198
-passed, 1 skipped), `npm run build`, `npm run build:unpack`, plus
-`npm run eval:routing`. This is historical output; no command was run for this
-documentation-only request.
+The Step 3B backend change was validated with `npm test` (37 files, 249 passed,
+1 skipped), `npm run build` (including both TypeScript typechecks and Electron
+build), and targeted ESLint on changed TypeScript files. `npm run dev` and
+manual live-UI checks were not run. The previously recorded baseline was
+`npm run typecheck`, `npm test` (30 files, 198 passed, 1 skipped),
+`npm run build`, `npm run build:unpack`, plus `npm run eval:routing`; these
+historical results are not a substitute for validation of later code changes.
 
 ## Manual checks
 
@@ -58,6 +62,8 @@ microphone or real CLI manual check is claimed as confirmed by this document.
    stream a local request and inspect the request log. If testing Gemini, use a
    disposable key, check masked display, request approval/destination, then
    revoke it and separately invalidate it at the provider.
+   The current Gateway page is still a provider test surface; a complete
+   conversation-history shell has not been manually verified.
 3. **Brain and memory:** with Ollama models available, test a plain question,
    a safe permissioned action, cancellation, and memory review/promotion/delete.
    Remove a required local model and check for an explicit failure, not a

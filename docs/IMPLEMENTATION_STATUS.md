@@ -13,12 +13,12 @@ implementation from verification:
 - **Deprecated** — replaced by a newer decision or deliberately no longer used.
 
 No live-UI manual check was confirmed for this status snapshot. Therefore no UI
-feature is marked **Verified**. The most recent recorded automated validation
-before this documentation pass is `npm run typecheck`, `npm test` (30 files,
-198 passed, 1 skipped), `npm run build`, `npm run build:unpack`, and
-`npm run eval:routing`; see the relevant recorded results in
-[`eval-results.md`](./eval-results.md). These are historical results, not tests
-run for this documentation change.
+feature is marked **Verified**. Current Step 3B backend validation: `npm test`
+(37 files, 249 passed, 1 skipped), `npm run build` (including both TypeScript
+typechecks and Electron build), and targeted ESLint on changed TypeScript files
+all passed. `npm run dev` and manual live-UI checks were not run. Earlier
+recorded `npm run build:unpack` and `npm run eval:routing` results are
+historical; see [`eval-results.md`](./eval-results.md).
 
 ## Current foundations
 
@@ -28,10 +28,12 @@ run for this documentation change.
 | Five-tier policy, action-hash-bound approvals and cancellation rules | Verified | `src/main/policy/`; `tests/policy.test.ts`, `tests/action-hash.test.ts`, `tests/brain.test.ts`, `tests/gateway-service-cancellation.test.ts` | Tier 3 remains click-approved, never voice-approved; not a claim that future actions are already registered. |
 | SQLite store, task metadata and audit chain | Verified | `src/main/store/database.ts`; `tests/store.test.ts` | User-facing full backup/restore and physical secure erase are not implemented/guaranteed. |
 | Gateway backend: Ollama/Gemini, request controls and cancellation | Verified | `src/main/gateway/`; `tests/gateway-adapters.test.ts`, `tests/gateway.test.ts`, `tests/gateway-service-cancellation.test.ts` | Live UI/provider configuration has not been manually confirmed; no OpenAI-compatible adapter. |
+| Conversation persistence, chat IPC and sender-bound cancellation | Verified | `src/main/conversation/chat-service.ts`, `src/main/gateway/request-registry.ts`, `src/main/store/database.ts`, `src/main/index.ts`; `tests/conversation-chat-service.test.ts`, `tests/gateway-request-registry.test.ts`, `tests/store.test.ts` | Backend tests pass; the full history-oriented renderer shell and its manual UI check are still pending. |
 | Local Brain, quarantine and voice-source trust boundary | Verified | `src/main/brain/`; `tests/brain.test.ts`, `tests/brain-injection.test.ts`, `tests/voice/voice-capture.test.ts` | Current model routing accuracy is limited; see recorded held-out results. |
 | Restricted Code Agent runner and output safety | Verified | `src/main/tools/code-agent/`, `src/native/launcher/`; `tests/code-agent/process-runner.test.ts`, `tests/code-agent/output-safety.test.ts`, `tests/code-agent/task-service.test.ts` | Verified only within the tested Windows configuration and threat model; no exclusive-folder or universal network-isolation guarantee. |
 | Voice capture-helper protocol | Verified | `src/main/voice/`, `src/native/voice/`; `tests/voice/audio-protocol.test.ts`, `tests/voice/voice-capture.test.ts`, `tests/voice/model-manifest.test.ts` | Fake-helper/protocol evidence only; no live-microphone, STT, TTS, wake-word or meeting verification. |
 | Existing Gateway, Brain, Memory, Tools, Timeline, Settings and Code Agent screens | Implemented | Renderer components under `src/renderer/src/components/`; component evidence includes `tests/gateway-default.test.tsx`, `tests/memory-voice.test.tsx`, `tests/code-agent/task-card.test.tsx` | Automated component evidence is not a user-confirmed live-UI check. |
+| Full conversation-history chat shell | Planned | Conversation storage and chat APIs are available in `src/shared/conversation.ts`, `src/preload/index.ts` and `src/main/conversation/chat-service.ts` | The current Gateway page remains a provider test surface; history controls and full chat rendering are not implemented or manually verified. |
 | Current Settings diagnostics controls | Implemented | `src/renderer/src/components/Settings.tsx`, `src/main/system/windows-system-adapter.ts`; `tests/system.test.ts` | Current probes are not the requested CPU/core/RAM/GPU/free-disk/Ollama profile. |
 | Router quality and held-out evaluation | Partial | `src/main/brain/intent-router.ts`; `tests/routing-eval.test.ts`; exact recorded metrics in `docs/eval-results.md` | Recorded v3/v4 model-routed accuracy/plan validity are too low to treat model routing as reliable. Deterministic-first remains in effect. |
 | Product-wide task ledger | Planned | Code Agent task service and metadata history are partial prerequisites | Core target: unified real status, history and cancellation across task types. |

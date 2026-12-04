@@ -22,8 +22,10 @@ ollama pull nomic-embed-text
 To confirm exact model requirements and errors, see
 `src/main/gateway/adapters/ollama.ts`, `src/main/brain/memory-service.ts`,
 `tests/gateway-adapters.test.ts` and `tests/brain.test.ts`. There is no
-application-managed model catalog, signed model manifest for these Ollama
-models, automatic download/verification flow or GPU resource planner.
+model download manager, signed model manifest for these Ollama models,
+automatic download/verification flow or GPU resource planner. The main process
+lists the configured Ollama model when available and Gemini when an enabled,
+healthy key exists; it does not discover arbitrary model variants.
 
 The continuation spec requires measuring actual CPU, cores, RAM, GPU/VRAM,
 free disk and runtime availability before recommending models. ORBIT does not
@@ -34,13 +36,16 @@ models and does not recommend additional model sizes for a user's device.
 
 - Local chat and embedding requests are sent to the local Ollama service; memory
   vectors and content remain in ORBIT's local SQLite store.
+- Conversation history is stored in local SQLite without encryption at rest.
+  Chat requests include only the selected conversation's bounded recent
+  history; the service does not add other conversations, memories or files.
+  Voice transcript messages are stored only when “remember voice chat” is on.
 - Memory and vectors are not sent to Gemini by the current Brain path.
 - Gemini is an optional cloud provider. The API key is encrypted with Electron
   `safeStorage` in the main process; only masked key metadata is shown in the
-  renderer. Gemini prompts require the applicable on-screen approval and may
-  send the prompt text to Google. Do not include private file, clipboard,
-  screenshot, web or CLI content unless the user has reviewed and approved the
-  outbound content.
+  renderer. Gemini chat requires on-screen approval displaying the exact
+  current-conversation text and provider, and may send that text to Google.
+  No other conversation, memory or file is included implicitly.
 - There is no OpenAI-compatible adapter yet. Cloud speech, cloud embeddings,
   STT, TTS, wake-word inference and meeting transcription are not implemented.
 

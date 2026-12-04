@@ -7,8 +7,10 @@ and voice trust boundary. Wider product scope never weakens these controls.
 
 ## v1.0 — Core
 
-1. **Chat shell** — Desktop chat with conversation history, streaming, safe
-   rendering, configured-model selection and stop-generation.
+1. **Chat shell** — Desktop conversation-only chat with persisted history,
+   streaming, safe plain-text rendering, configured-model selection and
+   stop-generation. Chat cannot call tools; Brain remains reachable for plans
+   and tasks. Inline plan, approval and task cards are later work.
 2. **Orbital status view** — Lightweight status driven only by real backend
    events; accessible text status, reduced motion and no simulated activity.
 3. **Providers and gateway** — Ollama, Gemini and one configurable

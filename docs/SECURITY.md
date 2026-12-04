@@ -20,6 +20,7 @@ renderer is not trusted with Node APIs or provider secrets.
 | Threat | Current defenses | Residual risk / limit |
 | --- | --- | --- |
 | Prompt or content injection | Retrieved content is represented as untrusted data; Brain validates routes/plans against registered tools and schemas; voice is tagged separately and cannot assert a tier; CLI output is sanitized and never routed into the planner. Evidence: `tests/brain-injection.test.ts`, `tests/code-agent/output-safety.test.ts`, `tests/voice/voice-capture.test.ts`. | Model behavior is probabilistic; quarantine is not a universal semantic detector. All tool execution still requires the main-process policy path. |
+| Chat data overreach | Chat requests are schema-validated, tool use is explicitly disabled, and only the active conversation's bounded recent messages are composed into the request. Cloud approval shows the exact outbound text and provider. The renderer cannot choose a voice source; the trusted caller supplies it, and voice messages are persisted only with consent. Evidence: `tests/conversation-chat-service.test.ts`, `tests/store.test.ts`. | Chat history is local but unencrypted at rest. Cloud approval authorizes sending the shown conversation text to the provider; users must still review it. |
 | Malicious plugin or tool | Built-in manifests are startup-registered, strict and sealable; duplicate IDs/invalid tiers are rejected; tools get validated parameters. Evidence: `tests/policy.test.ts`, `tests/tools.test.ts`. | There is no third-party plugin installation or per-plugin OS isolation. A malicious in-process built-in module is inside the trusted process and could compromise it. External plugins remain deferred. |
 | Secret leakage | Gateway keys are stored via Electron `safeStorage`, decrypted in the main process at request time, masked in UI and excluded from logs; Code Agent environment is rebuilt from an allowlist and does not inherit host secrets; output key-shaped strings are redacted. Evidence: `tests/gateway.test.ts`, `tests/code-agent/process-runner.test.ts`, `tests/code-agent/output-safety.test.ts`. | Secrets may still be exposed by a compromised main process, OS account, provider, or other same-user process. Logging/redaction tests do not prove every secret pattern is detected. |
 | Unsafe command execution | Tools use manifest-derived permissions and validated structured inputs; Code Agent uses fixed executable paths, argument arrays, `shell: false`, a pinned launcher, resource limits and explicit approval. Evidence: `tests/policy.test.ts`, `tests/code-agent/cli-detection.test.ts`, `tests/code-agent/process-runner.test.ts`. | The current runner supports only its registered adapters; it is not a general safe shell. The broader developer workflow and diff-application step are incomplete. |
@@ -54,8 +55,22 @@ network-isolation guarantee. The executable is unsigned.
 
 - Provider credentials never enter renderer state as plaintext and are not
   logged.
-- Conversation and memory data are stored locally in SQLite; the database is
-  not documented as encrypted at rest.
+- Conversation and memory data are stored locally in SQLite; conversation
+  history is unencrypted at rest. The current composer and stored-message cap
+  is 100,000 characters, conversation titles are capped at 120 characters,
+  history is capped at 500 conversations and 500 messages per conversation,
+  and only the latest 50 messages may enter a chat prompt.
+- Conversation titles and model identifiers are bounded plain-text values;
+  renderer output must remain text, never interpreted as HTML.
+- Voice transcripts are not saved to chat history unless “remember voice chat”
+  is enabled. The source is selected by the trusted main-process call path.
+- Gemini sends only the selected conversation's prompt text after on-screen
+  approval; the approval details are the exact text sent. Other conversations,
+  memories and files are not implicitly included.
+- Conversation delete/clear uses SQLite `secure_delete`, WAL checkpointing and
+  `VACUUM`. This removes ordinary database copies where SQLite can control
+  them, but cannot guarantee forensic erasure from SSD wear-leveling,
+  snapshots, backups or external copies.
 - Code Agent history stores metadata only by default. If output retention is
   enabled, output is redacted; disabling retention clears saved content.
 - Raw voice frames are not persisted by default. No raw-audio opt-in retention

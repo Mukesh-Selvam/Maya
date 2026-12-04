@@ -79,8 +79,18 @@ main process and the renderer receives masked metadata only. Cloud prompts
 require the applicable user approval; see [`LOCAL_AI.md`](./LOCAL_AI.md).
 
 Local Ollama supplies `llama3.2` chat and `nomic-embed-text` memory embeddings.
-Embeddings and local memories are stored in SQLite. There is no model download
-manager or general provider catalog.
+Embeddings and local memories are stored in SQLite. The main process exposes a
+configured-model catalog for available Ollama and enabled, healthy Gemini
+configurations; it does not dynamically discover model variants or download
+models.
+
+Conversation IPC uses UUID request IDs and binds cancellation to the trusted
+Electron sender. The chat service loads only the selected conversation's
+bounded recent history and explicitly disables tools. Gemini's existing
+approval receives the exact outbound conversation text; memories, files and
+other conversations are not added. The backend persists partial responses and
+marks them stopped on cancellation or incomplete after a crash. Voice source
+is assigned by the trusted main-process call path, not by renderer input.
 
 ## Tools and Code Agent
 
@@ -117,6 +127,14 @@ encrypted database or a user-facing backup/restore feature.
 hotkeys, and creates the window. Closing the window keeps the app resident in
 the tray. The single-instance lock routes a second launch to the existing
 window. Shutdown disposes native helpers before exit.
+
+Conversation titles and messages are stored locally in SQLite without
+encryption at rest. Voice transcript messages are stored only when the
+“remember voice chat” setting is enabled. Deleting conversations and clearing
+history use SQLite secure-delete, WAL checkpointing and `VACUUM`, but this is
+not a guarantee of forensic erasure on SSDs, snapshots or backups. The current
+Gateway screen remains a provider test surface; a complete history-oriented
+chat shell is still planned.
 
 ## Current gaps
 

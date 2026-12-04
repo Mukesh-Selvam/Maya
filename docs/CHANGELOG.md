@@ -14,6 +14,11 @@ roadmap entry.
   selected actions.
 - Added local Ollama and opt-in Gemini gateway paths, masked/encrypted key
   management, budgets, request metering and local embeddings.
+- Added bounded local conversation persistence and search, archive/restore,
+  secure-delete/clear paths, trusted-sender chat cancellation, streaming
+  recovery states, and a configured-model catalog. The current Gateway screen
+  is still a provider test surface; the full history-oriented chat shell is
+  planned.
 - Added Brain planning with manifest validation, untrusted-content quarantine,
   local memory search and user-controlled memory retention.
 - Added permissioned Windows system/tools integrations and read-only control
@@ -32,8 +37,9 @@ roadmap entry.
 ## Planned, not released
 
 - Code Agent Phase 10e exact-diff approval, controlled copy-out and revert.
-- Chat history shell, event-driven orbital status UI and global command palette.
-- OpenAI-compatible provider and configurable model catalog.
+- Full chat history shell, event-driven orbital status UI and global command
+  palette.
+- OpenAI-compatible provider and user-configurable provider/model catalog.
 - STT, TTS, push-to-talk and wake word (wake-word choice awaits bakeoff review).
 - Product-wide task ledger, centralized permissions/approval view, hardware
   profile diagnostics, backup/export and restore.
