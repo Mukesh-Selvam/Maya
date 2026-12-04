@@ -288,7 +288,10 @@ function Gateway(): React.JSX.Element {
         </div>
         <div className="chat-messages" aria-live="polite">
           {messages.length === 0 ? (
-            <p className="setting-description">Choose a provider and send a prompt to begin.</p>
+            <p className="setting-description">
+              Chat is for conversation only. Use Brain for plans and tasks. Inline plan, approval,
+              and task cards are planned for a later milestone.
+            </p>
           ) : (
             messages.map((message) => (
               <article className={`chat-message ${message.role}`} key={message.id}>
@@ -303,7 +306,7 @@ function Gateway(): React.JSX.Element {
             key={request.id}
             request={request}
             busy={busyApprovalId === request.id}
-            details={activePrompt}
+            details={request.details ?? activePrompt}
             onDecision={(requestId, actionHash, approved) => {
               void respondToApproval(requestId, actionHash, approved)
             }}

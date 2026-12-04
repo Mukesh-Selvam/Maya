@@ -29,10 +29,23 @@ import {
   GatewayKeyEnabledSchema,
   GatewayKeyIdSchema,
   GatewayKeySchema,
+  GatewayModelSchema,
   GatewayStreamEventSchema,
   GatewayUpdateEventSchema,
   RotateGatewayKeySchema
 } from '../shared/gateway'
+import {
+  ChatCancelRequestSchema,
+  ChatCancelResultSchema,
+  ConversationChatRequestSchema,
+  ConversationIdSchema,
+  ConversationListQuerySchema,
+  ConversationMessageSchema,
+  ConversationMessagesQuerySchema,
+  ConversationSearchSchema,
+  ConversationStreamEventSchema,
+  ConversationSummarySchema
+} from '../shared/conversation'
 import {
   ApprovalResponseSchema,
   DemoActionResultSchema,
@@ -165,6 +178,10 @@ const orbitApi: OrbitApi = {
       const result: unknown = await ipcRenderer.invoke('gateway:get-dashboard')
       return GatewayDashboardSchema.parse(result)
     },
+    getModels: async () => {
+      const result: unknown = await ipcRenderer.invoke('gateway:get-models')
+      return z.array(GatewayModelSchema).parse(result)
+    },
     addKey: async (input) => {
       const validatedInput = AddGatewayKeySchema.parse(input)
       const result: unknown = await ipcRenderer.invoke('gateway:add-key', validatedInput)
@@ -225,6 +242,100 @@ const orbitApi: OrbitApi = {
       }
       ipcRenderer.on('gateway:request-logged', listener)
       return () => ipcRenderer.removeListener('gateway:request-logged', listener)
+    }
+  },
+  conversations: {
+    list: async (includeArchived = false) => {
+      const input = ConversationListQuerySchema.parse({ includeArchived })
+      const result: unknown = await ipcRenderer.invoke('conversations:list', input)
+      return z.array(ConversationSummarySchema).parse(result)
+    },
+    search: async (query) => {
+      const input = ConversationSearchSchema.parse({ query })
+      const result: unknown = await ipcRenderer.invoke('conversations:search', input)
+      return z.array(ConversationSummarySchema).parse(result)
+    },
+    create: async () => {
+      const result: unknown = await ipcRenderer.invoke('conversations:create')
+      return ConversationSummarySchema.parse(result)
+    },
+    loadMessages: async (conversationId, beforeMessageId, limit) => {
+      const input = ConversationMessagesQuerySchema.parse({
+        conversationId,
+        ...(beforeMessageId ? { beforeMessageId } : {}),
+        ...(limit !== undefined ? { limit } : {})
+      })
+      const result: unknown = await ipcRenderer.invoke('conversations:load-messages', input)
+      return z.array(ConversationMessageSchema).parse(result)
+    },
+    archive: async (conversationId) => {
+      const input = ConversationIdSchema.parse({ conversationId })
+      const result: unknown = await ipcRenderer.invoke('conversations:archive', input)
+      return z.undefined().parse(result)
+    },
+    restore: async (conversationId) => {
+      const input = ConversationIdSchema.parse({ conversationId })
+      const result: unknown = await ipcRenderer.invoke('conversations:restore', input)
+      return z.undefined().parse(result)
+    },
+    delete: async (conversationId) => {
+      const input = ConversationIdSchema.parse({ conversationId })
+      const result: unknown = await ipcRenderer.invoke('conversations:delete', input)
+      return z.undefined().parse(result)
+    },
+    clearAll: async () => {
+      const result: unknown = await ipcRenderer.invoke('conversations:clear-all')
+      return z.undefined().parse(result)
+    }
+  },
+  chat: {
+    sendMessage: async (request, onEvent) => {
+      const validatedRequest = ConversationChatRequestSchema.parse(request)
+      await new Promise<void>((resolve, reject) => {
+        let invocationCompleted = false
+        let terminalReceived = false
+        let finished = false
+        const finish = (error?: unknown): void => {
+          if (finished) return
+          finished = true
+          ipcRenderer.removeListener('chat:event', listener)
+          if (error === undefined) resolve()
+          else reject(error)
+        }
+        const settleIfReady = (): void => {
+          if (invocationCompleted && terminalReceived) finish()
+        }
+        const listener = (_event: IpcRendererEvent, rawEvent: unknown): void => {
+          try {
+            const streamEvent = ConversationStreamEventSchema.parse(rawEvent)
+            if (streamEvent.requestId !== validatedRequest.requestId) return
+            onEvent(streamEvent)
+            if (
+              streamEvent.type === 'done' ||
+              streamEvent.type === 'error' ||
+              streamEvent.type === 'stopped'
+            ) {
+              terminalReceived = true
+              settleIfReady()
+            }
+          } catch (error) {
+            finish(error)
+          }
+        }
+        ipcRenderer.on('chat:event', listener)
+        ipcRenderer
+          .invoke('chat:send', validatedRequest)
+          .then(() => {
+            invocationCompleted = true
+            settleIfReady()
+          })
+          .catch(finish)
+      })
+    },
+    cancel: async (requestId) => {
+      const input = ChatCancelRequestSchema.parse({ requestId })
+      const result: unknown = await ipcRenderer.invoke('chat:cancel', input)
+      return ChatCancelResultSchema.parse(result).cancelled
     }
   },
   tools: {

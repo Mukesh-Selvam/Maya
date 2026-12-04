@@ -13,6 +13,17 @@ import {
   type CodeAgentTask
 } from '../../shared/code-agent'
 import { redactCodeAgentSecrets, sanitizeCodeAgentText } from '../../shared/code-agent-output'
+import {
+  CONVERSATION_LIMITS,
+  ConversationCompletionSchema,
+  ConversationMessageSchema,
+  ConversationSourceSchema,
+  ConversationSummarySchema,
+  type ConversationCompletion,
+  type ConversationMessage,
+  type ConversationSource,
+  type ConversationSummary
+} from '../../shared/conversation'
 
 const GENESIS_HASH = '0'.repeat(64)
 
@@ -257,6 +268,60 @@ const migrations = [
       CREATE INDEX gateway_requests_key_created_at
         ON gateway_requests(key_id, created_at);
     `
+  },
+  {
+    version: 9,
+    sql: `
+      ALTER TABLE conversations ADD COLUMN archived_at TEXT;
+      ALTER TABLE messages
+        ADD COLUMN source TEXT NOT NULL DEFAULT 'typed'
+        CHECK (source IN ('typed', 'voice'));
+      ALTER TABLE messages
+        ADD COLUMN completion_state TEXT NOT NULL DEFAULT 'complete'
+        CHECK (completion_state IN ('complete', 'streaming', 'stopped', 'incomplete'));
+
+      CREATE INDEX conversations_updated_at
+        ON conversations(archived_at, updated_at DESC);
+
+      CREATE TRIGGER conversations_limit_insert
+        BEFORE INSERT ON conversations
+        WHEN (SELECT count(*) FROM conversations) >= 500
+        BEGIN
+          SELECT RAISE(ABORT, 'The conversation limit has been reached.');
+        END;
+
+      CREATE TRIGGER conversations_title_limit_insert
+        BEFORE INSERT ON conversations
+        WHEN length(NEW.title) > 120
+        BEGIN
+          SELECT RAISE(ABORT, 'Conversation titles cannot exceed 120 characters.');
+        END;
+
+      CREATE TRIGGER conversations_title_limit_update
+        BEFORE UPDATE OF title ON conversations
+        WHEN length(NEW.title) > 120
+        BEGIN
+          SELECT RAISE(ABORT, 'Conversation titles cannot exceed 120 characters.');
+        END;
+
+      CREATE TRIGGER messages_limits_insert
+        BEFORE INSERT ON messages
+        WHEN length(NEW.content) > 100000
+          OR (SELECT count(*) FROM messages WHERE conversation_id = NEW.conversation_id) >= 500
+          OR (SELECT coalesce(sum(length(content)), 0) FROM messages) + length(NEW.content) > 20000000
+        BEGIN
+          SELECT RAISE(ABORT, 'Conversation message storage limit exceeded.');
+        END;
+
+      CREATE TRIGGER messages_limits_update
+        BEFORE UPDATE OF content ON messages
+        WHEN length(NEW.content) > 100000
+          OR (SELECT coalesce(sum(length(content)), 0) FROM messages WHERE id <> NEW.id)
+               + length(NEW.content) > 20000000
+        BEGIN
+          SELECT RAISE(ABORT, 'Conversation message storage limit exceeded.');
+        END;
+    `
   }
 ] as const
 
@@ -456,6 +521,25 @@ interface BrainMemoryRow {
   created_at: string
 }
 
+interface ConversationRow {
+  id: string
+  title: string
+  created_at: string
+  updated_at: string
+  archived_at: string | null
+  message_count: number
+}
+
+interface ConversationMessageRow {
+  id: string
+  conversation_id: string
+  role: 'user' | 'assistant'
+  content: string
+  source: ConversationSource
+  completion_state: ConversationCompletion
+  created_at: string
+}
+
 export interface GatewayCostGroups {
   byProvider: Array<{ id: string; label: string; costNanoUsd: number }>
   byTool: Array<{ id: string; label: string; costNanoUsd: number }>
@@ -555,6 +639,7 @@ export class LocalStore {
     }
 
     this.database = database
+    this.markInterruptedConversationResponses()
   }
 
   initializeSettings(
@@ -809,6 +894,355 @@ export class LocalStore {
         saveRedactedOutput: row.save_redacted_output === 1
       })
     )
+  }
+
+  createConversation(id: string, title = 'New conversation'): ConversationSummary {
+    const conversationId = z.string().uuid().parse(id)
+    const safeTitle = this.normalizeConversationTitle(title)
+    const now = new Date().toISOString()
+    this.database
+      .prepare(
+        `INSERT INTO conversations (id, title, created_at, updated_at, archived_at)
+         VALUES (?, ?, ?, ?, NULL)`
+      )
+      .run(conversationId, safeTitle, now, now)
+    appendAuditEntry(this.database, 'conversation.created', { conversationId })
+    const summary = this.getConversation(conversationId)
+    if (!summary) throw new Error('The created conversation could not be loaded.')
+    return summary
+  }
+
+  getConversation(conversationId: string): ConversationSummary | undefined {
+    const id = z.string().uuid().parse(conversationId)
+    const row = this.database
+      .prepare(
+        `SELECT c.id, c.title, c.created_at, c.updated_at, c.archived_at,
+                count(m.id) AS message_count
+         FROM conversations c
+         LEFT JOIN messages m ON m.conversation_id = c.id
+         WHERE c.id = ?
+         GROUP BY c.id`
+      )
+      .get(id) as ConversationRow | undefined
+    return row ? this.toConversationSummary(row) : undefined
+  }
+
+  listConversations(includeArchived = false): ConversationSummary[] {
+    const rows = this.database
+      .prepare(
+        `SELECT c.id, c.title, c.created_at, c.updated_at, c.archived_at,
+                count(m.id) AS message_count
+         FROM conversations c
+         LEFT JOIN messages m ON m.conversation_id = c.id
+         ${includeArchived ? '' : 'WHERE c.archived_at IS NULL'}
+         GROUP BY c.id
+         ORDER BY c.updated_at DESC, c.id DESC
+         LIMIT ?`
+      )
+      .all(CONVERSATION_LIMITS.maxConversations) as ConversationRow[]
+    return rows.map((row) => this.toConversationSummary(row))
+  }
+
+  searchConversations(query: string): ConversationSummary[] {
+    const term = z.string().trim().min(1).max(CONVERSATION_LIMITS.searchChars).parse(query)
+    const rows = this.database
+      .prepare(
+        `SELECT c.id, c.title, c.created_at, c.updated_at, c.archived_at,
+                count(m.id) AS message_count
+         FROM conversations c
+         LEFT JOIN messages m ON m.conversation_id = c.id
+         WHERE c.archived_at IS NULL
+           AND (
+             instr(lower(c.title), lower(?)) > 0
+             OR EXISTS (
+               SELECT 1 FROM messages search_messages
+               WHERE search_messages.conversation_id = c.id
+                 AND search_messages.role = 'user'
+                 AND instr(lower(search_messages.content), lower(?)) > 0
+             )
+           )
+         GROUP BY c.id
+         ORDER BY c.updated_at DESC, c.id DESC
+         LIMIT ?`
+      )
+      .all(term, term, CONVERSATION_LIMITS.maxConversations) as ConversationRow[]
+    return rows.map((row) => this.toConversationSummary(row))
+  }
+
+  listConversationMessages(
+    conversationId: string,
+    beforeMessageId?: string,
+    limit: number = CONVERSATION_LIMITS.defaultPageSize
+  ): ConversationMessage[] {
+    const id = z.string().uuid().parse(conversationId)
+    if (!Number.isInteger(limit) || limit < 1 || limit > CONVERSATION_LIMITS.maxPageSize) {
+      throw new Error(
+        `Conversation message page size must be between 1 and ${CONVERSATION_LIMITS.maxPageSize}.`
+      )
+    }
+    if (!this.getConversation(id)) throw new Error('The conversation was not found.')
+
+    let rows: ConversationMessageRow[]
+    if (beforeMessageId) {
+      const cursorId = z.string().uuid().parse(beforeMessageId)
+      const cursor = this.database
+        .prepare(
+          `SELECT created_at, id FROM messages
+           WHERE id = ? AND conversation_id = ? AND role IN ('user', 'assistant')`
+        )
+        .get(cursorId, id) as { created_at: string; id: string } | undefined
+      if (!cursor) throw new Error('The conversation message cursor was not found.')
+      rows = this.database
+        .prepare(
+          `SELECT id, conversation_id, role, content, source, completion_state, created_at
+           FROM messages
+           WHERE conversation_id = ? AND role IN ('user', 'assistant')
+             AND (created_at < ? OR (created_at = ? AND id < ?))
+           ORDER BY created_at DESC, id DESC
+           LIMIT ?`
+        )
+        .all(id, cursor.created_at, cursor.created_at, cursor.id, limit) as ConversationMessageRow[]
+    } else {
+      rows = this.database
+        .prepare(
+          `SELECT id, conversation_id, role, content, source, completion_state, created_at
+           FROM messages
+           WHERE conversation_id = ? AND role IN ('user', 'assistant')
+           ORDER BY created_at DESC, id DESC
+           LIMIT ?`
+        )
+        .all(id, limit) as ConversationMessageRow[]
+    }
+
+    return rows.reverse().map((row) => this.toConversationMessage(row))
+  }
+
+  getConversationContext(conversationId: string): ConversationMessage[] {
+    const id = z.string().uuid().parse(conversationId)
+    const conversation = this.getConversation(id)
+    if (!conversation || conversation.archivedAt !== null) {
+      throw new Error('The conversation is missing or archived.')
+    }
+    const rows = this.database
+      .prepare(
+        `SELECT id, conversation_id, role, content, source, completion_state, created_at
+         FROM messages
+         WHERE conversation_id = ? AND role IN ('user', 'assistant')
+           AND completion_state != 'streaming'
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?`
+      )
+      .all(id, CONVERSATION_LIMITS.maxContextMessages) as ConversationMessageRow[]
+    return rows.reverse().map((row) => this.toConversationMessage(row))
+  }
+
+  appendConversationUserMessage(input: {
+    id: string
+    conversationId: string
+    content: string
+    source: ConversationSource
+  }): ConversationMessage | null {
+    const id = z.string().uuid().parse(input.id)
+    const conversationId = z.string().uuid().parse(input.conversationId)
+    const content = z
+      .string()
+      .trim()
+      .min(1)
+      .max(CONVERSATION_LIMITS.messageChars)
+      .parse(input.content)
+    const source = ConversationSourceSchema.parse(input.source)
+    if (source === 'voice' && !this.getSettings().rememberVoiceChatInMemory) return null
+
+    const now = new Date().toISOString()
+    this.database.transaction(() => {
+      const conversation = this.getConversation(conversationId)
+      if (!conversation || conversation.archivedAt !== null) {
+        throw new Error('The conversation is missing or archived.')
+      }
+      const previousUserMessages = this.database
+        .prepare(
+          `SELECT count(*) AS count FROM messages
+           WHERE conversation_id = ? AND role = 'user'`
+        )
+        .get(conversationId) as { count: number }
+      this.database
+        .prepare(
+          `INSERT INTO messages
+            (id, conversation_id, role, content, created_at, source, completion_state)
+           VALUES (?, ?, 'user', ?, ?, ?, 'complete')`
+        )
+        .run(id, conversationId, content, now, source)
+      const title =
+        previousUserMessages.count === 0
+          ? this.normalizeConversationTitle(content)
+          : conversation.title
+      this.database
+        .prepare('UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?')
+        .run(title, now, conversationId)
+      appendAuditEntry(this.database, 'conversation.message_saved', {
+        conversationId,
+        messageId: id,
+        role: 'user',
+        source,
+        characters: [...content].length
+      })
+    })()
+    return this.getConversationMessage(id) ?? null
+  }
+
+  startConversationAssistantMessage(input: {
+    id: string
+    conversationId: string
+    source: ConversationSource
+  }): ConversationMessage | null {
+    const id = z.string().uuid().parse(input.id)
+    const conversationId = z.string().uuid().parse(input.conversationId)
+    const source = ConversationSourceSchema.parse(input.source)
+    if (source === 'voice' && !this.getSettings().rememberVoiceChatInMemory) return null
+    const now = new Date().toISOString()
+    const conversation = this.getConversation(conversationId)
+    if (!conversation || conversation.archivedAt !== null) {
+      throw new Error('The conversation is missing or archived.')
+    }
+    this.database
+      .prepare(
+        `INSERT INTO messages
+          (id, conversation_id, role, content, created_at, source, completion_state)
+         VALUES (?, ?, 'assistant', '', ?, ?, 'streaming')`
+      )
+      .run(id, conversationId, now, source)
+    this.database
+      .prepare('UPDATE conversations SET updated_at = ? WHERE id = ?')
+      .run(now, conversationId)
+    appendAuditEntry(this.database, 'conversation.response_started', {
+      conversationId,
+      messageId: id,
+      source
+    })
+    return this.getConversationMessage(id) ?? null
+  }
+
+  appendConversationAssistantText(messageId: string, conversationId: string, text: string): void {
+    const id = z.string().uuid().parse(messageId)
+    const parentId = z.string().uuid().parse(conversationId)
+    const delta = z.string().max(CONVERSATION_LIMITS.messageChars).parse(text)
+    const row = this.database
+      .prepare(
+        `SELECT content, completion_state FROM messages
+         WHERE id = ? AND conversation_id = ? AND role = 'assistant'`
+      )
+      .get(id, parentId) as { content: string; completion_state: string } | undefined
+    if (!row || row.completion_state !== 'streaming') {
+      throw new Error('The assistant message is not streaming.')
+    }
+    if (row.content.length + delta.length > CONVERSATION_LIMITS.messageChars) {
+      throw new Error('The assistant response exceeded the saved message limit.')
+    }
+    this.database
+      .prepare(
+        `UPDATE messages SET content = content || ?
+         WHERE id = ? AND conversation_id = ? AND completion_state = 'streaming'`
+      )
+      .run(delta, id, parentId)
+  }
+
+  resetConversationAssistantText(messageId: string, conversationId: string): void {
+    const id = z.string().uuid().parse(messageId)
+    const parentId = z.string().uuid().parse(conversationId)
+    const result = this.database
+      .prepare(
+        `UPDATE messages SET content = ''
+         WHERE id = ? AND conversation_id = ? AND role = 'assistant'
+           AND completion_state = 'streaming'`
+      )
+      .run(id, parentId)
+    if (result.changes === 0) throw new Error('The assistant message is not streaming.')
+  }
+
+  finishConversationAssistantMessage(
+    messageId: string,
+    conversationId: string,
+    completion: Exclude<ConversationCompletion, 'streaming'>
+  ): void {
+    const id = z.string().uuid().parse(messageId)
+    const parentId = z.string().uuid().parse(conversationId)
+    const state = ConversationCompletionSchema.exclude(['streaming']).parse(completion)
+    const row = this.database
+      .prepare(
+        `SELECT length(content) AS characters FROM messages
+         WHERE id = ? AND conversation_id = ? AND role = 'assistant'
+           AND completion_state = 'streaming'`
+      )
+      .get(id, parentId) as { characters: number } | undefined
+    if (!row) throw new Error('The assistant message is not streaming.')
+    this.database
+      .prepare(
+        `UPDATE messages SET completion_state = ?
+         WHERE id = ? AND conversation_id = ? AND completion_state = 'streaming'`
+      )
+      .run(state, id, parentId)
+    this.database
+      .prepare('UPDATE conversations SET updated_at = ? WHERE id = ?')
+      .run(new Date().toISOString(), parentId)
+    appendAuditEntry(this.database, 'conversation.response_finished', {
+      conversationId: parentId,
+      messageId: id,
+      completion: state,
+      characters: row.characters
+    })
+  }
+
+  archiveConversation(conversationId: string): void {
+    const id = z.string().uuid().parse(conversationId)
+    const now = new Date().toISOString()
+    const result = this.database
+      .prepare(
+        `UPDATE conversations SET archived_at = ?, updated_at = ?
+         WHERE id = ? AND archived_at IS NULL`
+      )
+      .run(now, now, id)
+    if (result.changes === 0) throw new Error('The active conversation was not found.')
+    appendAuditEntry(this.database, 'conversation.archived', { conversationId: id })
+  }
+
+  restoreConversation(conversationId: string): void {
+    const id = z.string().uuid().parse(conversationId)
+    const result = this.database
+      .prepare(
+        `UPDATE conversations SET archived_at = NULL, updated_at = ?
+         WHERE id = ? AND archived_at IS NOT NULL`
+      )
+      .run(new Date().toISOString(), id)
+    if (result.changes === 0) throw new Error('The archived conversation was not found.')
+    appendAuditEntry(this.database, 'conversation.restored', { conversationId: id })
+  }
+
+  deleteConversation(conversationId: string): void {
+    const id = z.string().uuid().parse(conversationId)
+    const result = this.database.prepare('DELETE FROM conversations WHERE id = ?').run(id)
+    if (result.changes === 0) throw new Error('The conversation was not found.')
+    appendAuditEntry(this.database, 'conversation.deleted', { conversationId: id })
+    this.securelyPurgeDeletedRows()
+  }
+
+  clearConversations(conversationIds: string[]): number {
+    const ids = z
+      .array(z.string().uuid())
+      .max(CONVERSATION_LIMITS.maxConversations)
+      .parse(conversationIds)
+    const uniqueIds = [...new Set(ids)]
+    if (uniqueIds.length === 0) return 0
+    const placeholders = uniqueIds.map(() => '?').join(', ')
+    const result = this.database
+      .prepare(`DELETE FROM conversations WHERE id IN (${placeholders})`)
+      .run(...uniqueIds)
+    if (result.changes > 0) {
+      appendAuditEntry(this.database, 'conversation.history_cleared', {
+        conversations: result.changes
+      })
+      this.securelyPurgeDeletedRows()
+    }
+    return result.changes
   }
 
   createGatewayKey(input: {
@@ -1252,8 +1686,85 @@ export class LocalStore {
     const result = this.database.pragma('wal_checkpoint(TRUNCATE)') as
       Array<{ busy: number }> | undefined
     if (!result || result.some((checkpoint) => checkpoint.busy !== 0)) {
-      throw new Error('SQLite could not securely checkpoint deleted Code Agent output.')
+      throw new Error('SQLite could not securely checkpoint deleted local data.')
     }
+  }
+
+  private markInterruptedConversationResponses(): void {
+    const row = this.database
+      .prepare(
+        `SELECT count(*) AS count FROM messages
+         WHERE role = 'assistant' AND completion_state = 'streaming'`
+      )
+      .get() as { count: number }
+    if (row.count === 0) return
+    this.database
+      .prepare(
+        `UPDATE messages SET completion_state = 'incomplete'
+         WHERE role = 'assistant' AND completion_state = 'streaming'`
+      )
+      .run()
+    appendAuditEntry(this.database, 'conversation.responses_recovered', {
+      count: row.count
+    })
+  }
+
+  private getConversationMessage(messageId: string): ConversationMessage | undefined {
+    const id = z.string().uuid().parse(messageId)
+    const row = this.database
+      .prepare(
+        `SELECT id, conversation_id, role, content, source, completion_state, created_at
+         FROM messages
+         WHERE id = ? AND role IN ('user', 'assistant')`
+      )
+      .get(id) as ConversationMessageRow | undefined
+    return row ? this.toConversationMessage(row) : undefined
+  }
+
+  private toConversationSummary(row: ConversationRow): ConversationSummary {
+    return ConversationSummarySchema.parse({
+      id: row.id,
+      title: row.title,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      archivedAt: row.archived_at,
+      messageCount: row.message_count
+    })
+  }
+
+  private toConversationMessage(row: ConversationMessageRow): ConversationMessage {
+    return ConversationMessageSchema.parse({
+      id: row.id,
+      conversationId: row.conversation_id,
+      role: row.role,
+      content: row.content,
+      source: row.source,
+      completion: row.completion_state,
+      createdAt: row.created_at
+    })
+  }
+
+  private normalizeConversationTitle(value: string): string {
+    const normalized = z.string().parse(value).normalize('NFC')
+    const visible = [...normalized]
+      .map((character) => {
+        const codePoint = character.codePointAt(0) ?? 0
+        return codePoint <= 0x1f ||
+          (codePoint >= 0x7f && codePoint <= 0x9f) ||
+          (codePoint >= 0x202a && codePoint <= 0x202e) ||
+          (codePoint >= 0x2066 && codePoint <= 0x2069)
+          ? ' '
+          : character
+      })
+      .join('')
+      .replace(/\s+/g, ' ')
+      .trim()
+    let title = ''
+    for (const character of visible) {
+      if (title.length + character.length > CONVERSATION_LIMITS.titleChars) break
+      title += character
+    }
+    return title || 'New conversation'
   }
 
   private toStoredToolJob(row: ToolJobRow): StoredToolJob {

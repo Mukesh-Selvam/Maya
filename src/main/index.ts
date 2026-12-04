@@ -36,10 +36,25 @@ import {
   GatewayKeySchema,
   GatewayKeyEnabledSchema,
   GatewayKeyIdSchema,
+  GatewayModelSchema,
   GatewayStreamEventSchema,
   GatewayUpdateEventSchema,
   RotateGatewayKeySchema
 } from '../shared/gateway'
+import {
+  ChatCancelRequestSchema,
+  ChatCancelResultSchema,
+  ConversationChatRequestSchema,
+  ConversationClearParamsSchema,
+  ConversationIdSchema,
+  ConversationListQuerySchema,
+  ConversationMessageSchema,
+  ConversationMessagesQuerySchema,
+  ConversationSearchSchema,
+  ConversationStreamEventSchema,
+  ConversationSummarySchema,
+  type ConversationStreamEvent
+} from '../shared/conversation'
 import {
   ApprovedFolderIdSchema,
   ApprovedFolderSchema,
@@ -70,6 +85,8 @@ import { GeminiAdapter } from './gateway/adapters/gemini'
 import { OllamaAdapter } from './gateway/adapters/ollama'
 import { GatewayKeyVault } from './gateway/key-vault'
 import { GatewayService } from './gateway/service'
+import { GatewayRequestRegistry } from './gateway/request-registry'
+import { ConversationChatService } from './conversation/chat-service'
 import { GEMINI_CHAT_PARAMS_SCHEMA, OLLAMA_CHAT_PARAMS_SCHEMA } from './gateway/pipeline'
 import { ApprovalCoordinator } from './policy/approval-coordinator'
 import { engageKillSwitch, KillSwitch } from './policy/kill-switch'
@@ -135,6 +152,7 @@ let tray: Tray | null = null
 let localStore: LocalStore | null = null
 let policyEngine: PolicyEngine | null = null
 let gatewayService: GatewayService | null = null
+let conversationChatService: ConversationChatService | null = null
 let approvedFolderAccess: ApprovedFolderAccess | null = null
 let jobQueue: PersistentJobQueue | null = null
 let toolPluginLoader: ToolPluginLoader | null = null
@@ -162,6 +180,12 @@ const gatewayKeyIdArgumentsSchema = z.tuple([GatewayKeyIdSchema])
 const gatewayKeyEnabledArgumentsSchema = z.tuple([GatewayKeyEnabledSchema])
 const gatewayBudgetArgumentsSchema = z.tuple([GatewayBudgetSchema])
 const gatewayChatArgumentsSchema = z.tuple([GatewayChatRequestSchema])
+const conversationListArgumentsSchema = z.tuple([ConversationListQuerySchema])
+const conversationSearchArgumentsSchema = z.tuple([ConversationSearchSchema])
+const conversationMessagesArgumentsSchema = z.tuple([ConversationMessagesQuerySchema])
+const conversationIdArgumentsSchema = z.tuple([ConversationIdSchema])
+const conversationChatArgumentsSchema = z.tuple([ConversationChatRequestSchema])
+const chatCancelArgumentsSchema = z.tuple([ChatCancelRequestSchema])
 const approvedFolderIdArgumentsSchema = z.tuple([ApprovedFolderIdSchema])
 const toolJobIdArgumentsSchema = z.tuple([ToolJobIdSchema])
 const reminderIdArgumentsSchema = z.tuple([ReminderIdSchema])
@@ -178,6 +202,7 @@ const codeAgentRevertCancelArgumentsSchema = z.tuple([CodeAgentRevertCancelSchem
 const voiceMutedArgumentsSchema = z.tuple([z.boolean()])
 const killSwitch = new KillSwitch()
 const approvalCoordinator = new ApprovalCoordinator(randomUUID)
+const activeGatewayRequests = new GatewayRequestRegistry()
 
 const getPolicyState = (): PolicyState =>
   PolicyStateSchema.parse({
@@ -281,6 +306,19 @@ const initializeCodeAgentProcessRunner = async (): Promise<void> => {
 const requireGatewayService = (): GatewayService => {
   if (!gatewayService) throw new Error('The gateway is not initialized.')
   return gatewayService
+}
+
+const requireConversationChatService = (): ConversationChatService => {
+  if (!conversationChatService) {
+    throw new Error('The conversation chat service is not initialized.')
+  }
+  return conversationChatService
+}
+
+const cancelConversationRequests = (conversationId: string): void => {
+  for (const request of activeGatewayRequests.cancelConversation(conversationId)) {
+    approvalCoordinator.cancelTask(request.taskId)
+  }
 }
 
 const requireApprovedFolderAccess = (): ApprovedFolderAccess => {
@@ -434,6 +472,39 @@ const initializePolicyEngine = (): void => {
     ]
   })
   manifests.register({
+    id: 'conversations',
+    actions: [
+      {
+        id: 'archive',
+        name: 'Archive conversation',
+        description: 'Hide a saved conversation. This action can be undone.',
+        tier: 1,
+        inputSchema: ConversationIdSchema
+      },
+      {
+        id: 'restore',
+        name: 'Restore conversation',
+        description: 'Restore a previously archived conversation. This action can be undone.',
+        tier: 1,
+        inputSchema: ConversationIdSchema
+      },
+      {
+        id: 'delete',
+        name: 'Permanently delete conversation',
+        description: 'Permanently delete a conversation and its saved messages.',
+        tier: 3,
+        inputSchema: ConversationIdSchema
+      },
+      {
+        id: 'clear',
+        name: 'Permanently clear chat history',
+        description: 'Permanently delete the selected set of saved conversations and messages.',
+        tier: 3,
+        inputSchema: ConversationClearParamsSchema
+      }
+    ]
+  })
+  manifests.register({
     id: 'code-agent',
     actions: [
       {
@@ -502,7 +573,7 @@ const initializePolicyEngine = (): void => {
 
 const initializeGatewayService = (): void => {
   const store = requireStore()
-  gatewayService = new GatewayService(
+  const service = new GatewayService(
     store,
     new GatewayKeyVault(store, safeStorage, randomUUID),
     requirePolicyEngine(),
@@ -512,6 +583,8 @@ const initializeGatewayService = (): void => {
     () => new Date(),
     requireToolPluginLoader()
   )
+  gatewayService = service
+  conversationChatService = new ConversationChatService(store, service, randomUUID)
 }
 
 const initializeBrainService = (): void => {
@@ -644,6 +717,9 @@ const setKillSwitch = (enabled: boolean): PolicyState => {
       () => brainService?.cancelAllPlans(),
       () => jobQueue?.cancelActive()
     )
+    for (const request of activeGatewayRequests.cancelAll()) {
+      approvalCoordinator.cancelTask(request.taskId)
+    }
     updateTrayMenu()
     broadcastPolicyState()
     requireStore().appendAuditEntry('policy.kill_switch', { enabled: true })
@@ -940,6 +1016,12 @@ const registerGatewayIpc = (): void => {
     return GatewayDashboardSchema.parse(await requireGatewayService().getDashboard())
   })
 
+  ipcMain.handle('gateway:get-models', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    noArgumentsSchema.parse(args)
+    return z.array(GatewayModelSchema).parse(await requireGatewayService().getModels())
+  })
+
   ipcMain.handle('gateway:add-key', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
     requireTrustedMainWindow(event)
     const [input] = addGatewayKeyArgumentsSchema.parse(args)
@@ -985,15 +1067,245 @@ const registerGatewayIpc = (): void => {
     async (event: IpcMainInvokeEvent, ...args: unknown[]): Promise<void> => {
       requireTrustedMainWindow(event)
       const [request] = gatewayChatArgumentsSchema.parse(args)
-      await requireGatewayService().streamChat(request, (streamEvent) => {
-        const validatedEvent = GatewayStreamEventSchema.parse(streamEvent)
-        if (!event.sender.isDestroyed()) {
-          event.sender.send('gateway:chat:event', validatedEvent)
-        }
+      const active = activeGatewayRequests.register({
+        requestId: request.requestId,
+        taskId: request.taskId,
+        ownerId: event.sender.id,
+        conversationId: null
       })
+      let terminalSent = false
+      try {
+        await requireGatewayService().streamChat(
+          request,
+          (streamEvent) => {
+            const validatedEvent = GatewayStreamEventSchema.parse(streamEvent)
+            if (validatedEvent.type === 'done' || validatedEvent.type === 'error') {
+              terminalSent = true
+            }
+            if (!event.sender.isDestroyed()) {
+              event.sender.send('gateway:chat:event', validatedEvent)
+            }
+          },
+          { allowTools: false, signal: active.controller.signal }
+        )
+      } finally {
+        const result = activeGatewayRequests.finish(request.requestId, event.sender.id)
+        if (result === 'cancelled' && !terminalSent && !event.sender.isDestroyed()) {
+          event.sender.send(
+            'gateway:chat:event',
+            GatewayStreamEventSchema.parse({
+              requestId: request.requestId,
+              type: 'error',
+              code: 'cancelled',
+              message: 'Generation was stopped.'
+            })
+          )
+        }
+      }
       z.undefined().parse(undefined)
     }
   )
+}
+
+const registerConversationIpc = (): void => {
+  ipcMain.handle('conversations:list', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [{ includeArchived }] = conversationListArgumentsSchema.parse(args)
+    return z
+      .array(ConversationSummarySchema)
+      .parse(requireStore().listConversations(includeArchived))
+  })
+
+  ipcMain.handle('conversations:search', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [{ query }] = conversationSearchArgumentsSchema.parse(args)
+    return z.array(ConversationSummarySchema).parse(requireStore().searchConversations(query))
+  })
+
+  ipcMain.handle('conversations:create', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    noArgumentsSchema.parse(args)
+    return ConversationSummarySchema.parse(requireStore().createConversation(randomUUID()))
+  })
+
+  ipcMain.handle('conversations:load-messages', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [{ conversationId, beforeMessageId, limit }] =
+      conversationMessagesArgumentsSchema.parse(args)
+    return z
+      .array(ConversationMessageSchema)
+      .parse(requireStore().listConversationMessages(conversationId, beforeMessageId, limit))
+  })
+
+  ipcMain.handle('conversations:archive', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [input] = conversationIdArgumentsSchema.parse(args)
+    await requirePolicyEngine().execute({
+      toolId: 'conversations',
+      actionId: 'archive',
+      taskId: randomUUID(),
+      params: input,
+      execute: (params) => {
+        const { conversationId } = ConversationIdSchema.parse(params)
+        cancelConversationRequests(conversationId)
+        requireStore().archiveConversation(conversationId)
+      },
+      undo: (params) => {
+        const { conversationId } = ConversationIdSchema.parse(params)
+        requireStore().restoreConversation(conversationId)
+      }
+    })
+    return z.undefined().parse(undefined)
+  })
+
+  ipcMain.handle('conversations:restore', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [input] = conversationIdArgumentsSchema.parse(args)
+    await requirePolicyEngine().execute({
+      toolId: 'conversations',
+      actionId: 'restore',
+      taskId: randomUUID(),
+      params: input,
+      execute: (params) => {
+        const { conversationId } = ConversationIdSchema.parse(params)
+        requireStore().restoreConversation(conversationId)
+      },
+      undo: (params) => {
+        const { conversationId } = ConversationIdSchema.parse(params)
+        requireStore().archiveConversation(conversationId)
+      }
+    })
+    return z.undefined().parse(undefined)
+  })
+
+  ipcMain.handle('conversations:delete', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [input] = conversationIdArgumentsSchema.parse(args)
+    await requirePolicyEngine().execute({
+      toolId: 'conversations',
+      actionId: 'delete',
+      taskId: randomUUID(),
+      params: input,
+      approvalDetails: 'Permanently delete this conversation and all of its saved messages.',
+      execute: (params) => {
+        const { conversationId } = ConversationIdSchema.parse(params)
+        cancelConversationRequests(conversationId)
+        requireStore().deleteConversation(conversationId)
+      }
+    })
+    return z.undefined().parse(undefined)
+  })
+
+  ipcMain.handle(
+    'conversations:clear-all',
+    async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+      requireTrustedMainWindow(event)
+      noArgumentsSchema.parse(args)
+      const conversationIds = requireStore()
+        .listConversations(true)
+        .map((conversation) => conversation.id)
+        .sort()
+      if (conversationIds.length === 0) return z.undefined().parse(undefined)
+      const params = ConversationClearParamsSchema.parse({ conversationIds })
+      await requirePolicyEngine().execute({
+        toolId: 'conversations',
+        actionId: 'clear',
+        taskId: randomUUID(),
+        params,
+        approvalDetails: `Permanently delete all ${conversationIds.length} conversations and their saved messages.`,
+        execute: (rawParams) => {
+          const { conversationIds: approvedIds } = ConversationClearParamsSchema.parse(rawParams)
+          const currentIds = requireStore()
+            .listConversations(true)
+            .map((conversation) => conversation.id)
+            .sort()
+          if (
+            approvedIds.length !== currentIds.length ||
+            approvedIds.some((id, index) => id !== currentIds[index])
+          ) {
+            throw new Error('Chat history changed during approval. Review the clear request again.')
+          }
+          for (const id of approvedIds) cancelConversationRequests(id)
+          requireStore().clearConversations(approvedIds)
+        }
+      })
+      return z.undefined().parse(undefined)
+    }
+  )
+}
+
+const registerChatIpc = (): void => {
+  ipcMain.handle('chat:cancel', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [{ requestId }] = chatCancelArgumentsSchema.parse(args)
+    const result = activeGatewayRequests.cancel(requestId, event.sender.id)
+    if (result.cancelled && result.taskId) approvalCoordinator.cancelTask(result.taskId)
+    return ChatCancelResultSchema.parse({ cancelled: result.cancelled })
+  })
+
+  ipcMain.handle('chat:send', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [request] = conversationChatArgumentsSchema.parse(args)
+    const active = activeGatewayRequests.register({
+      requestId: request.requestId,
+      taskId: request.taskId,
+      ownerId: event.sender.id,
+      conversationId: request.conversationId
+    })
+    let terminalSent = false
+    const emit = (rawEvent: ConversationStreamEvent): void => {
+      const streamEvent = ConversationStreamEventSchema.parse(rawEvent)
+      if (
+        streamEvent.type === 'done' ||
+        streamEvent.type === 'error' ||
+        streamEvent.type === 'stopped'
+      ) {
+        terminalSent = true
+      }
+      if (!event.sender.isDestroyed()) event.sender.send('chat:event', streamEvent)
+    }
+    try {
+      await requireConversationChatService().sendMessage(
+        request,
+        'typed',
+        active.controller,
+        () => activeGatewayRequests.finish(request.requestId, event.sender.id),
+        emit
+      )
+    } catch (error) {
+      const finish = activeGatewayRequests.finish(request.requestId, event.sender.id)
+      if (!terminalSent) {
+        if (finish === 'cancelled') {
+          emit({ requestId: request.requestId, type: 'stopped' })
+        } else {
+          emit({
+            requestId: request.requestId,
+            type: 'error',
+            code: 'chat_error',
+            message:
+              error instanceof Error
+                ? error.message.slice(0, 256)
+                : 'ORBIT could not complete the request.'
+          })
+        }
+      }
+    } finally {
+      if (!terminalSent) {
+        const finish = activeGatewayRequests.finish(request.requestId, event.sender.id)
+        if (finish === 'cancelled') {
+          emit({ requestId: request.requestId, type: 'stopped' })
+        } else {
+          emit({
+            requestId: request.requestId,
+            type: 'error',
+            code: 'chat_error',
+            message: 'The chat request ended without a final status.'
+          })
+        }
+      }
+      z.undefined().parse(undefined)
+    }
+  })
 }
 
 const registerBrainIpc = (): void => {
@@ -1425,6 +1737,8 @@ if (!hasSingleInstanceLock) {
       registerPolicyIpc()
       registerCodeAgentIpc()
       registerGatewayIpc()
+      registerConversationIpc()
+      registerChatIpc()
       registerBrainIpc()
       registerVoiceIpc()
       registerToolsIpc()

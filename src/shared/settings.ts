@@ -6,6 +6,7 @@ import type { SystemApi } from './system'
 import type { BrainApi } from './brain'
 import type { CodeAgentApi } from './code-agent'
 import type { VoiceApi } from './voice'
+import type { ChatApi, ConversationApi } from './conversation'
 
 export const HOTKEY_ACCELERATORS = [
   'Alt+M',
@@ -63,6 +64,8 @@ export interface OrbitApi {
   }
   policy: PolicyApi
   gateway: GatewayApi
+  conversations: ConversationApi
+  chat: ChatApi
   tools: ToolApi
   system: SystemApi
   brain: BrainApi

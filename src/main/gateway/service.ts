@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import {
   GatewayChatRequestSchema,
+  GatewayModelSchema,
   type GatewayDashboard,
-  type GatewayKey
+  type GatewayKey,
+  type GatewayModel
 } from '../../shared/gateway'
 import { PolicyDeniedError, PolicyEngine } from '../policy/policy-engine'
 import { LocalStore } from '../store/database'
@@ -65,6 +67,43 @@ export class GatewayService {
     }
   }
 
+  async getModels(): Promise<GatewayModel[]> {
+    const models: GatewayModel[] = []
+    try {
+      await this.ollama.validate()
+      models.push(
+        GatewayModelSchema.parse({
+          id: 'ollama',
+          provider: 'ollama',
+          model: this.ollama.model,
+          keyIds: [],
+          localOnly: true,
+          requiresApproval: false
+        })
+      )
+    } catch (error) {
+      if (!(error instanceof GatewayProviderError)) throw error
+    }
+
+    const readyKeyIds = this.vault
+      .listKeys()
+      .filter((key) => key.status === 'enabled' && key.health === 'healthy')
+      .map((key) => key.id)
+    if (readyKeyIds.length > 0) {
+      models.push(
+        GatewayModelSchema.parse({
+          id: 'gemini',
+          provider: 'gemini',
+          model: this.gemini.model,
+          keyIds: readyKeyIds,
+          localOnly: false,
+          requiresApproval: true
+        })
+      )
+    }
+    return models
+  }
+
   addKey(input: unknown): GatewayKey {
     return this.vault.addKey(input)
   }
@@ -103,7 +142,7 @@ export class GatewayService {
   async streamChat(
     rawRequest: unknown,
     emit: (event: GatewayStreamEvent) => void,
-    options: { allowTools?: boolean; signal?: AbortSignal } = {}
+    options: { allowTools?: boolean; signal?: AbortSignal; onStart?: () => void } = {}
   ): Promise<void> {
     const request = GatewayChatRequestSchema.parse(rawRequest)
     try {
@@ -113,8 +152,11 @@ export class GatewayService {
           actionId: 'gemini-chat',
           taskId: request.taskId,
           params: { keyId: request.keyId, prompt: request.prompt },
+          approvalDetails: request.prompt,
+          isCancelled: () => options.signal?.aborted === true,
           execute: async (params) => {
             const validated = GEMINI_CHAT_PARAMS_SCHEMA.parse(params)
+            options.onStart?.()
             await this.pipeline.run(
               { ...request, keyId: validated.keyId, prompt: validated.prompt },
               emit,
@@ -129,8 +171,10 @@ export class GatewayService {
           actionId: 'ollama-chat',
           taskId: request.taskId,
           params: { prompt: request.prompt },
+          isCancelled: () => options.signal?.aborted === true,
           execute: async (params) => {
             const validated = OLLAMA_CHAT_PARAMS_SCHEMA.parse(params)
+            options.onStart?.()
             await this.pipeline.run(
               { ...request, prompt: validated.prompt },
               emit,

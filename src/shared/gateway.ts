@@ -3,6 +3,18 @@ import { z } from 'zod'
 export const GatewayProviderSchema = z.enum(['gemini', 'ollama'])
 export type GatewayProviderId = z.infer<typeof GatewayProviderSchema>
 
+export const GatewayModelSchema = z
+  .object({
+    id: z.string().min(1).max(256),
+    provider: GatewayProviderSchema,
+    model: z.string().trim().min(1).max(128),
+    keyIds: z.array(z.string().uuid()).max(500),
+    localOnly: z.boolean(),
+    requiresApproval: z.boolean()
+  })
+  .strict()
+export type GatewayModel = z.infer<typeof GatewayModelSchema>
+
 export const GatewayKeyHealthSchema = z.enum(['unknown', 'healthy', 'invalid', 'unavailable'])
 export type GatewayKeyHealth = z.infer<typeof GatewayKeyHealthSchema>
 
@@ -181,6 +193,7 @@ export type GatewayUpdateEvent = z.infer<typeof GatewayUpdateEventSchema>
 
 export interface GatewayApi {
   getDashboard(): Promise<GatewayDashboard>
+  getModels(): Promise<GatewayModel[]>
   addKey(input: AddGatewayKeyInput): Promise<GatewayKey>
   validateKey(keyId: string): Promise<GatewayKey>
   rotateKey(keyId: string, secret: string): Promise<GatewayKey>

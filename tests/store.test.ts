@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -5,6 +6,7 @@ import Database from 'better-sqlite3'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { LocalStore } from '../src/main/store/database'
 import type { CodeAgentTask } from '../src/shared/code-agent'
+import { CONVERSATION_LIMITS } from '../src/shared/conversation'
 
 describe('LocalStore', () => {
   let directory: string
@@ -75,6 +77,187 @@ describe('LocalStore', () => {
     const reopenedStore = new LocalStore(databasePath)
     expect(reopenedStore.getSettings().rememberVoiceChatInMemory).toBe(true)
     reopenedStore.close()
+  })
+
+  it('stores bounded conversation history, searches with parameters, and supports archive undo', () => {
+    const store = new LocalStore(databasePath)
+    store.initializeSettings({ startWithWindows: false })
+    const first = store.createConversation(randomUUID())
+    const firstMessage = store.appendConversationUserMessage({
+      id: randomUUID(),
+      conversationId: first.id,
+      content: '  Find the percent % marker \u202e safely  ',
+      source: 'typed'
+    })
+    expect(firstMessage?.content).toBe('Find the percent % marker \u202e safely')
+    expect(store.getConversation(first.id)?.title).toBe('Find the percent % marker safely')
+
+    const assistant = store.startConversationAssistantMessage({
+      id: randomUUID(),
+      conversationId: first.id,
+      source: 'typed'
+    })
+    expect(assistant?.completion).toBe('streaming')
+    store.appendConversationAssistantText(assistant!.id, first.id, 'Partial answer')
+    store.finishConversationAssistantMessage(assistant!.id, first.id, 'complete')
+
+    const second = store.createConversation(randomUUID())
+    store.appendConversationUserMessage({
+      id: randomUUID(),
+      conversationId: second.id,
+      content: 'An unrelated message',
+      source: 'typed'
+    })
+    expect(store.searchConversations('%').map(({ id }) => id)).toEqual([first.id])
+    expect(store.searchConversations("%' OR 1=1 --")).toEqual([])
+    expect(store.listConversationMessages(first.id, undefined, 2).map(({ role }) => role)).toEqual([
+      'user',
+      'assistant'
+    ])
+
+    store.archiveConversation(first.id)
+    expect(store.listConversations().map(({ id }) => id)).toEqual([second.id])
+    expect(
+      store.listConversations(true).find(({ id }) => id === first.id)?.archivedAt
+    ).not.toBeNull()
+    store.restoreConversation(first.id)
+    expect(store.listConversations().map(({ id }) => id)).toContain(first.id)
+
+    store.close()
+  })
+
+  it('limits conversation fields and message pages', () => {
+    const store = new LocalStore(databasePath)
+    store.initializeSettings({ startWithWindows: false })
+    const conversation = store.createConversation(
+      randomUUID(),
+      'x'.repeat(CONVERSATION_LIMITS.titleChars + 10)
+    )
+    expect(conversation.title).toHaveLength(CONVERSATION_LIMITS.titleChars)
+    expect(store.createConversation(randomUUID(), '😀'.repeat(130)).title).toBe('😀'.repeat(60))
+    expect(() => store.listConversationMessages(conversation.id, undefined, 21)).toThrow(
+      'Conversation message page size'
+    )
+    expect(() =>
+      store.appendConversationUserMessage({
+        id: randomUUID(),
+        conversationId: conversation.id,
+        content: 'x'.repeat(CONVERSATION_LIMITS.messageChars + 1),
+        source: 'typed'
+      })
+    ).toThrow()
+
+    const assistant = store.startConversationAssistantMessage({
+      id: randomUUID(),
+      conversationId: conversation.id,
+      source: 'typed'
+    })
+    expect(assistant).not.toBeNull()
+    store.appendConversationAssistantText(assistant!.id, conversation.id, '😀'.repeat(30_000))
+    expect(() =>
+      store.appendConversationAssistantText(assistant!.id, conversation.id, '😀'.repeat(20_001))
+    ).toThrow('The assistant response exceeded the saved message limit.')
+    store.close()
+  })
+
+  it('enforces the conversation-count ceiling', () => {
+    const store = new LocalStore(databasePath)
+    store.initializeSettings({ startWithWindows: false })
+    for (let index = 0; index < CONVERSATION_LIMITS.maxConversations; index += 1) {
+      store.createConversation(randomUUID())
+    }
+
+    expect(() => store.createConversation(randomUUID())).toThrow()
+    expect(store.listConversations()).toHaveLength(CONVERSATION_LIMITS.maxConversations)
+    store.close()
+  })
+
+  it('persists voice transcript messages only after consent is enabled', () => {
+    const store = new LocalStore(databasePath)
+    store.initializeSettings({ startWithWindows: false })
+    const conversation = store.createConversation(randomUUID())
+    expect(
+      store.appendConversationUserMessage({
+        id: randomUUID(),
+        conversationId: conversation.id,
+        content: 'A private voice transcript',
+        source: 'voice'
+      })
+    ).toBeNull()
+    expect(store.listConversationMessages(conversation.id)).toEqual([])
+
+    store.saveSettings({ ...store.getSettings(), rememberVoiceChatInMemory: true })
+    expect(
+      store.appendConversationUserMessage({
+        id: randomUUID(),
+        conversationId: conversation.id,
+        content: 'A consented voice transcript',
+        source: 'voice'
+      })
+    ).toMatchObject({ source: 'voice', role: 'user' })
+    store.close()
+  })
+
+  it('marks interrupted assistant streams incomplete after reopening', () => {
+    const store = new LocalStore(databasePath)
+    store.initializeSettings({ startWithWindows: false })
+    const conversation = store.createConversation(randomUUID())
+    store.appendConversationUserMessage({
+      id: randomUUID(),
+      conversationId: conversation.id,
+      content: 'Continue after restart',
+      source: 'typed'
+    })
+    const assistant = store.startConversationAssistantMessage({
+      id: randomUUID(),
+      conversationId: conversation.id,
+      source: 'typed'
+    })
+    expect(assistant).not.toBeNull()
+    store.appendConversationAssistantText(assistant!.id, conversation.id, 'Saved partial output')
+    store.close()
+
+    const reopenedStore = new LocalStore(databasePath)
+    expect(
+      reopenedStore
+        .listConversationMessages(conversation.id)
+        .find(({ role }) => role === 'assistant')
+    ).toMatchObject({
+      content: 'Saved partial output',
+      completion: 'incomplete'
+    })
+    expect(reopenedStore.listAuditEntries().map(({ action }) => action)).toContain(
+      'conversation.responses_recovered'
+    )
+    reopenedStore.close()
+  })
+
+  it('securely clears message content without copying it into audit entries', () => {
+    const store = new LocalStore(databasePath)
+    store.initializeSettings({ startWithWindows: false })
+    const marker = 'CHAT_PRIVATE_MARKER_6db0a040-93a4-4d86-b9b4-c7f227ad3a18'
+    const first = store.createConversation(randomUUID())
+    const second = store.createConversation(randomUUID())
+    store.appendConversationUserMessage({
+      id: randomUUID(),
+      conversationId: first.id,
+      content: marker,
+      source: 'typed'
+    })
+    store.appendConversationUserMessage({
+      id: randomUUID(),
+      conversationId: second.id,
+      content: 'Second private message',
+      source: 'typed'
+    })
+    expect(store.clearConversations([first.id, second.id])).toBe(2)
+    expect(JSON.stringify(store.listAuditEntries())).not.toContain(marker)
+    store.close()
+
+    const persistedBytes = readdirSync(directory)
+      .map((file) => readFileSync(join(directory, file)))
+      .reduce((all, bytes) => Buffer.concat([all, bytes]), Buffer.alloc(0))
+    expect(persistedBytes.includes(Buffer.from(marker))).toBe(false)
   })
 
   it('lists recent audit records with validated structured payloads', () => {
