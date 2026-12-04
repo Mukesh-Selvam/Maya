@@ -7,6 +7,7 @@ import Timeline from './components/Timeline'
 import Brain from './components/Brain'
 import Memory from './components/Memory'
 import CodeAgent from './components/CodeAgent'
+import AppShell, { type AppScreen } from './components/AppShell'
 import type { VoiceState } from '../../shared/voice'
 
 function VoiceControl(): React.JSX.Element {
@@ -70,79 +71,13 @@ function VoiceControl(): React.JSX.Element {
 function LiveCaption(): React.JSX.Element {
   const [caption, setCaption] = useState('')
   useEffect(() => window.orbit.voice.onCaption(setCaption), [])
-  return (
-    <p className="setting-description" aria-live="polite">
-      {caption ? `ORBIT says: ${caption}` : ''}
-    </p>
-  )
+  return <p className="setting-description">{caption ? `ORBIT says: ${caption}` : ''}</p>
 }
 
 function App(): React.JSX.Element {
-  const [page, setPage] = useState<
-    'brain' | 'memory' | 'gateway' | 'tools' | 'timeline' | 'settings' | 'code-agent'
-  >('gateway')
+  const [page, setPage] = useState<AppScreen>('gateway')
   return (
-    <>
-      <nav className="app-navigation" aria-label="Main navigation">
-        <span className="app-wordmark">ORBIT</span>
-        <button
-          type="button"
-          className={page === 'brain' ? 'active' : ''}
-          aria-current={page === 'brain' ? 'page' : undefined}
-          onClick={() => setPage('brain')}
-        >
-          Brain
-        </button>
-        <button
-          type="button"
-          className={page === 'memory' ? 'active' : ''}
-          aria-current={page === 'memory' ? 'page' : undefined}
-          onClick={() => setPage('memory')}
-        >
-          Memory
-        </button>
-        <button
-          type="button"
-          className={page === 'tools' ? 'active' : ''}
-          aria-current={page === 'tools' ? 'page' : undefined}
-          onClick={() => setPage('tools')}
-        >
-          Tools
-        </button>
-        <button
-          type="button"
-          className={page === 'code-agent' ? 'active' : ''}
-          aria-current={page === 'code-agent' ? 'page' : undefined}
-          onClick={() => setPage('code-agent')}
-        >
-          Code Agent
-        </button>
-        <button
-          type="button"
-          className={page === 'timeline' ? 'active' : ''}
-          aria-current={page === 'timeline' ? 'page' : undefined}
-          onClick={() => setPage('timeline')}
-        >
-          Timeline
-        </button>
-        <button
-          type="button"
-          className={page === 'gateway' ? 'active' : ''}
-          aria-current={page === 'gateway' ? 'page' : undefined}
-          onClick={() => setPage('gateway')}
-        >
-          Gateway
-        </button>
-        <button
-          type="button"
-          className={page === 'settings' ? 'active' : ''}
-          aria-current={page === 'settings' ? 'page' : undefined}
-          onClick={() => setPage('settings')}
-        >
-          Settings
-        </button>
-        <VoiceControl />
-      </nav>
+    <AppShell activeScreen={page} onScreenChange={setPage} actions={<VoiceControl />}>
       <LiveCaption />
       <div hidden={page !== 'brain'}>
         <Brain />
@@ -165,7 +100,7 @@ function App(): React.JSX.Element {
       <div hidden={page !== 'timeline'}>
         <Timeline />
       </div>
-    </>
+    </AppShell>
   )
 }
 

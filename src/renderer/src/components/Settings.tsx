@@ -285,7 +285,7 @@ function Settings(): React.JSX.Element {
             {voiceState?.muted ? 'Unmute microphone' : 'Mute microphone'}
           </button>
         </div>
-        <p className="setting-description" aria-live="polite">
+        <p className="setting-description">
           {voiceState?.status === 'listening'
             ? 'Microphone active. Audio stays in the local capture helper; speech recognition is not enabled yet.'
             : voiceState?.status === 'starting'
@@ -410,8 +410,10 @@ function Settings(): React.JSX.Element {
           tasks, plan runs, or approvals. “Stop everything” engages the kill switch; the hotkey does
           the same and cancels running work.
         </p>
-        <p className="setting-description" aria-live="polite">
-          {voiceCaption ? `ORBIT says: ${voiceCaption}` : 'Captions for ORBIT’s speech appear here.'}
+        <p className="setting-description">
+          {voiceCaption
+            ? `ORBIT says: ${voiceCaption}`
+            : 'Captions for ORBIT’s speech appear here.'}
         </p>
         <p className="error-message" role="alert">
           {voiceMessage}
@@ -435,7 +437,7 @@ function Settings(): React.JSX.Element {
             {policyState?.killSwitchEnabled ? 'Resume actions' : 'Engage kill switch'}
           </button>
         </div>
-        <p className="setting-description policy-status" aria-live="polite">
+        <p className="setting-description policy-status">
           {policyState?.killSwitchEnabled
             ? 'The kill switch is engaged. ORBIT will not execute actions.'
             : `${settings?.killSwitchHotkey ?? 'Alt+M'} engages the kill switch. Re-enable actions here.`}
@@ -469,9 +471,7 @@ function Settings(): React.JSX.Element {
               }}
             />
           ))}
-        <p className="audit-status" aria-live="polite">
-          {policyMessage}
-        </p>
+        <p className="audit-status">{policyMessage}</p>
         <p className="error-message" role="alert">
           {policyError ?? ''}
         </p>
@@ -518,7 +518,7 @@ function Settings(): React.JSX.Element {
           </ul>
         )}
         {diagnostics && (
-          <p className="audit-status" aria-live="polite">
+          <p className="audit-status">
             Checked {new Date(diagnostics.checkedAt).toLocaleString()}.
           </p>
         )}
@@ -544,9 +544,7 @@ function Settings(): React.JSX.Element {
             {isVerifying ? 'Verifying…' : 'Verify log'}
           </button>
         </div>
-        <p className="audit-status" aria-live="polite">
-          {auditMessage}
-        </p>
+        <p className="audit-status">{auditMessage}</p>
       </section>
 
       <p className="error-message" role="alert">

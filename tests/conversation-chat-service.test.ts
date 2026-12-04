@@ -308,6 +308,7 @@ describe('ConversationChatService', () => {
       ConversationSummarySchema.parse({
         id: randomUUID(),
         title: 'x'.repeat(CONVERSATION_LIMITS.titleChars + 1),
+        preview: '',
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         archivedAt: null,

@@ -6,6 +6,7 @@ export const CONVERSATION_LIMITS = Object.freeze({
   messageChars: 100_000,
   promptChars: 100_000,
   titleChars: 120,
+  previewChars: 160,
   maxConversations: 500,
   maxMessagesPerConversation: 500,
   maxStoredChars: 20_000_000,
@@ -30,6 +31,7 @@ export const ConversationSummarySchema = z
   .object({
     id: z.string().uuid(),
     title: z.string().min(1).max(CONVERSATION_LIMITS.titleChars),
+    preview: z.string().max(CONVERSATION_LIMITS.previewChars),
     createdAt: z.string().datetime(),
     updatedAt: z.string().datetime(),
     archivedAt: z.string().datetime().nullable(),

@@ -204,16 +204,14 @@ function Brain(): React.JSX.Element {
           messages.map((message) => (
             <article className={`brain-message ${message.role}`} key={message.id}>
               <span className="eyebrow">{message.role === 'user' ? 'YOU' : 'ORBIT'}</span>
-              <p aria-live={message.role === 'assistant' ? 'polite' : undefined}>
+              <p aria-live={message.role === 'assistant' && !busy ? 'polite' : 'off'}>
                 {message.text || (busy ? 'Thinking locally…' : '')}
               </p>
             </article>
           ))
         )}
       </section>
-      <p className="setting-description" aria-live="polite">
-        {voiceCaption ? `ORBIT says: ${voiceCaption}` : ''}
-      </p>
+      <p className="setting-description">{voiceCaption ? `ORBIT says: ${voiceCaption}` : ''}</p>
 
       {plan && (
         <section className="settings-section brain-plan" aria-labelledby="plan-title">
@@ -310,7 +308,7 @@ function Brain(): React.JSX.Element {
       )}
 
       {progress.length > 0 && (
-        <section className="settings-section brain-progress" aria-live="polite">
+        <section className="settings-section brain-progress">
           <div className="section-heading">
             <div>
               <span className="eyebrow">LIVE PROGRESS</span>

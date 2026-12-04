@@ -73,7 +73,7 @@ function CodeAgentDiffReviewCard({
         </div>
       )}
 
-      <p className="code-agent-diff-page-count" aria-live="polite">
+      <p className="code-agent-diff-page-count">
         Page {pageIndex + 1} of {pageCount}
       </p>
       <pre className="code-agent-diff-page" aria-label="Plain-text diff page">

@@ -1,34 +1,33 @@
 :root {
-  --ev-c-white: #ffffff;
-  --ev-c-white-soft: #f8f8f8;
-  --ev-c-white-mute: #f2f2f2;
-
-  --ev-c-black: #1b1b1f;
-  --ev-c-black-soft: #222222;
-  --ev-c-black-mute: #282828;
-
-  --ev-c-gray-1: #515c67;
-  --ev-c-gray-2: #414853;
-  --ev-c-gray-3: #32363f;
-
-  --ev-c-text-1: rgba(255, 255, 245, 0.86);
-  --ev-c-text-2: rgba(235, 235, 245, 0.6);
-  --ev-c-text-3: rgba(235, 235, 245, 0.38);
-
-  --ev-button-alt-border: transparent;
-  --ev-button-alt-text: var(--ev-c-text-1);
-  --ev-button-alt-bg: var(--ev-c-gray-3);
-  --ev-button-alt-hover-border: transparent;
-  --ev-button-alt-hover-text: var(--ev-c-text-1);
-  --ev-button-alt-hover-bg: var(--ev-c-gray-2);
-}
-
-:root {
-  --color-background: var(--ev-c-black);
-  --color-background-soft: var(--ev-c-black-soft);
-  --color-background-mute: var(--ev-c-black-mute);
-
-  --color-text: var(--ev-c-text-1);
+  color-scheme: light;
+  --orbit-background: #f5f2ea;
+  --orbit-surface: #ffffff;
+  --orbit-surface-tint: #f8f7f3;
+  --orbit-text: #252a30;
+  --orbit-text-muted: #59646d;
+  --orbit-sage: #8b9a8a;
+  --orbit-sage-ink: #536252;
+  --orbit-sage-hover: #95a494;
+  --orbit-sage-soft: #e9eee8;
+  --orbit-sand: #b7a48a;
+  --orbit-sand-ink: #4d463d;
+  --orbit-sand-soft: #f1ece3;
+  --orbit-slate-blue: #647c91;
+  --orbit-slate-ink: #43596b;
+  --orbit-slate-soft: #e7edf1;
+  --orbit-border: #d3d0c7;
+  --orbit-disabled: #e5e1d8;
+  --orbit-danger: #7b373b;
+  --orbit-danger-hover: #6d2f34;
+  --orbit-danger-soft: #f4e8e7;
+  --orbit-success-ink: #415c49;
+  --orbit-warning-ink: #5e4b31;
+  --orbit-focus: #252a30;
+  --orbit-shadow-soft: 0 8px 22px rgb(37 42 48 / 8%);
+  --orbit-shadow-raised: 0 12px 30px rgb(37 42 48 / 10%);
+  --orbit-transition: 150ms ease;
+  --color-background: var(--orbit-background);
+  --color-text: var(--orbit-text);
 }
 
 *,
@@ -44,6 +43,7 @@ ul {
 }
 
 body {
+  min-width: 520px;
   min-height: 100vh;
   color: var(--color-text);
   background: var(--color-background);
@@ -64,4 +64,15 @@ body {
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
 }

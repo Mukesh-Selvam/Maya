@@ -91,6 +91,7 @@ describe('LocalStore', () => {
     })
     expect(firstMessage?.content).toBe('Find the percent % marker \u202e safely')
     expect(store.getConversation(first.id)?.title).toBe('Find the percent % marker safely')
+    expect(store.getConversation(first.id)?.preview).toBe('Find the percent % marker safely')
 
     const assistant = store.startConversationAssistantMessage({
       id: randomUUID(),
@@ -108,7 +109,17 @@ describe('LocalStore', () => {
       content: 'An unrelated message',
       source: 'typed'
     })
+    store.appendConversationUserMessage({
+      id: randomUUID(),
+      conversationId: second.id,
+      content: 'x'.repeat(CONVERSATION_LIMITS.previewChars + 10),
+      source: 'typed'
+    })
+    expect(store.getConversation(second.id)?.preview).toBe(
+      'x'.repeat(CONVERSATION_LIMITS.previewChars)
+    )
     expect(store.searchConversations('%').map(({ id }) => id)).toEqual([first.id])
+    expect(store.searchConversations('%')[0]?.preview).toBe('Partial answer')
     expect(store.searchConversations("%' OR 1=1 --")).toEqual([])
     expect(store.listConversationMessages(first.id, undefined, 2).map(({ role }) => role)).toEqual([
       'user',

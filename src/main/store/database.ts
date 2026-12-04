@@ -524,6 +524,7 @@ interface BrainMemoryRow {
 interface ConversationRow {
   id: string
   title: string
+  preview: string | null
   created_at: string
   updated_at: string
   archived_at: string | null
@@ -917,7 +918,14 @@ export class LocalStore {
     const row = this.database
       .prepare(
         `SELECT c.id, c.title, c.created_at, c.updated_at, c.archived_at,
-                count(m.id) AS message_count
+                count(m.id) AS message_count,
+                (SELECT preview_message.content
+                 FROM messages preview_message
+                 WHERE preview_message.conversation_id = c.id
+                   AND preview_message.role IN ('user', 'assistant')
+                   AND preview_message.content <> ''
+                 ORDER BY preview_message.created_at DESC, preview_message.id DESC
+                 LIMIT 1) AS preview
          FROM conversations c
          LEFT JOIN messages m ON m.conversation_id = c.id
          WHERE c.id = ?
@@ -931,7 +939,14 @@ export class LocalStore {
     const rows = this.database
       .prepare(
         `SELECT c.id, c.title, c.created_at, c.updated_at, c.archived_at,
-                count(m.id) AS message_count
+                count(m.id) AS message_count,
+                (SELECT preview_message.content
+                 FROM messages preview_message
+                 WHERE preview_message.conversation_id = c.id
+                   AND preview_message.role IN ('user', 'assistant')
+                   AND preview_message.content <> ''
+                 ORDER BY preview_message.created_at DESC, preview_message.id DESC
+                 LIMIT 1) AS preview
          FROM conversations c
          LEFT JOIN messages m ON m.conversation_id = c.id
          ${includeArchived ? '' : 'WHERE c.archived_at IS NULL'}
@@ -948,7 +963,14 @@ export class LocalStore {
     const rows = this.database
       .prepare(
         `SELECT c.id, c.title, c.created_at, c.updated_at, c.archived_at,
-                count(m.id) AS message_count
+                count(m.id) AS message_count,
+                (SELECT preview_message.content
+                 FROM messages preview_message
+                 WHERE preview_message.conversation_id = c.id
+                   AND preview_message.role IN ('user', 'assistant')
+                   AND preview_message.content <> ''
+                 ORDER BY preview_message.created_at DESC, preview_message.id DESC
+                 LIMIT 1) AS preview
          FROM conversations c
          LEFT JOIN messages m ON m.conversation_id = c.id
          WHERE c.archived_at IS NULL
@@ -1725,6 +1747,7 @@ export class LocalStore {
     return ConversationSummarySchema.parse({
       id: row.id,
       title: row.title,
+      preview: this.normalizeConversationPreview(row.preview),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       archivedAt: row.archived_at,
@@ -1765,6 +1788,29 @@ export class LocalStore {
       title += character
     }
     return title || 'New conversation'
+  }
+
+  private normalizeConversationPreview(value: string | null): string {
+    if (!value) return ''
+    const visible = [...value.normalize('NFC')]
+      .map((character) => {
+        const codePoint = character.codePointAt(0) ?? 0
+        return codePoint <= 0x1f ||
+          (codePoint >= 0x7f && codePoint <= 0x9f) ||
+          (codePoint >= 0x202a && codePoint <= 0x202e) ||
+          (codePoint >= 0x2066 && codePoint <= 0x2069)
+          ? ' '
+          : character
+      })
+      .join('')
+      .replace(/\s+/g, ' ')
+      .trim()
+    let preview = ''
+    for (const character of visible) {
+      if (preview.length + character.length > CONVERSATION_LIMITS.previewChars) break
+      preview += character
+    }
+    return preview
   }
 
   private toStoredToolJob(row: ToolJobRow): StoredToolJob {

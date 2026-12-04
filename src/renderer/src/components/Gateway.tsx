@@ -286,7 +286,10 @@ function Gateway(): React.JSX.Element {
             Ollama {dashboard?.ollamaHealth ?? 'checking'}
           </span>
         </div>
-        <div className="chat-messages" aria-live="polite">
+        <div
+          className="chat-messages"
+          aria-live={messages.length > 0 && !isChatting ? 'polite' : 'off'}
+        >
           {messages.length === 0 ? (
             <p className="setting-description">
               Chat is for conversation only. Use Brain for plans and tasks. Inline plan, approval,
