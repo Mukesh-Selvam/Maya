@@ -1,13 +1,27 @@
 import { z } from 'zod'
 
-export const GatewayProviderSchema = z.enum(['gemini', 'ollama'])
+export const GatewayProviderSchema = z.enum(['gemini', 'ollama', 'openai-compatible'])
 export type GatewayProviderId = z.infer<typeof GatewayProviderSchema>
+
+const ProviderModelIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z0-9._:/-]+$/)
+  .refine(
+    (value) =>
+      !/^(?:sk-[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|Bearer\s)/i.test(
+        value
+      ) && !/^[A-Za-z0-9]{40,}$/.test(value),
+    'Model IDs cannot resemble credentials.'
+  )
 
 export const GatewayModelSchema = z
   .object({
     id: z.string().min(1).max(256),
     provider: GatewayProviderSchema,
-    model: z.string().trim().min(1).max(128),
+    model: ProviderModelIdSchema,
     keyIds: z.array(z.string().uuid()).max(500),
     localOnly: z.boolean(),
     requiresApproval: z.boolean()
@@ -24,7 +38,8 @@ export type GatewayKeyStatus = z.infer<typeof GatewayKeyStatusSchema>
 export const GatewayKeySchema = z
   .object({
     id: z.string().uuid(),
-    provider: z.literal('gemini'),
+    provider: z.enum(['gemini', 'openai-compatible']),
+    origin: z.string().url().nullable().optional(),
     label: z.string().min(1).max(64),
     maskedKey: z.string().regex(/^••••••••$/),
     status: GatewayKeyStatusSchema,
@@ -51,11 +66,12 @@ export const GatewayRequestLogSchema = z
     id: z.string().uuid(),
     createdAt: z.string().datetime(),
     provider: GatewayProviderSchema,
-    model: z.string().min(1).max(128),
+    model: ProviderModelIdSchema,
     keyId: z.string().uuid().nullable(),
     tool: z.string().min(1).max(64),
     inputTokens: z.number().int().nonnegative(),
     outputTokens: z.number().int().nonnegative(),
+    usageSource: z.enum(['reported', 'estimate']).optional(),
     costNanoUsd: z.number().int().nonnegative(),
     latencyMs: z.number().int().nonnegative(),
     status: GatewayRequestStatusSchema,
@@ -92,6 +108,50 @@ export const GatewayDashboardSchema = z
   .strict()
 export type GatewayDashboard = z.infer<typeof GatewayDashboardSchema>
 
+export const OpenAICompatibleEndpointSchema = z
+  .object({
+    endpointUrl: z.string().trim().min(1).max(2_048),
+    modelId: ProviderModelIdSchema,
+    privateAddressConfirmation: z.string().trim().max(64).nullable(),
+    inputPriceNanoUsdPerMillion: z.number().int().positive().max(1_000_000_000_000).nullable(),
+    outputPriceNanoUsdPerMillion: z.number().int().positive().max(1_000_000_000_000).nullable()
+  })
+  .strict()
+export type OpenAICompatibleEndpointInput = z.infer<typeof OpenAICompatibleEndpointSchema>
+
+export const OpenAICompatibleProviderConfigSchema = OpenAICompatibleEndpointSchema.extend({
+  origin: z.string().url()
+}).strict()
+export type OpenAICompatibleProviderConfig = z.infer<typeof OpenAICompatibleProviderConfigSchema>
+
+export const OpenAICompatibleEndpointViewSchema = z
+  .object({
+    endpointUrl: z.string().url(),
+    origin: z.string().url(),
+    host: z.string().min(1).max(255),
+    modelId: ProviderModelIdSchema,
+    inputPriceNanoUsdPerMillion: z.number().int().positive().nullable(),
+    outputPriceNanoUsdPerMillion: z.number().int().positive().nullable()
+  })
+  .strict()
+export type OpenAICompatibleEndpointView = z.infer<typeof OpenAICompatibleEndpointViewSchema>
+
+export const CompatibleProviderModelListSchema = z
+  .object({
+    models: z.array(ProviderModelIdSchema).max(256)
+  })
+  .strict()
+export type CompatibleProviderModelList = z.infer<typeof CompatibleProviderModelListSchema>
+
+export const CompatibleProviderTestResultSchema = z
+  .object({
+    host: z.string().min(1).max(255),
+    modelId: ProviderModelIdSchema,
+    mayCountAgainstUsage: z.literal(true)
+  })
+  .strict()
+export type CompatibleProviderTestResult = z.infer<typeof CompatibleProviderTestResultSchema>
+
 const KeyLabelSchema = z.string().trim().min(1).max(64)
 const SecretInputSchema = z.string().trim().min(10).max(2048)
 export const AddGatewayKeySchema = z
@@ -101,6 +161,14 @@ export const AddGatewayKeySchema = z
   })
   .strict()
 export type AddGatewayKeyInput = z.infer<typeof AddGatewayKeySchema>
+
+export const AddCompatibleGatewayKeySchema = z
+  .object({
+    label: KeyLabelSchema,
+    secret: SecretInputSchema
+  })
+  .strict()
+export type AddCompatibleGatewayKeyInput = z.infer<typeof AddCompatibleGatewayKeySchema>
 
 export const RotateGatewayKeySchema = z
   .object({
@@ -144,6 +212,16 @@ export const GatewayChatRequestSchema = z.discriminatedUnion('provider', [
       provider: z.literal('ollama'),
       prompt: ChatPromptSchema
     })
+    .strict(),
+  z
+    .object({
+      requestId: z.string().uuid(),
+      taskId: z.string().uuid(),
+      provider: z.literal('openai-compatible'),
+      keyId: z.string().uuid(),
+      modelId: ProviderModelIdSchema,
+      prompt: ChatPromptSchema
+    })
     .strict()
 ])
 export type GatewayChatRequest = z.infer<typeof GatewayChatRequestSchema>
@@ -173,7 +251,8 @@ export const GatewayStreamEventSchema = z.discriminatedUnion('type', [
       requestId: z.string().uuid(),
       type: z.literal('error'),
       code: z.string().min(1).max(64),
-      message: z.string().min(1).max(256)
+      message: z.string().min(1).max(256),
+      switchToLocalAvailable: z.boolean().optional()
     })
     .strict(),
   z
@@ -194,6 +273,14 @@ export type GatewayUpdateEvent = z.infer<typeof GatewayUpdateEventSchema>
 export interface GatewayApi {
   getDashboard(): Promise<GatewayDashboard>
   getModels(): Promise<GatewayModel[]>
+  getCompatibleEndpoint(): Promise<OpenAICompatibleEndpointView | null>
+  configureCompatibleEndpoint(
+    input: OpenAICompatibleEndpointInput
+  ): Promise<OpenAICompatibleEndpointView>
+  clearCompatibleEndpoint(): Promise<void>
+  listCompatibleModels(keyId: string): Promise<CompatibleProviderModelList>
+  testCompatibleConnection(keyId: string): Promise<CompatibleProviderTestResult>
+  addCompatibleKey(input: AddCompatibleGatewayKeyInput): Promise<GatewayKey>
   addKey(input: AddGatewayKeyInput): Promise<GatewayKey>
   validateKey(keyId: string): Promise<GatewayKey>
   rotateKey(keyId: string, secret: string): Promise<GatewayKey>

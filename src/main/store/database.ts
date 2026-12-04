@@ -24,6 +24,10 @@ import {
   type ConversationSource,
   type ConversationSummary
 } from '../../shared/conversation'
+import {
+  OpenAICompatibleProviderConfigSchema,
+  type OpenAICompatibleProviderConfig
+} from '../../shared/gateway'
 
 const GENESIS_HASH = '0'.repeat(64)
 
@@ -322,6 +326,86 @@ const migrations = [
           SELECT RAISE(ABORT, 'Conversation message storage limit exceeded.');
         END;
     `
+  },
+  {
+    version: 10,
+    sql: `
+      PRAGMA defer_foreign_keys = ON;
+      ALTER TABLE gateway_requests RENAME TO gateway_requests_old;
+      ALTER TABLE gateway_keys RENAME TO gateway_keys_old;
+
+      CREATE TABLE gateway_keys (
+        id TEXT PRIMARY KEY NOT NULL,
+        provider TEXT NOT NULL CHECK (provider IN ('gemini', 'openai-compatible')),
+        origin TEXT,
+        label TEXT NOT NULL,
+        encrypted_secret BLOB,
+        masked_key TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('disabled', 'enabled', 'revoked')),
+        health TEXT NOT NULL CHECK (health IN ('unknown', 'healthy', 'invalid', 'unavailable')),
+        monthly_budget_nano_usd INTEGER NOT NULL DEFAULT 0 CHECK (monthly_budget_nano_usd >= 0),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        last_validated_at TEXT,
+        revoked_at TEXT,
+        CHECK (
+          (provider = 'gemini' AND origin IS NULL) OR
+          (provider = 'openai-compatible' AND origin IS NOT NULL)
+        )
+      );
+
+      INSERT INTO gateway_keys
+        (id, provider, origin, label, encrypted_secret, masked_key, status, health,
+         monthly_budget_nano_usd, created_at, updated_at, last_validated_at, revoked_at)
+      SELECT id, provider, NULL, label, encrypted_secret, masked_key, status, health,
+             monthly_budget_nano_usd, created_at, updated_at, last_validated_at, revoked_at
+      FROM gateway_keys_old;
+
+      CREATE TABLE gateway_requests (
+        id TEXT PRIMARY KEY NOT NULL,
+        created_at TEXT NOT NULL,
+        provider TEXT NOT NULL CHECK (provider IN ('gemini', 'ollama', 'openai-compatible')),
+        model TEXT NOT NULL,
+        key_id TEXT REFERENCES gateway_keys(id) ON DELETE SET NULL,
+        tool TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
+        output_tokens INTEGER NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+        usage_source TEXT NOT NULL DEFAULT 'reported'
+          CHECK (usage_source IN ('reported', 'estimate')),
+        cost_nano_usd INTEGER NOT NULL DEFAULT 0 CHECK (cost_nano_usd >= 0),
+        latency_ms INTEGER NOT NULL DEFAULT 0 CHECK (latency_ms >= 0),
+        status TEXT NOT NULL CHECK (status IN ('success', 'failed', 'blocked', 'cached', 'cancelled')),
+        error_code TEXT
+      );
+
+      INSERT INTO gateway_requests
+        (id, created_at, provider, model, key_id, tool, input_tokens, output_tokens,
+         usage_source, cost_nano_usd, latency_ms, status, error_code)
+      SELECT id, created_at, provider, model, key_id, tool, input_tokens, output_tokens,
+             'reported', cost_nano_usd, latency_ms, status, error_code
+      FROM gateway_requests_old;
+
+      DROP TABLE gateway_requests_old;
+      DROP TABLE gateway_keys_old;
+
+      CREATE INDEX gateway_requests_created_at
+        ON gateway_requests(created_at DESC);
+      CREATE INDEX gateway_requests_key_created_at
+        ON gateway_requests(key_id, created_at);
+
+      CREATE TABLE gateway_provider_config (
+        provider TEXT PRIMARY KEY NOT NULL CHECK (provider = 'openai-compatible'),
+        endpoint_url TEXT NOT NULL CHECK (length(endpoint_url) <= 2048),
+        origin TEXT NOT NULL CHECK (length(origin) <= 512),
+        model_id TEXT NOT NULL CHECK (length(model_id) BETWEEN 1 AND 128),
+        private_address_confirmation TEXT,
+        input_price_nano_usd_per_million INTEGER
+          CHECK (input_price_nano_usd_per_million IS NULL OR input_price_nano_usd_per_million > 0),
+        output_price_nano_usd_per_million INTEGER
+          CHECK (output_price_nano_usd_per_million IS NULL OR output_price_nano_usd_per_million > 0),
+        updated_at TEXT NOT NULL
+      );
+    `
   }
 ] as const
 
@@ -364,7 +448,8 @@ interface CodeAgentTaskRow {
 
 export interface StoredGatewayKey {
   id: string
-  provider: 'gemini'
+  provider: 'gemini' | 'openai-compatible'
+  origin: string | null
   label: string
   encryptedSecret: Buffer | null
   maskedKey: string
@@ -378,12 +463,13 @@ export interface StoredGatewayKey {
 export interface GatewayRequestRecord {
   id: string
   createdAt: string
-  provider: 'gemini' | 'ollama'
+  provider: 'gemini' | 'ollama' | 'openai-compatible'
   model: string
   keyId: string | null
   tool: string
   inputTokens: number
   outputTokens: number
+  usageSource?: 'reported' | 'estimate'
   costNanoUsd: number
   latencyMs: number
   status: 'success' | 'failed' | 'blocked' | 'cached' | 'cancelled'
@@ -439,7 +525,8 @@ export interface StoredBrainMemory {
 
 interface GatewayKeyRow {
   id: string
-  provider: 'gemini'
+  provider: StoredGatewayKey['provider']
+  origin: string | null
   label: string
   encrypted_secret: Buffer | null
   masked_key: string
@@ -459,6 +546,7 @@ interface GatewayRequestRow {
   tool: string
   input_tokens: number
   output_tokens: number
+  usage_source: 'reported' | 'estimate'
   cost_nano_usd: number
   latency_ms: number
   status: GatewayRequestRecord['status']
@@ -1285,6 +1373,8 @@ export class LocalStore {
 
   createGatewayKey(input: {
     id: string
+    provider: StoredGatewayKey['provider']
+    origin: string | null
     label: string
     encryptedSecret: Buffer
     maskedKey: string
@@ -1293,18 +1383,109 @@ export class LocalStore {
     this.database
       .prepare(
         `INSERT INTO gateway_keys
-          (id, provider, label, encrypted_secret, masked_key, status, health,
+          (id, provider, origin, label, encrypted_secret, masked_key, status, health,
            monthly_budget_nano_usd, created_at, updated_at)
-         VALUES (@id, 'gemini', @label, @encryptedSecret, @maskedKey, 'disabled',
+         VALUES (@id, @provider, @origin, @label, @encryptedSecret, @maskedKey, 'disabled',
            'unknown', 0, @createdAt, @createdAt)`
       )
       .run(input)
   }
 
+  getOpenAICompatibleConfig(): OpenAICompatibleProviderConfig | undefined {
+    const row = this.database
+      .prepare(
+        `SELECT endpoint_url, origin, model_id, private_address_confirmation,
+                input_price_nano_usd_per_million, output_price_nano_usd_per_million
+         FROM gateway_provider_config WHERE provider = 'openai-compatible'`
+      )
+      .get() as
+      | {
+          endpoint_url: string
+          origin: string
+          model_id: string
+          private_address_confirmation: string | null
+          input_price_nano_usd_per_million: number | null
+          output_price_nano_usd_per_million: number | null
+        }
+      | undefined
+    if (!row) return undefined
+    return OpenAICompatibleProviderConfigSchema.parse({
+      endpointUrl: row.endpoint_url,
+      origin: row.origin,
+      modelId: row.model_id,
+      privateAddressConfirmation: row.private_address_confirmation,
+      inputPriceNanoUsdPerMillion: row.input_price_nano_usd_per_million,
+      outputPriceNanoUsdPerMillion: row.output_price_nano_usd_per_million
+    })
+  }
+
+  setOpenAICompatibleConfig(rawConfig: OpenAICompatibleProviderConfig, updatedAt: string): void {
+    const config = OpenAICompatibleProviderConfigSchema.parse(rawConfig)
+    const existing = this.getOpenAICompatibleConfig()
+    const originChanged = existing !== undefined && existing.origin !== config.origin
+    this.database.transaction(() => {
+      if (originChanged) {
+        this.database
+          .prepare(
+            `UPDATE gateway_keys
+             SET encrypted_secret = NULL, status = 'revoked', health = 'unknown',
+                 updated_at = ?, revoked_at = ?
+             WHERE provider = 'openai-compatible' AND status != 'revoked'`
+          )
+          .run(updatedAt, updatedAt)
+      }
+      this.database
+        .prepare(
+          `INSERT INTO gateway_provider_config
+            (provider, endpoint_url, origin, model_id, private_address_confirmation,
+             input_price_nano_usd_per_million, output_price_nano_usd_per_million, updated_at)
+           VALUES ('openai-compatible', @endpointUrl, @origin, @modelId,
+                   @privateAddressConfirmation, @inputPriceNanoUsdPerMillion,
+                   @outputPriceNanoUsdPerMillion, @updatedAt)
+           ON CONFLICT(provider) DO UPDATE SET
+             endpoint_url = excluded.endpoint_url,
+             origin = excluded.origin,
+             model_id = excluded.model_id,
+             private_address_confirmation = excluded.private_address_confirmation,
+             input_price_nano_usd_per_million = excluded.input_price_nano_usd_per_million,
+             output_price_nano_usd_per_million = excluded.output_price_nano_usd_per_million,
+             updated_at = excluded.updated_at`
+        )
+        .run({ ...config, updatedAt })
+      if (originChanged) {
+        appendAuditEntry(this.database, 'gateway.compatible_origin_changed', {
+          provider: 'openai-compatible',
+          keysRevoked: true
+        })
+      }
+    })()
+  }
+
+  clearOpenAICompatibleConfig(updatedAt: string): void {
+    this.database.transaction(() => {
+      this.database
+        .prepare(
+          `UPDATE gateway_keys
+           SET encrypted_secret = NULL, status = 'revoked', health = 'unknown',
+               updated_at = ?, revoked_at = ?
+           WHERE provider = 'openai-compatible' AND status != 'revoked'`
+        )
+        .run(updatedAt, updatedAt)
+      const result = this.database
+        .prepare(`DELETE FROM gateway_provider_config WHERE provider = 'openai-compatible'`)
+        .run()
+      if (result.changes > 0) {
+        appendAuditEntry(this.database, 'gateway.compatible_endpoint_removed', {
+          provider: 'openai-compatible'
+        })
+      }
+    })()
+  }
+
   getGatewayKey(id: string): StoredGatewayKey | undefined {
     const row = this.database
       .prepare(
-        `SELECT id, provider, label, encrypted_secret, masked_key, status, health,
+        `SELECT id, provider, origin, label, encrypted_secret, masked_key, status, health,
                 monthly_budget_nano_usd, created_at, last_validated_at
          FROM gateway_keys WHERE id = ?`
       )
@@ -1315,7 +1496,7 @@ export class LocalStore {
   listGatewayKeys(): StoredGatewayKey[] {
     const rows = this.database
       .prepare(
-        `SELECT id, provider, label, encrypted_secret, masked_key, status, health,
+        `SELECT id, provider, origin, label, encrypted_secret, masked_key, status, health,
                 monthly_budget_nano_usd, created_at, last_validated_at
          FROM gateway_keys ORDER BY created_at DESC`
       )
@@ -1418,19 +1599,19 @@ export class LocalStore {
     this.database
       .prepare(
         `INSERT INTO gateway_requests
-          (id, created_at, provider, model, key_id, tool, input_tokens, output_tokens,
+          (id, created_at, provider, model, key_id, tool, input_tokens, output_tokens, usage_source,
            cost_nano_usd, latency_ms, status, error_code)
          VALUES (@id, @createdAt, @provider, @model, @keyId, @tool, @inputTokens,
-           @outputTokens, @costNanoUsd, @latencyMs, @status, @errorCode)`
+           @outputTokens, @usageSource, @costNanoUsd, @latencyMs, @status, @errorCode)`
       )
-      .run(request)
+      .run({ usageSource: 'reported', ...request })
   }
 
   listGatewayRequests(limit = 50): GatewayRequestRecord[] {
     const rows = this.database
       .prepare(
         `SELECT id, created_at, provider, model, key_id, tool, input_tokens, output_tokens,
-                cost_nano_usd, latency_ms, status, error_code
+                usage_source, cost_nano_usd, latency_ms, status, error_code
          FROM gateway_requests ORDER BY created_at DESC LIMIT ?`
       )
       .all(limit) as GatewayRequestRow[]
@@ -1443,6 +1624,7 @@ export class LocalStore {
       tool: row.tool,
       inputTokens: row.input_tokens,
       outputTokens: row.output_tokens,
+      usageSource: row.usage_source,
       costNanoUsd: row.cost_nano_usd,
       latencyMs: row.latency_ms,
       status: row.status,
@@ -1877,6 +2059,7 @@ export class LocalStore {
     return {
       id: row.id,
       provider: row.provider,
+      origin: row.origin,
       label: row.label,
       encryptedSecret: row.encrypted_secret,
       maskedKey: row.masked_key,

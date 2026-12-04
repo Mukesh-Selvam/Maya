@@ -22,7 +22,10 @@ import {
   CodeAgentRevertStatusSchema
 } from '../shared/code-agent-diff'
 import {
+  AddCompatibleGatewayKeySchema,
   AddGatewayKeySchema,
+  CompatibleProviderModelListSchema,
+  CompatibleProviderTestResultSchema,
   GatewayBudgetSchema,
   GatewayChatRequestSchema,
   GatewayDashboardSchema,
@@ -32,6 +35,8 @@ import {
   GatewayModelSchema,
   GatewayStreamEventSchema,
   GatewayUpdateEventSchema,
+  OpenAICompatibleEndpointSchema,
+  OpenAICompatibleEndpointViewSchema,
   RotateGatewayKeySchema
 } from '../shared/gateway'
 import {
@@ -182,6 +187,43 @@ const orbitApi: OrbitApi = {
     getModels: async () => {
       const result: unknown = await ipcRenderer.invoke('gateway:get-models')
       return z.array(GatewayModelSchema).parse(result)
+    },
+    getCompatibleEndpoint: async () => {
+      const result: unknown = await ipcRenderer.invoke('gateway:get-compatible-endpoint')
+      return OpenAICompatibleEndpointViewSchema.nullable().parse(result)
+    },
+    configureCompatibleEndpoint: async (input) => {
+      const validatedInput = OpenAICompatibleEndpointSchema.parse(input)
+      const result: unknown = await ipcRenderer.invoke(
+        'gateway:configure-compatible-endpoint',
+        validatedInput
+      )
+      return OpenAICompatibleEndpointViewSchema.parse(result)
+    },
+    clearCompatibleEndpoint: async () => {
+      const result: unknown = await ipcRenderer.invoke('gateway:clear-compatible-endpoint')
+      return z.undefined().parse(result)
+    },
+    listCompatibleModels: async (keyId) => {
+      const validatedKey = GatewayKeyIdSchema.parse({ keyId })
+      const result: unknown = await ipcRenderer.invoke(
+        'gateway:list-compatible-models',
+        validatedKey
+      )
+      return CompatibleProviderModelListSchema.parse(result)
+    },
+    testCompatibleConnection: async (keyId) => {
+      const validatedKey = GatewayKeyIdSchema.parse({ keyId })
+      const result: unknown = await ipcRenderer.invoke(
+        'gateway:test-compatible-connection',
+        validatedKey
+      )
+      return CompatibleProviderTestResultSchema.parse(result)
+    },
+    addCompatibleKey: async (input) => {
+      const validatedInput = AddCompatibleGatewayKeySchema.parse(input)
+      const result: unknown = await ipcRenderer.invoke('gateway:add-compatible-key', validatedInput)
+      return GatewayKeySchema.parse(result)
     },
     addKey: async (input) => {
       const validatedInput = AddGatewayKeySchema.parse(input)

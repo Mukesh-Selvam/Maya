@@ -29,6 +29,16 @@ export class ConversationChatService {
   ): Promise<void> {
     const request = ConversationChatRequestSchema.parse(rawRequest)
     const trustedSource = ConversationSourceSchema.parse(source)
+    if (trustedSource === 'voice' && request.provider === 'openai-compatible') {
+      finishRequest()
+      emit({
+        requestId: request.requestId,
+        type: 'error',
+        code: 'voice_not_allowed',
+        message: 'Voice-originated requests cannot be sent to a cloud-compatible provider.'
+      })
+      return
+    }
     const conversation = this.store.getConversation(request.conversationId)
     if (!conversation || conversation.archivedAt !== null) {
       throw new Error('The active conversation was not found.')
@@ -57,12 +67,21 @@ export class ConversationChatService {
             keyId: request.keyId,
             prompt
           }
-        : {
-            requestId: request.requestId,
-            taskId: request.taskId,
-            provider: 'ollama',
-            prompt
-          }
+        : request.provider === 'ollama'
+          ? {
+              requestId: request.requestId,
+              taskId: request.taskId,
+              provider: 'ollama',
+              prompt
+            }
+          : {
+              requestId: request.requestId,
+              taskId: request.taskId,
+              provider: 'openai-compatible',
+              keyId: request.keyId,
+              modelId: request.modelId,
+              prompt
+            }
 
     try {
       await this.gateway.streamChat(
@@ -143,6 +162,7 @@ export class ConversationChatService {
         {
           allowTools: false,
           signal: controller.signal,
+          source: trustedSource,
           onStart: () => {
             if (!shouldPersist) return
             assistantMessageId =

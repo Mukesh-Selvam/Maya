@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import {
   AddGatewayKeySchema,
+  AddCompatibleGatewayKeySchema,
   GatewayBudgetSchema,
   RotateGatewayKeySchema,
   type GatewayKey
@@ -28,6 +29,26 @@ export class GatewayKeyVault {
     const timestamp = this.now().toISOString()
     this.store.createGatewayKey({
       id,
+      provider: 'gemini',
+      origin: null,
+      label: validated.label,
+      encryptedSecret: this.encrypt(validated.secret),
+      maskedKey: '••••••••',
+      createdAt: timestamp
+    })
+    return this.getKey(id)
+  }
+
+  addCompatibleKey(input: unknown): GatewayKey {
+    const validated = AddCompatibleGatewayKeySchema.parse(input)
+    const config = this.store.getOpenAICompatibleConfig()
+    if (!config) throw new Error('Configure the compatible provider endpoint before adding a key.')
+    const id = this.createId()
+    const timestamp = this.now().toISOString()
+    this.store.createGatewayKey({
+      id,
+      provider: 'openai-compatible',
+      origin: config.origin,
       label: validated.label,
       encryptedSecret: this.encrypt(validated.secret),
       maskedKey: '••••••••',
@@ -67,16 +88,18 @@ export class GatewayKeyVault {
     return this.getKey(validated.keyId)
   }
 
-  getSecretForValidation(keyId: string): string {
+  getSecretForValidation(keyId: string, expectedOrigin?: string): string {
     const key = this.requireKey(keyId)
+    this.assertOriginBinding(key, expectedOrigin)
     if (key.status === 'revoked' || !key.encryptedSecret) {
       throw new Error('This key has been revoked.')
     }
     return this.decrypt(key.encryptedSecret)
   }
 
-  getEnabledSecret(keyId: string): string {
+  getEnabledSecret(keyId: string, expectedOrigin?: string): string {
     const key = this.requireKey(keyId)
+    this.assertOriginBinding(key, expectedOrigin)
     if (key.status !== 'enabled' || key.health !== 'healthy') {
       throw new Error('Enable a validated key before using it.')
     }
@@ -98,6 +121,7 @@ export class GatewayKeyVault {
     return this.store.listGatewayKeys().map((key) => ({
       id: key.id,
       provider: key.provider,
+      origin: key.origin,
       label: key.label,
       maskedKey: key.maskedKey,
       status: key.status,
@@ -114,6 +138,7 @@ export class GatewayKeyVault {
     return {
       id: key.id,
       provider: key.provider,
+      origin: key.origin,
       label: key.label,
       maskedKey: key.maskedKey,
       status: key.status,
@@ -129,6 +154,18 @@ export class GatewayKeyVault {
     const key = this.store.getGatewayKey(keyId)
     if (!key) throw new Error('The key was not found.')
     return key
+  }
+
+  private assertOriginBinding(key: StoredGatewayKey, expectedOrigin?: string): void {
+    if (key.provider === 'openai-compatible') {
+      if (!expectedOrigin || key.origin !== expectedOrigin) {
+        throw new Error('This key is bound to a different provider origin.')
+      }
+      return
+    }
+    if (expectedOrigin) {
+      throw new Error('This key belongs to a different provider.')
+    }
   }
 
   private encrypt(secret: string): Buffer {

@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import {
+  AddCompatibleGatewayKeySchema,
   GatewayChatRequestSchema,
   GatewayModelSchema,
+  OpenAICompatibleEndpointSchema,
+  OpenAICompatibleEndpointViewSchema,
   type GatewayDashboard,
   type GatewayKey,
   type GatewayModel
@@ -12,11 +15,16 @@ import { GEMINI_MODEL } from './adapters/gemini'
 import { GeminiAdapter } from './adapters/gemini'
 import { OLLAMA_MODEL } from './adapters/ollama'
 import { OllamaAdapter } from './adapters/ollama'
+import {
+  OPENAI_COMPATIBLE_TEST_PROMPT,
+  OpenAICompatibleAdapter
+} from './adapters/openai-compatible'
 import { GatewayKeyVault } from './key-vault'
 import {
   GEMINI_CHAT_PARAMS_SCHEMA,
   GatewayPipeline,
   GatewayPipelineError,
+  OPENAI_COMPATIBLE_CHAT_PARAMS_SCHEMA,
   type GatewayToolOptions,
   OLLAMA_CHAT_PARAMS_SCHEMA
 } from './pipeline'
@@ -35,11 +43,16 @@ export class GatewayService {
     private readonly ollama: OllamaAdapter,
     private readonly onRequestLogged: (requestId: string) => void = () => {},
     private readonly now: () => Date = () => new Date(),
-    private readonly tools?: ToolPluginLoader
+    private readonly tools?: ToolPluginLoader,
+    private readonly compatible: OpenAICompatibleAdapter = new OpenAICompatibleAdapter()
   ) {
-    this.pipeline = new GatewayPipeline(store, vault, { gemini, ollama }, onRequestLogged, {
-      nowDate: now
-    })
+    this.pipeline = new GatewayPipeline(
+      store,
+      vault,
+      { gemini, ollama, openaiCompatible: compatible },
+      onRequestLogged,
+      { nowDate: now }
+    )
   }
 
   async getDashboard(): Promise<GatewayDashboard> {
@@ -87,7 +100,9 @@ export class GatewayService {
 
     const readyKeyIds = this.vault
       .listKeys()
-      .filter((key) => key.status === 'enabled' && key.health === 'healthy')
+      .filter(
+        (key) => key.provider === 'gemini' && key.status === 'enabled' && key.health === 'healthy'
+      )
       .map((key) => key.id)
     if (readyKeyIds.length > 0) {
       models.push(
@@ -101,7 +116,133 @@ export class GatewayService {
         })
       )
     }
+    const compatibleConfig = this.store.getOpenAICompatibleConfig()
+    if (
+      compatibleConfig &&
+      compatibleConfig.inputPriceNanoUsdPerMillion !== null &&
+      compatibleConfig.outputPriceNanoUsdPerMillion !== null
+    ) {
+      const compatibleKeyIds = this.vault
+        .listKeys()
+        .filter(
+          (key) =>
+            key.provider === 'openai-compatible' &&
+            key.origin === compatibleConfig.origin &&
+            key.status === 'enabled' &&
+            key.health === 'healthy'
+        )
+        .map((key) => key.id)
+      if (compatibleKeyIds.length > 0) {
+        models.push(
+          GatewayModelSchema.parse({
+            id: `openai-compatible:${compatibleConfig.modelId}`,
+            provider: 'openai-compatible',
+            model: compatibleConfig.modelId,
+            keyIds: compatibleKeyIds,
+            localOnly: false,
+            requiresApproval: true
+          })
+        )
+      }
+    }
     return models
+  }
+
+  getCompatibleEndpoint(): ReturnType<typeof OpenAICompatibleEndpointViewSchema.parse> | null {
+    const config = this.store.getOpenAICompatibleConfig()
+    if (!config) return null
+    const url = new URL(config.endpointUrl)
+    return OpenAICompatibleEndpointViewSchema.parse({
+      endpointUrl: config.endpointUrl,
+      origin: config.origin,
+      host: url.hostname,
+      modelId: config.modelId,
+      inputPriceNanoUsdPerMillion: config.inputPriceNanoUsdPerMillion,
+      outputPriceNanoUsdPerMillion: config.outputPriceNanoUsdPerMillion
+    })
+  }
+
+  async configureCompatibleEndpoint(
+    rawInput: unknown
+  ): Promise<ReturnType<typeof OpenAICompatibleEndpointViewSchema.parse>> {
+    const input = OpenAICompatibleEndpointSchema.parse(rawInput)
+    const config = await this.compatible.normalizeAndValidateEndpoint(input)
+    this.store.setOpenAICompatibleConfig(config, this.now().toISOString())
+    const view = this.getCompatibleEndpoint()
+    if (!view) throw new Error('The compatible provider configuration was not saved.')
+    return view
+  }
+
+  clearCompatibleEndpoint(): void {
+    this.store.clearOpenAICompatibleConfig(this.now().toISOString())
+  }
+
+  addCompatibleKey(rawInput: unknown): GatewayKey {
+    const input = AddCompatibleGatewayKeySchema.parse(rawInput)
+    return this.vault.addCompatibleKey(input)
+  }
+
+  async listCompatibleModels(keyId: string): Promise<{ models: string[] }> {
+    const config = this.store.getOpenAICompatibleConfig()
+    if (!config)
+      throw new GatewayPipelineError('provider_not_configured', 'Configure the provider first.')
+    const key = this.vault.getKey(keyId)
+    if (key.provider !== 'openai-compatible' || key.origin !== config.origin) {
+      throw new GatewayPipelineError(
+        'key_origin_mismatch',
+        'The selected key is bound to another provider origin.'
+      )
+    }
+    const secret = this.vault.getSecretForValidation(keyId, config.origin)
+    return { models: await this.compatible.listModels(secret, config) }
+  }
+
+  async testCompatibleConnection(
+    keyId: string,
+    options: { requestId?: string; taskId?: string; signal?: AbortSignal } = {}
+  ): Promise<{
+    host: string
+    modelId: string
+    mayCountAgainstUsage: true
+  }> {
+    const config = this.store.getOpenAICompatibleConfig()
+    if (!config)
+      throw new GatewayPipelineError('provider_not_configured', 'Configure the provider first.')
+    const key = this.vault.getKey(keyId)
+    if (key.provider !== 'openai-compatible' || key.origin !== config.origin) {
+      throw new GatewayPipelineError(
+        'key_origin_mismatch',
+        'The selected key is bound to another provider origin.'
+      )
+    }
+    const failure: { value: Extract<GatewayStreamEvent, { type: 'error' }> | null } = {
+      value: null
+    }
+    await this.streamChat(
+      {
+        requestId: options.requestId ?? randomUUID(),
+        taskId: options.taskId ?? randomUUID(),
+        provider: 'openai-compatible',
+        keyId,
+        modelId: config.modelId,
+        prompt: OPENAI_COMPATIBLE_TEST_PROMPT
+      },
+      (event) => {
+        if (event.type === 'error') failure.value = event
+      },
+      { allowTools: false, source: 'test', signal: options.signal }
+    )
+    if (options.signal?.aborted) {
+      throw options.signal.reason ?? new Error('The test connection was cancelled.')
+    }
+    if (failure.value) {
+      throw new GatewayPipelineError(failure.value.code, failure.value.message)
+    }
+    return {
+      host: new URL(config.endpointUrl).hostname,
+      modelId: config.modelId,
+      mayCountAgainstUsage: true
+    }
   }
 
   addKey(input: unknown): GatewayKey {
@@ -109,6 +250,28 @@ export class GatewayService {
   }
 
   async validateKey(keyId: string): Promise<GatewayKey> {
+    const key = this.vault.getKey(keyId)
+    if (key.provider === 'openai-compatible') {
+      const config = this.store.getOpenAICompatibleConfig()
+      if (!config || key.origin !== config.origin) {
+        throw new GatewayPipelineError(
+          'key_origin_mismatch',
+          'The key is bound to a different provider origin.'
+        )
+      }
+      const secret = this.vault.getSecretForValidation(keyId, config.origin)
+      try {
+        await this.compatible.validate(secret, config)
+        return this.vault.setHealth(keyId, 'healthy', true)
+      } catch (error) {
+        const health =
+          error instanceof GatewayProviderError && error.code === 'invalid_key'
+            ? 'invalid'
+            : 'unavailable'
+        this.vault.setHealth(keyId, health, true)
+        throw error
+      }
+    }
     const secret = this.vault.getSecretForValidation(keyId)
     try {
       await this.gemini.validate(secret)
@@ -142,10 +305,21 @@ export class GatewayService {
   async streamChat(
     rawRequest: unknown,
     emit: (event: GatewayStreamEvent) => void,
-    options: { allowTools?: boolean; signal?: AbortSignal; onStart?: () => void } = {}
+    options: {
+      allowTools?: boolean
+      signal?: AbortSignal
+      onStart?: () => void
+      source?: 'typed' | 'voice' | 'test'
+    } = {}
   ): Promise<void> {
     const request = GatewayChatRequestSchema.parse(rawRequest)
     try {
+      if (request.provider === 'openai-compatible' && options.source === 'voice') {
+        throw new GatewayPipelineError(
+          'voice_not_allowed',
+          'Voice-originated requests cannot be sent to a cloud-compatible provider.'
+        )
+      }
       if (request.provider === 'gemini') {
         await this.policy.execute({
           toolId: 'gateway',
@@ -165,7 +339,7 @@ export class GatewayService {
             )
           }
         })
-      } else {
+      } else if (request.provider === 'ollama') {
         await this.policy.execute({
           toolId: 'gateway',
           actionId: 'ollama-chat',
@@ -183,6 +357,49 @@ export class GatewayService {
             )
           }
         })
+      } else {
+        const config = this.store.getOpenAICompatibleConfig()
+        if (!config) {
+          throw new GatewayPipelineError(
+            'provider_not_configured',
+            'Configure the compatible provider before sending a request.'
+          )
+        }
+        if (request.modelId !== config.modelId) {
+          throw new GatewayPipelineError(
+            'model_changed',
+            'The configured model changed. Refresh the model list and try again.'
+          )
+        }
+        const approvalDetails = [
+          'Provider: OpenAI-compatible',
+          `Host: ${new URL(config.endpointUrl).hostname}`,
+          `Model ID: ${config.modelId}`,
+          '',
+          request.prompt
+        ].join('\n')
+        await this.policy.execute({
+          toolId: 'gateway',
+          actionId: 'openai-compatible-chat',
+          taskId: request.taskId,
+          params: {
+            keyId: request.keyId,
+            modelId: request.modelId,
+            prompt: request.prompt
+          },
+          approvalDetails,
+          isCancelled: () => options.signal?.aborted === true,
+          execute: async (params) => {
+            const validated = OPENAI_COMPATIBLE_CHAT_PARAMS_SCHEMA.parse(params)
+            options.onStart?.()
+            await this.pipeline.run(
+              { ...request, ...validated, provider: 'openai-compatible' },
+              emit,
+              undefined,
+              options.signal
+            )
+          }
+        })
       }
 
       if (!options.signal?.aborted) emit({ requestId: request.requestId, type: 'done' })
@@ -195,11 +412,17 @@ export class GatewayService {
             ? error.code
             : 'gateway_error'
       if (error instanceof PolicyDeniedError) {
+        const model =
+          request.provider === 'gemini'
+            ? GEMINI_MODEL
+            : request.provider === 'ollama'
+              ? OLLAMA_MODEL
+              : request.modelId
         this.store.recordGatewayRequest({
           id: randomUUID(),
           createdAt: this.now().toISOString(),
           provider: request.provider,
-          model: request.provider === 'gemini' ? GEMINI_MODEL : OLLAMA_MODEL,
+          model,
           keyId: null,
           tool: 'chat',
           inputTokens: 0,
@@ -215,7 +438,20 @@ export class GatewayService {
         requestId: request.requestId,
         type: 'error',
         code,
-        message: error instanceof Error ? error.message : 'Orbit could not complete the request.'
+        message:
+          request.provider === 'openai-compatible'
+            ? redactGatewaySecrets(
+                error instanceof Error ? error.message : 'The compatible provider request failed.'
+              )
+            : error instanceof Error
+              ? error.message
+              : 'Orbit could not complete the request.',
+        ...(request.provider === 'openai-compatible' &&
+        code !== 'approval_rejected' &&
+        code !== 'cancelled' &&
+        code !== 'voice_not_allowed'
+          ? { switchToLocalAvailable: true }
+          : {})
       })
     }
   }
@@ -227,6 +463,17 @@ export class GatewayService {
     if (!this.tools) return undefined
     return createGatewayToolOptions(this.tools, taskId, provider)
   }
+}
+
+function redactGatewaySecrets(value: string): string {
+  return value
+    .replace(/\bBearer\s+[^\s,;]+/gi, 'Bearer [REDACTED]')
+    .replace(
+      /\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,})\b/g,
+      '[REDACTED]'
+    )
+    .replace(/\b[A-Za-z0-9]{40,}\b/g, '[REDACTED]')
+    .slice(0, 256)
 }
 
 export function createGatewayToolOptions(

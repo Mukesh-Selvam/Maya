@@ -1,6 +1,9 @@
+import type { OpenAICompatibleProviderConfig } from '../../shared/gateway'
+
 export interface GatewayUsage {
   inputTokens: number
   outputTokens: number
+  source?: 'reported' | 'estimate'
 }
 
 export interface GatewayConversationMessage {
@@ -22,13 +25,14 @@ export type GatewayProviderChunk =
   | { type: 'tool-call'; id: string; name: string; arguments: unknown }
 
 export interface GatewayProvider {
-  readonly id: 'gemini' | 'ollama'
+  readonly id: 'gemini' | 'ollama' | 'openai-compatible'
   readonly model: string
   validate(secret?: string): Promise<void>
   streamChat(
     prompt: string,
     secret?: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    config?: OpenAICompatibleProviderConfig
   ): AsyncGenerator<string, GatewayUsage, void>
   streamToolChat?(
     messages: GatewayConversationMessage[],
@@ -72,7 +76,8 @@ export class GatewayProviderError extends Error {
   constructor(
     readonly code: string,
     readonly retryable: boolean,
-    message: string
+    message: string,
+    readonly responseBytesReceived = false
   ) {
     super(message)
     this.name = 'GatewayProviderError'
@@ -81,17 +86,33 @@ export class GatewayProviderError extends Error {
 
 export function providerHttpError(status: number): GatewayProviderError {
   if (status === 401 || status === 403) {
-    return new GatewayProviderError('invalid_key', false, 'The provider rejected the API key.')
+    return new GatewayProviderError(
+      'invalid_key',
+      false,
+      'The provider rejected the API key.',
+      true
+    )
   }
   if (status === 429) {
-    return new GatewayProviderError('rate_limited', true, 'The provider rate limit was reached.')
+    return new GatewayProviderError(
+      'rate_limited',
+      true,
+      'The provider rate limit was reached.',
+      true
+    )
   }
   if (status >= 500) {
     return new GatewayProviderError(
       'provider_unavailable',
       true,
-      'The provider is temporarily unavailable.'
+      'The provider is temporarily unavailable.',
+      true
     )
   }
-  return new GatewayProviderError('provider_error', false, 'The provider rejected the request.')
+  return new GatewayProviderError(
+    'provider_error',
+    false,
+    'The provider rejected the request.',
+    true
+  )
 }

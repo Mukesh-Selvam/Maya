@@ -4,7 +4,8 @@ import {
   GatewayChatRequestSchema,
   type GatewayKey,
   type GatewayChatRequest,
-  type GatewayStreamEvent
+  type GatewayStreamEvent,
+  type OpenAICompatibleProviderConfig
 } from '../../shared/gateway'
 import { LocalStore } from '../store/database'
 import { GatewayKeyVault } from './key-vault'
@@ -16,6 +17,7 @@ import type {
   GatewayToolDefinition,
   GatewayUsage
 } from './provider'
+import { estimateTokens, OPENAI_COMPATIBLE_LIMITS } from './adapters/openai-compatible'
 
 export interface GatewayToolOptions {
   tools: GatewayToolDefinition[]
@@ -34,6 +36,19 @@ export const GEMINI_CHAT_PARAMS_SCHEMA = z
 
 export const OLLAMA_CHAT_PARAMS_SCHEMA = z
   .object({
+    prompt: z.string().trim().min(1).max(100_000)
+  })
+  .strict()
+
+export const OPENAI_COMPATIBLE_CHAT_PARAMS_SCHEMA = z
+  .object({
+    keyId: z.string().uuid(),
+    modelId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .regex(/^[A-Za-z0-9._:/-]+$/),
     prompt: z.string().trim().min(1).max(100_000)
   })
   .strict()
@@ -84,7 +99,11 @@ export class GatewayPipeline {
   constructor(
     private readonly store: LocalStore,
     private readonly vault: GatewayKeyVault,
-    private readonly providers: { gemini: GatewayProvider; ollama: GatewayProvider },
+    private readonly providers: {
+      gemini: GatewayProvider
+      ollama: GatewayProvider
+      openaiCompatible?: GatewayProvider
+    },
     private readonly onRequestLogged: (requestId: string) => void = () => {},
     options: GatewayPipelineOptions = {}
   ) {
@@ -95,8 +114,8 @@ export class GatewayPipeline {
       options.sleep ??
       ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)))
     this.maxAttempts = options.maxAttempts ?? MAX_ATTEMPTS
-    if (!Number.isInteger(this.maxAttempts) || this.maxAttempts < 1) {
-      throw new Error('Gateway retry attempts must be a positive integer.')
+    if (!Number.isInteger(this.maxAttempts) || this.maxAttempts < 1 || this.maxAttempts > 2) {
+      throw new Error('Gateway retry attempts must be between one and two.')
     }
   }
 
@@ -108,34 +127,80 @@ export class GatewayPipeline {
   ): Promise<void> {
     const request = GatewayChatRequestSchema.parse(rawRequest)
     if (signal?.aborted) throw signal.reason
+    const compatibleConfig =
+      request.provider === 'openai-compatible' ? this.store.getOpenAICompatibleConfig() : undefined
+    if (request.provider === 'openai-compatible' && !compatibleConfig) {
+      throw new GatewayPipelineError(
+        'provider_not_configured',
+        'Configure the compatible provider before using it.'
+      )
+    }
+    if (request.provider === 'openai-compatible' && request.modelId !== compatibleConfig?.modelId) {
+      throw new GatewayPipelineError(
+        'model_changed',
+        'The configured model changed. Refresh the model list and try again.'
+      )
+    }
+    const provider = this.providerFor(request.provider)
+    const model = compatibleConfig?.modelId ?? provider.model
     let keyId: string | null = null
     let reservationId: string | null = null
 
-    if (request.provider === 'gemini') {
+    if (request.provider !== 'ollama') {
       keyId = request.keyId
       let key: GatewayKey
       try {
         key = this.vault.getKey(request.keyId)
       } catch {
-        this.recordBlocked(request, null, 'key_not_found')
-        throw new GatewayPipelineError('key_not_found', 'The selected Gemini key was not found.')
+        this.recordBlocked(request, null, 'key_not_found', model)
+        throw new GatewayPipelineError('key_not_found', 'The selected provider key was not found.')
+      }
+      if (key.provider !== request.provider) {
+        this.recordBlocked(request, keyId, 'key_provider_mismatch', model)
+        throw new GatewayPipelineError(
+          'key_provider_mismatch',
+          'The selected key belongs to a different provider.'
+        )
+      }
+      if (request.provider === 'openai-compatible' && key.origin !== compatibleConfig?.origin) {
+        this.recordBlocked(request, keyId, 'key_origin_mismatch', model)
+        throw new GatewayPipelineError(
+          'key_origin_mismatch',
+          'The selected key is bound to a different provider origin.'
+        )
       }
       if (key.status !== 'enabled' || key.health !== 'healthy') {
-        this.recordBlocked(request, keyId, 'key_not_ready')
+        this.recordBlocked(request, keyId, 'key_not_ready', model)
         throw new GatewayPipelineError(
           'key_not_ready',
-          'Validate and enable this Gemini key first.'
+          'Validate and enable this provider key first.'
+        )
+      }
+
+      if (
+        request.provider === 'openai-compatible' &&
+        (compatibleConfig?.inputPriceNanoUsdPerMillion == null ||
+          compatibleConfig.outputPriceNanoUsdPerMillion == null)
+      ) {
+        this.recordBlocked(request, keyId, 'pricing_required', model)
+        throw new GatewayPipelineError(
+          'pricing_required',
+          'Enter both per-token price estimates before sending to this provider.'
         )
       }
 
       const monthlyBudget = key.monthlyBudgetNanoUsd
       const currentSpend = this.store.getGatewayMonthSpend(key.id, this.monthStart())
-      const estimatedReservation = this.estimateMaxSpend(request.prompt) * this.maxAttempts
+      const maxSpend =
+        request.provider === 'openai-compatible'
+          ? this.estimateCompatibleMaxSpend(request.prompt, compatibleConfig!)
+          : this.estimateMaxSpend(request.prompt)
+      const estimatedReservation = maxSpend * this.maxAttempts
       if (
         monthlyBudget <= 0 ||
         currentSpend + this.reservedForKey(key.id) + estimatedReservation > monthlyBudget
       ) {
-        this.recordBlocked(request, keyId, 'budget_exceeded')
+        this.recordBlocked(request, keyId, 'budget_exceeded', model)
         throw new GatewayPipelineError(
           'budget_exceeded',
           'This key has insufficient monthly budget remaining for a safe request estimate.'
@@ -146,16 +211,17 @@ export class GatewayPipeline {
     }
 
     try {
-      const cacheKey = this.cacheKey(request)
+      const cacheKey = this.cacheKey(request, compatibleConfig)
       const cached = toolOptions ? undefined : this.getCached(cacheKey)
       if (cached) {
         this.recordRequest({
           provider: cached.provider,
           model: cached.model,
-          keyId: cached.provider === 'gemini' ? keyId : null,
+          keyId: cached.provider === 'ollama' ? null : keyId,
           tool: 'chat',
           inputTokens: cached.usage.inputTokens,
           outputTokens: cached.usage.outputTokens,
+          usageSource: cached.usage.source ?? 'reported',
           costNanoUsd: 0,
           latencyMs: 0,
           status: 'cached',
@@ -165,116 +231,118 @@ export class GatewayPipeline {
         return
       }
 
-      if (!this.takeToken(request.provider === 'gemini' ? `gemini:${keyId}` : 'ollama')) {
-        this.recordBlocked(request, keyId, 'rate_limited')
+      if (
+        !this.takeToken(request.provider === 'ollama' ? 'ollama' : `${request.provider}:${keyId}`)
+      ) {
+        this.recordBlocked(request, keyId, 'rate_limited', model)
         throw new GatewayPipelineError('rate_limited', 'Orbit is sending requests too quickly.')
       }
 
-      const primary = this.providers[request.provider]
-      const route = request.provider === 'gemini' ? [primary, this.providers.ollama] : [primary]
+      let secret: string | undefined
+      try {
+        secret =
+          request.provider === 'ollama'
+            ? undefined
+            : this.vault.getEnabledSecret(keyId!, compatibleConfig?.origin)
+      } catch {
+        throw new GatewayPipelineError(
+          'key_not_ready',
+          'The selected provider key is no longer available for requests.'
+        )
+      }
       let lastError: GatewayProviderError | undefined
       let providerExecutedTool = false
+      let responseCharacters = 0
 
-      for (const [providerIndex, provider] of route.entries()) {
-        let secret: string | undefined
-        try {
-          secret =
-            provider.id === 'gemini' && keyId ? this.vault.getEnabledSecret(keyId) : undefined
-        } catch {
-          throw new GatewayPipelineError(
-            'key_not_ready',
-            'The selected Gemini key is not available for requests.'
-          )
-        }
+      for (let attempt = 1; attempt <= this.maxAttempts; attempt += 1) {
+        if (signal?.aborted) throw signal.reason
         let providerEmittedText = false
-
-        for (let attempt = 1; attempt <= this.maxAttempts; attempt += 1) {
-          if (signal?.aborted) throw signal.reason
-          const startedAt = this.now()
-          let result: { text: string; usage: GatewayUsage }
-          try {
-            result = await this.collectResponse(
-              provider,
-              request.prompt,
-              secret,
-              request.requestId,
-              emit,
-              toolOptions,
-              () => {
-                providerExecutedTool = true
-              },
-              () => {
-                providerEmittedText = true
-              },
-              signal
-            )
-          } catch (error) {
-            const cancelled = signal?.aborted === true
-            lastError = cancelled
-              ? new GatewayProviderError('cancelled', false, 'The request was cancelled.')
-              : this.toProviderError(error)
-            this.recordRequest({
-              provider: provider.id,
-              model: provider.model,
-              keyId: provider.id === 'gemini' ? keyId : null,
-              tool: 'chat',
-              inputTokens: 0,
-              outputTokens: 0,
-              costNanoUsd: 0,
-              latencyMs: Math.max(0, Math.round(this.now() - startedAt)),
-              status: cancelled ? 'cancelled' : 'failed',
-              errorCode: lastError.code
-            })
-            if (cancelled) throw signal?.reason ?? error
-
-            if (lastError.code === 'invalid_key' && keyId) {
-              this.vault.setHealth(keyId, 'invalid', false)
-            }
-
-            const hasAttemptsLeft = attempt < this.maxAttempts
-            if (lastError.retryable && hasAttemptsLeft && !providerExecutedTool) {
-              if (providerEmittedText) {
-                emit({ requestId: request.requestId, type: 'reset' })
-                providerEmittedText = false
-              }
-              await this.sleep(200 * 2 ** (attempt - 1))
-              if (signal?.aborted) throw signal.reason
-              continue
-            }
-            break
-          }
-
-          const costNanoUsd = this.cost(provider.id, result.usage)
+        responseCharacters = 0
+        const startedAt = this.now()
+        let result: { text: string; usage: GatewayUsage }
+        try {
+          result = await this.collectResponse(
+            provider,
+            request.prompt,
+            secret,
+            request.requestId,
+            emit,
+            toolOptions,
+            () => {
+              providerExecutedTool = true
+            },
+            (text) => {
+              providerEmittedText = true
+              responseCharacters += text.length
+            },
+            signal,
+            compatibleConfig
+          )
+        } catch (error) {
+          const cancelled = signal?.aborted === true
+          lastError = cancelled
+            ? new GatewayProviderError('cancelled', false, 'The request was cancelled.')
+            : this.toProviderError(error)
+          const failedUsage =
+            request.provider === 'openai-compatible'
+              ? {
+                  inputTokens: estimateTokens(request.prompt.length),
+                  outputTokens: estimateTokens(responseCharacters),
+                  source: 'estimate' as const
+                }
+              : { inputTokens: 0, outputTokens: 0, source: 'reported' as const }
           this.recordRequest({
-            provider: provider.id,
-            model: provider.model,
-            keyId: provider.id === 'gemini' ? keyId : null,
+            provider: request.provider,
+            model,
+            keyId,
             tool: 'chat',
-            inputTokens: result.usage.inputTokens,
-            outputTokens: result.usage.outputTokens,
-            costNanoUsd,
+            inputTokens: failedUsage.inputTokens,
+            outputTokens: failedUsage.outputTokens,
+            usageSource: failedUsage.source,
+            costNanoUsd: this.cost(request.provider, failedUsage, compatibleConfig),
             latencyMs: Math.max(0, Math.round(this.now() - startedAt)),
-            status: 'success',
-            errorCode: null
+            status: cancelled ? 'cancelled' : 'failed',
+            errorCode: lastError.code
           })
-          this.cache.set(cacheKey, {
-            text: result.text,
-            usage: result.usage,
-            provider: provider.id,
-            model: provider.model,
-            expiresAt: this.now() + CACHE_TTL_MS
-          })
-          this.trimCache()
-          return
+          if (cancelled) throw signal?.reason ?? error
+
+          if (lastError.code === 'invalid_key' && keyId) {
+            this.vault.setHealth(keyId, 'invalid', false)
+          }
+
+          const noBytesReceived = !lastError.responseBytesReceived && !providerEmittedText
+          const hasAttemptsLeft = attempt < this.maxAttempts
+          if (lastError.retryable && hasAttemptsLeft && noBytesReceived && !providerExecutedTool) {
+            await this.sleep(200 * 2 ** (attempt - 1))
+            if (signal?.aborted) throw signal.reason
+            continue
+          }
+          break
         }
 
-        if (providerExecutedTool) break
-        if (providerIndex < route.length - 1) {
-          if (providerEmittedText) {
-            emit({ requestId: request.requestId, type: 'reset' })
-          }
-          continue
-        }
+        const costNanoUsd = this.cost(request.provider, result.usage, compatibleConfig)
+        this.recordRequest({
+          provider: request.provider,
+          model,
+          keyId,
+          tool: 'chat',
+          inputTokens: result.usage.inputTokens,
+          outputTokens: result.usage.outputTokens,
+          usageSource: result.usage.source ?? 'reported',
+          costNanoUsd,
+          latencyMs: Math.max(0, Math.round(this.now() - startedAt)),
+          status: 'success',
+          errorCode: null
+        })
+        this.cache.set(cacheKey, {
+          text: result.text,
+          usage: result.usage,
+          provider: request.provider,
+          model,
+          expiresAt: this.now() + CACHE_TTL_MS
+        })
+        this.trimCache()
+        return
       }
 
       throw new GatewayPipelineError(
@@ -294,8 +362,9 @@ export class GatewayPipeline {
     emit: (event: GatewayStreamEvent) => void,
     toolOptions: GatewayToolOptions | undefined,
     onToolCall: () => void,
-    onText: () => void,
-    signal?: AbortSignal
+    onText: (text: string) => void,
+    signal?: AbortSignal,
+    compatibleConfig?: OpenAICompatibleProviderConfig
   ): Promise<{ text: string; usage: GatewayUsage }> {
     if (toolOptions) {
       if (!provider.streamToolChat) {
@@ -334,7 +403,7 @@ export class GatewayPipeline {
           if (chunk.type === 'text') {
             output += chunk.text
             textParts.push(chunk.text)
-            onText()
+            onText(chunk.text)
             emit({ requestId, type: 'delta', text: chunk.text })
           } else {
             assistantToolCalls.push(chunk)
@@ -398,14 +467,14 @@ export class GatewayPipeline {
       )
     }
 
-    const iterator = provider.streamChat(prompt, secret, signal)
+    const iterator = provider.streamChat(prompt, secret, signal, compatibleConfig)
     let text = ''
     while (true) {
       if (signal?.aborted) throw signal.reason
       const item = await iterator.next()
       if (item.done) return { text, usage: item.value }
       text += item.value
-      onText()
+      onText(item.value)
       emit({ requestId, type: 'delta', text: item.value })
     }
   }
@@ -413,15 +482,17 @@ export class GatewayPipeline {
   private recordBlocked(
     request: GatewayChatRequest,
     keyId: string | null,
-    errorCode: string
+    errorCode: string,
+    model: string
   ): void {
     this.recordRequest({
       provider: request.provider,
-      model: this.providers[request.provider].model,
+      model,
       keyId,
       tool: 'chat',
       inputTokens: 0,
       outputTokens: 0,
+      usageSource: 'reported',
       costNanoUsd: 0,
       latencyMs: 0,
       status: 'blocked',
@@ -446,8 +517,36 @@ export class GatewayPipeline {
     return new GatewayProviderError('network_error', true, 'A provider request failed.')
   }
 
-  private cost(provider: GatewayProvider['id'], usage: GatewayUsage): number {
+  private providerFor(provider: GatewayProvider['id']): GatewayProvider {
+    if (provider === 'gemini') return this.providers.gemini
+    if (provider === 'ollama') return this.providers.ollama
+    if (!this.providers.openaiCompatible) {
+      throw new GatewayPipelineError(
+        'provider_not_configured',
+        'The compatible provider adapter is unavailable.'
+      )
+    }
+    return this.providers.openaiCompatible
+  }
+
+  private cost(
+    provider: GatewayProvider['id'],
+    usage: GatewayUsage,
+    compatibleConfig?: OpenAICompatibleProviderConfig
+  ): number {
     if (provider === 'ollama') return 0
+    if (provider === 'openai-compatible') {
+      const inputPrice = compatibleConfig?.inputPriceNanoUsdPerMillion
+      const outputPrice = compatibleConfig?.outputPriceNanoUsdPerMillion
+      if (inputPrice == null || outputPrice == null) {
+        throw new GatewayPipelineError(
+          'pricing_required',
+          'Enter both per-token price estimates before sending to this provider.'
+        )
+      }
+      const price = usage.inputTokens * inputPrice + usage.outputTokens * outputPrice
+      return Math.max(1, Math.ceil(price / 1_000_000))
+    }
     return (
       usage.inputTokens * GEMINI_INPUT_NANO_USD_PER_TOKEN +
       usage.outputTokens * GEMINI_OUTPUT_NANO_USD_PER_TOKEN
@@ -462,13 +561,35 @@ export class GatewayPipeline {
     )
   }
 
-  private cacheKey(request: GatewayChatRequest): string {
+  private estimateCompatibleMaxSpend(
+    prompt: string,
+    config: OpenAICompatibleProviderConfig
+  ): number {
+    if (config.inputPriceNanoUsdPerMillion == null || config.outputPriceNanoUsdPerMillion == null) {
+      return Number.MAX_SAFE_INTEGER
+    }
+    const estimatedInputTokens = estimateTokens(prompt.length)
+    if (estimatedInputTokens > OPENAI_COMPATIBLE_LIMITS.maxInputTokens) {
+      throw new GatewayPipelineError('token_limit', 'The prompt exceeds the token limit.')
+    }
+    return Math.max(
+      1,
+      Math.ceil(
+        (estimatedInputTokens * config.inputPriceNanoUsdPerMillion +
+          OPENAI_COMPATIBLE_LIMITS.maxOutputTokens * config.outputPriceNanoUsdPerMillion) /
+          1_000_000
+      )
+    )
+  }
+
+  private cacheKey(request: GatewayChatRequest, config?: OpenAICompatibleProviderConfig): string {
     return createHash('sha256')
       .update(
         JSON.stringify([
           request.provider,
-          request.provider === 'gemini' ? request.keyId : null,
-          this.providers[request.provider].model,
+          request.provider === 'ollama' ? null : request.keyId,
+          config?.origin ?? null,
+          config?.modelId ?? this.providerFor(request.provider).model,
           request.prompt
         ])
       )

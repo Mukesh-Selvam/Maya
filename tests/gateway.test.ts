@@ -47,6 +47,37 @@ describe('Gateway key vault and pipeline', () => {
     return key.id
   }
 
+  const configureCompatible = (
+    origin = 'https://api.example.test',
+    prices: { input: number | null; output: number | null } = {
+      input: 100_000,
+      output: 200_000
+    }
+  ): void => {
+    store.setOpenAICompatibleConfig(
+      {
+        endpointUrl: `${origin}/v1`,
+        origin,
+        modelId: 'configured-model',
+        privateAddressConfirmation: null,
+        inputPriceNanoUsdPerMillion: prices.input,
+        outputPriceNanoUsdPerMillion: prices.output
+      },
+      new Date().toISOString()
+    )
+  }
+
+  const createReadyCompatibleKey = (): string => {
+    const key = vault.addCompatibleKey({
+      label: 'Compatible test key',
+      secret: 'private-compatible-test-secret'
+    })
+    vault.setHealth(key.id, 'healthy', true)
+    vault.setMonthlyBudget({ keyId: key.id, monthlyBudgetNanoUsd: 1_000_000_000 })
+    vault.setEnabled(key.id, true)
+    return key.id
+  }
+
   it('encrypts the stored value and only returns masked key metadata', () => {
     const key = vault.addKey({ label: 'Personal', secret: 'private-test-secret-value' })
     const stored = store.getGatewayKey(key.id)
@@ -108,15 +139,227 @@ describe('Gateway key vault and pipeline', () => {
     expect(store.listGatewayRequests()[0]?.status).toBe('blocked')
   })
 
-  it('retries Gemini and falls back to local Ollama after repeated provider failure', async () => {
+  it('requires configured user-entered rates before a compatible cloud request', async () => {
+    configureCompatible('https://api.example.test', { input: null, output: null })
+    const keyId = createReadyCompatibleKey()
+    const compatible = createProvider('openai-compatible', async function* () {
+      yield* [] as string[]
+      throw new Error('The provider must not be called.')
+    })
+    const pipeline = new GatewayPipeline(store, vault, {
+      gemini: createProvider('gemini', async function* () {
+        yield 'unused'
+        return { inputTokens: 0, outputTokens: 0 }
+      }),
+      ollama: createProvider('ollama', async function* () {
+        yield 'unused'
+        return { inputTokens: 0, outputTokens: 0 }
+      }),
+      openaiCompatible: compatible
+    })
+
+    await expect(
+      pipeline.run(
+        {
+          requestId: randomUUID(),
+          taskId: randomUUID(),
+          provider: 'openai-compatible',
+          keyId,
+          modelId: 'configured-model',
+          prompt: 'hello'
+        },
+        () => {}
+      )
+    ).rejects.toMatchObject({ code: 'pricing_required' })
+    expect(compatible.calls).toBe(0)
+    expect(store.listGatewayRequests()[0]).toMatchObject({
+      status: 'blocked',
+      errorCode: 'pricing_required'
+    })
+  })
+
+  it('enforces the compatible-provider budget using a non-zero estimate before sending', async () => {
+    configureCompatible()
+    const keyId = createReadyCompatibleKey()
+    vault.setMonthlyBudget({ keyId, monthlyBudgetNanoUsd: 1 })
+    const compatible = createProvider('openai-compatible', async function* () {
+      yield 'must not run'
+      return { inputTokens: 0, outputTokens: 0 }
+    })
+    const pipeline = new GatewayPipeline(store, vault, {
+      gemini: createProvider('gemini', async function* () {
+        yield 'unused'
+        return { inputTokens: 0, outputTokens: 0 }
+      }),
+      ollama: createProvider('ollama', async function* () {
+        yield 'unused'
+        return { inputTokens: 0, outputTokens: 0 }
+      }),
+      openaiCompatible: compatible
+    })
+
+    await expect(
+      pipeline.run(
+        {
+          requestId: randomUUID(),
+          taskId: randomUUID(),
+          provider: 'openai-compatible',
+          keyId,
+          modelId: 'configured-model',
+          prompt: 'hello'
+        },
+        () => {}
+      )
+    ).rejects.toMatchObject({ code: 'budget_exceeded' })
+    expect(compatible.calls).toBe(0)
+    expect(store.listGatewayRequests()[0]).toMatchObject({
+      status: 'blocked',
+      inputTokens: 0,
+      outputTokens: 0,
+      costNanoUsd: 0,
+      errorCode: 'budget_exceeded'
+    })
+  })
+
+  it('revokes an origin-bound key and never calls the provider after the endpoint origin changes', async () => {
+    configureCompatible()
+    const keyId = createReadyCompatibleKey()
+    configureCompatible('https://other.example.test')
+    const compatible = createProvider('openai-compatible', async function* () {
+      yield 'must not run'
+      return { inputTokens: 1, outputTokens: 1 }
+    })
+    const pipeline = new GatewayPipeline(store, vault, {
+      gemini: createProvider('gemini', async function* () {
+        yield 'unused'
+        return { inputTokens: 0, outputTokens: 0 }
+      }),
+      ollama: createProvider('ollama', async function* () {
+        yield 'unused'
+        return { inputTokens: 0, outputTokens: 0 }
+      }),
+      openaiCompatible: compatible
+    })
+
+    await expect(
+      pipeline.run(
+        {
+          requestId: randomUUID(),
+          taskId: randomUUID(),
+          provider: 'openai-compatible',
+          keyId,
+          modelId: 'configured-model',
+          prompt: 'hello'
+        },
+        () => {}
+      )
+    ).rejects.toMatchObject({ code: 'key_origin_mismatch' })
+    expect(compatible.calls).toBe(0)
+    expect(vault.getKey(keyId).status).toBe('revoked')
+    expect(store.getGatewayKey(keyId)?.encryptedSecret).toBeNull()
+  })
+
+  it('retries a compatible-provider network failure once without failing over', async () => {
+    configureCompatible()
+    const keyId = createReadyCompatibleKey()
+    let compatibleCalls = 0
+    const compatible = createProvider('openai-compatible', async function* () {
+      compatibleCalls += 1
+      if (compatibleCalls === 1) {
+        throw new GatewayProviderError('network_error', true, 'Unavailable.')
+      }
+      yield 'success'
+      return { inputTokens: 2, outputTokens: 1, source: 'estimate' }
+    })
+    const ollama = createProvider('ollama', async function* () {
+      yield 'must not run'
+      return { inputTokens: 0, outputTokens: 0 }
+    })
+    const pipeline = new GatewayPipeline(
+      store,
+      vault,
+      {
+        gemini: createProvider('gemini', async function* () {
+          yield 'unused'
+          return { inputTokens: 0, outputTokens: 0 }
+        }),
+        ollama,
+        openaiCompatible: compatible
+      },
+      () => {},
+      { sleep: async () => {} }
+    )
+
+    await pipeline.run(
+      {
+        requestId: randomUUID(),
+        taskId: randomUUID(),
+        provider: 'openai-compatible',
+        keyId,
+        modelId: 'configured-model',
+        prompt: 'hello'
+      },
+      () => {}
+    )
+    expect(compatibleCalls).toBe(2)
+    expect(ollama.calls).toBe(0)
+    expect(
+      store.listGatewayRequests().filter((entry) => entry.provider === 'openai-compatible')
+    ).toHaveLength(2)
+  })
+
+  it('does not retry after response bytes have been received', async () => {
+    configureCompatible()
+    const keyId = createReadyCompatibleKey()
+    const compatible = createProvider('openai-compatible', async function* () {
+      yield 'partial'
+      throw new GatewayProviderError(
+        'invalid_response',
+        true,
+        'The response ended unexpectedly.',
+        true
+      )
+    })
+    const pipeline = new GatewayPipeline(store, vault, {
+      gemini: createProvider('gemini', async function* () {
+        yield 'unused'
+        return { inputTokens: 0, outputTokens: 0 }
+      }),
+      ollama: createProvider('ollama', async function* () {
+        yield 'unused'
+        return { inputTokens: 0, outputTokens: 0 }
+      }),
+      openaiCompatible: compatible
+    })
+    let emitted = ''
+
+    await expect(
+      pipeline.run(
+        {
+          requestId: randomUUID(),
+          taskId: randomUUID(),
+          provider: 'openai-compatible',
+          keyId,
+          modelId: 'configured-model',
+          prompt: 'hello'
+        },
+        (event) => {
+          if (event.type === 'delta') emitted += event.text
+        }
+      )
+    ).rejects.toMatchObject({ code: 'invalid_response' })
+    expect(compatible.calls).toBe(1)
+    expect(emitted).toBe('partial')
+  })
+
+  it('retries the same cloud provider without automatically switching to local', async () => {
     const keyId = createReadyKey()
     const gemini = createProvider('gemini', async function* () {
-      yield 'unexpected'
+      yield* [] as string[]
       throw new GatewayProviderError('provider_unavailable', true, 'Unavailable.')
     })
     const ollama = createProvider('ollama', async function* () {
-      yield 'local '
-      yield 'reply'
+      yield 'must not run'
       return { inputTokens: 5, outputTokens: 2 }
     })
     const pipeline = new GatewayPipeline(store, vault, { gemini, ollama }, () => {}, {
@@ -124,28 +367,28 @@ describe('Gateway key vault and pipeline', () => {
     })
     let emitted = ''
 
-    await pipeline.run(
-      {
-        requestId: randomUUID(),
-        taskId: randomUUID(),
-        provider: 'gemini',
-        keyId,
-        prompt: 'hello'
-      },
-      (event) => {
-        if (event.type === 'delta') emitted += event.text
-        if (event.type === 'reset') emitted = ''
-      }
-    )
+    await expect(
+      pipeline.run(
+        {
+          requestId: randomUUID(),
+          taskId: randomUUID(),
+          provider: 'gemini',
+          keyId,
+          prompt: 'hello'
+        },
+        (event) => {
+          if (event.type === 'delta') emitted += event.text
+          if (event.type === 'reset') emitted = ''
+        }
+      )
+    ).rejects.toMatchObject({ code: 'provider_unavailable' })
 
     expect(gemini.calls).toBe(2)
-    expect(ollama.calls).toBe(1)
-    expect(emitted).toBe('local reply')
+    expect(ollama.calls).toBe(0)
+    expect(emitted).toBe('')
     const records = store.listGatewayRequests()
-    expect(records.map((request) => request.status).sort()).toEqual(['failed', 'failed', 'success'])
-    expect(
-      records.some((request) => request.provider === 'ollama' && request.status === 'success')
-    ).toBe(true)
+    expect(records.map((request) => request.status)).toEqual(['failed', 'failed'])
+    expect(records.every((request) => request.provider === 'gemini')).toBe(true)
   })
 
   it('serves a cached response without a second provider call', async () => {
@@ -270,7 +513,7 @@ describe('Gateway key vault and pipeline', () => {
     })
     const pipeline = new GatewayPipeline(store, vault, { gemini, ollama }, () => {}, {
       sleep,
-      maxAttempts: 3
+      maxAttempts: 2
     })
     const controller = new AbortController()
     const emitted: string[] = []

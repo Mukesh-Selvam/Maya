@@ -101,6 +101,16 @@ export const ConversationChatRequestSchema = z.discriminatedUnion('provider', [
   ConversationChatBaseSchema.extend({
     provider: z.literal('gemini'),
     keyId: z.string().uuid()
+  }).strict(),
+  ConversationChatBaseSchema.extend({
+    provider: z.literal('openai-compatible'),
+    keyId: z.string().uuid(),
+    modelId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .regex(/^[A-Za-z0-9._:/-]+$/)
   }).strict()
 ])
 export type ConversationChatRequest = z.infer<typeof ConversationChatRequestSchema>

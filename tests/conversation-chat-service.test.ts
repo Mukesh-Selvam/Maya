@@ -9,7 +9,11 @@ import { OLLAMA_MODEL, OllamaAdapter } from '../src/main/gateway/adapters/ollama
 import { GatewayKeyVault } from '../src/main/gateway/key-vault'
 import { GatewayService } from '../src/main/gateway/service'
 import { GatewayRequestRegistry } from '../src/main/gateway/request-registry'
-import { GEMINI_CHAT_PARAMS_SCHEMA, OLLAMA_CHAT_PARAMS_SCHEMA } from '../src/main/gateway/pipeline'
+import {
+  GEMINI_CHAT_PARAMS_SCHEMA,
+  OLLAMA_CHAT_PARAMS_SCHEMA,
+  OPENAI_COMPATIBLE_CHAT_PARAMS_SCHEMA
+} from '../src/main/gateway/pipeline'
 import { ApprovalCoordinator } from '../src/main/policy/approval-coordinator'
 import { KillSwitch } from '../src/main/policy/kill-switch'
 import { PolicyEngine } from '../src/main/policy/policy-engine'
@@ -298,6 +302,97 @@ describe('ConversationChatService', () => {
     await send
   })
 
+  it('approves compatible-provider sends with only the current conversation text', async () => {
+    store.setOpenAICompatibleConfig(
+      {
+        endpointUrl: 'https://api.example.test/v1',
+        origin: 'https://api.example.test',
+        modelId: 'configured-model',
+        privateAddressConfirmation: null,
+        inputPriceNanoUsdPerMillion: 100_000,
+        outputPriceNanoUsdPerMillion: 200_000
+      },
+      new Date().toISOString()
+    )
+    const key = vault.addCompatibleKey({
+      label: 'Compatible test key',
+      secret: 'private-compatible-test-secret-value'
+    })
+    const conversation = store.createConversation(randomUUID())
+    store.appendConversationUserMessage({
+      id: randomUUID(),
+      conversationId: conversation.id,
+      content: 'Earlier compatible context',
+      source: 'typed'
+    })
+    const other = store.createConversation(randomUUID())
+    store.appendConversationUserMessage({
+      id: randomUUID(),
+      conversationId: other.id,
+      content: 'OTHER_COMPATIBLE_CONVERSATION',
+      source: 'typed'
+    })
+
+    const chat = new ConversationChatService(store, gateway, randomUUID)
+    const send = chat.sendMessage(
+      {
+        conversationId: conversation.id,
+        requestId: randomUUID(),
+        taskId: randomUUID(),
+        provider: 'openai-compatible',
+        keyId: key.id,
+        modelId: 'configured-model',
+        userMessage: 'Compatible current question'
+      },
+      'typed',
+      new AbortController(),
+      () => 'completed',
+      () => {}
+    )
+    await vi.waitFor(() => expect(approvals.listPending()).toHaveLength(1))
+
+    const approval = approvals.listPending()[0]
+    expect(approval.actionName).toBe('Send chat to the configured provider')
+    expect(approval.details).toBe(
+      'Provider: OpenAI-compatible\nHost: api.example.test\nModel ID: configured-model\n\n' +
+        'User:\nEarlier compatible context\n\nUser:\nCompatible current question'
+    )
+    expect(approval.details).not.toContain('OTHER_COMPATIBLE_CONVERSATION')
+    approvals.respond(approval.id, approval.actionHash, false)
+    await send
+  })
+
+  it('blocks voice-originated compatible-provider requests before saving or calling the gateway', async () => {
+    const conversation = store.createConversation(randomUUID())
+    const chat = new ConversationChatService(store, gateway, randomUUID)
+    const events: ConversationStreamEvent[] = []
+
+    await chat.sendMessage(
+      {
+        conversationId: conversation.id,
+        requestId: randomUUID(),
+        taskId: randomUUID(),
+        provider: 'openai-compatible',
+        keyId: randomUUID(),
+        modelId: 'configured-model',
+        userMessage: 'Voice transcript'
+      },
+      'voice',
+      new AbortController(),
+      () => 'completed',
+      (event) => events.push(event)
+    )
+
+    expect(store.listConversationMessages(conversation.id)).toEqual([])
+    expect(gateway.lastSource).toBeUndefined()
+    expect(events).toMatchObject([
+      {
+        type: 'error',
+        code: 'voice_not_allowed'
+      }
+    ])
+  })
+
   it('lists only currently usable configured models and caps model names', async () => {
     expect(() =>
       ConversationChatRequestSchema.parse({
@@ -377,6 +472,13 @@ describe('ConversationChatService', () => {
           description: 'Send the current conversation text to Google Gemini for processing.',
           tier: 3,
           inputSchema: GEMINI_CHAT_PARAMS_SCHEMA
+        },
+        {
+          id: 'openai-compatible-chat',
+          name: 'Send chat to the configured provider',
+          description: 'Send the current conversation text to the configured provider.',
+          tier: 3,
+          inputSchema: OPENAI_COMPATIBLE_CHAT_PARAMS_SCHEMA
         }
       ]
     })
@@ -405,13 +507,20 @@ let ollamaPrompt = ''
 
 class RecordingGatewayService extends GatewayService {
   lastAllowTools: boolean | undefined
+  lastSource: 'typed' | 'voice' | 'test' | undefined
 
   override streamChat(
     rawRequest: unknown,
     emit: (event: GatewayStreamEvent) => void,
-    options: { allowTools?: boolean; signal?: AbortSignal; onStart?: () => void } = {}
+    options: {
+      allowTools?: boolean
+      signal?: AbortSignal
+      onStart?: () => void
+      source?: 'typed' | 'voice' | 'test'
+    } = {}
   ): Promise<void> {
     this.lastAllowTools = options.allowTools
+    this.lastSource = options.source
     return super.streamChat(rawRequest, emit, options)
   }
 }

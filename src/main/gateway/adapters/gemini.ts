@@ -96,14 +96,16 @@ export class GeminiAdapter implements GatewayProvider {
     )
     const reader = response.body?.getReader()
     if (!reader)
-      throw new GatewayProviderError('invalid_response', true, 'Gemini returned no body.')
+      throw new GatewayProviderError('invalid_response', false, 'Gemini returned no body.', true)
     const decoder = new TextDecoder()
     let buffer = ''
     let usage: GatewayUsage | undefined
+    let responseBytesReceived = false
     try {
       while (true) {
         const { value, done } = await readGatewayChunk(reader, signal)
         if (signal?.aborted) throw signal.reason
+        responseBytesReceived ||= (value?.byteLength ?? 0) > 0
         buffer += decoder.decode(value, { stream: !done })
         const lines = buffer.split('\n')
         buffer = lines.pop() ?? ''
@@ -121,11 +123,19 @@ export class GeminiAdapter implements GatewayProvider {
       }
       if (signal?.aborted) throw signal.reason
       usage = this.readUsage(this.parseEventLine(buffer) ?? {}) ?? usage
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason
+      throw streamReadError(error, responseBytesReceived)
     } finally {
       reader.releaseLock()
     }
     if (!usage)
-      throw new GatewayProviderError('usage_missing', false, 'Gemini omitted token usage.')
+      throw new GatewayProviderError(
+        'usage_missing',
+        false,
+        'Gemini omitted token usage.',
+        responseBytesReceived
+      )
     return usage
   }
 
@@ -174,14 +184,16 @@ export class GeminiAdapter implements GatewayProvider {
     )
     const reader = response.body?.getReader()
     if (!reader)
-      throw new GatewayProviderError('invalid_response', true, 'Gemini returned no body.')
+      throw new GatewayProviderError('invalid_response', false, 'Gemini returned no body.', true)
     const decoder = new TextDecoder()
     let buffer = ''
     let usage: GatewayUsage | undefined
+    let responseBytesReceived = false
     try {
       while (true) {
         const { value, done } = await readGatewayChunk(reader, signal)
         if (signal?.aborted) throw signal.reason
+        responseBytesReceived ||= (value?.byteLength ?? 0) > 0
         buffer += decoder.decode(value, { stream: !done })
         const lines = buffer.split('\n')
         buffer = lines.pop() ?? ''
@@ -207,11 +219,19 @@ export class GeminiAdapter implements GatewayProvider {
       }
       if (signal?.aborted) throw signal.reason
       usage = this.readUsage(this.parseEventLine(buffer) ?? {}) ?? usage
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason
+      throw streamReadError(error, responseBytesReceived)
     } finally {
       reader.releaseLock()
     }
     if (!usage)
-      throw new GatewayProviderError('usage_missing', false, 'Gemini omitted token usage.')
+      throw new GatewayProviderError(
+        'usage_missing',
+        false,
+        'Gemini omitted token usage.',
+        responseBytesReceived
+      )
     return usage
   }
 
@@ -246,7 +266,12 @@ export class GeminiAdapter implements GatewayProvider {
     }
     if (!response.ok) throw providerHttpError(response.status)
     if (!response.body) {
-      throw new GatewayProviderError('invalid_response', true, 'Gemini returned no response body.')
+      throw new GatewayProviderError(
+        'invalid_response',
+        false,
+        'Gemini returned no response body.',
+        true
+      )
     }
     return response
   }
@@ -271,8 +296,28 @@ export class GeminiAdapter implements GatewayProvider {
       throw new GatewayProviderError(
         'invalid_response',
         false,
-        'Gemini returned an invalid streaming response.'
+        'Gemini returned an invalid streaming response.',
+        true
       )
     }
   }
+}
+
+function streamReadError(error: unknown, responseBytesReceived: boolean): GatewayProviderError {
+  if (error instanceof GatewayProviderError) {
+    return new GatewayProviderError(
+      error.code,
+      error.retryable && !responseBytesReceived,
+      error.message,
+      error.responseBytesReceived || responseBytesReceived
+    )
+  }
+  return new GatewayProviderError(
+    'network_error',
+    !responseBytesReceived,
+    responseBytesReceived
+      ? 'The provider stream ended unexpectedly.'
+      : 'Could not receive a response from the provider.',
+    responseBytesReceived
+  )
 }

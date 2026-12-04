@@ -1,0 +1,270 @@
+import { randomUUID } from 'node:crypto'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { OpenAICompatibleAdapter } from '../src/main/gateway/adapters/openai-compatible'
+import { OPENAI_COMPATIBLE_TEST_PROMPT } from '../src/main/gateway/adapters/openai-compatible'
+import type {
+  OpenAICompatibleHostResolver,
+  OpenAICompatibleHttpRequest
+} from '../src/main/gateway/adapters/openai-compatible'
+import { GatewayKeyVault } from '../src/main/gateway/key-vault'
+import { GatewayService } from '../src/main/gateway/service'
+import { ApprovalCoordinator } from '../src/main/policy/approval-coordinator'
+import { KillSwitch } from '../src/main/policy/kill-switch'
+import { PolicyEngine } from '../src/main/policy/policy-engine'
+import { ToolManifestRegistry } from '../src/main/policy/tool-manifest'
+import { InMemoryUndoJournal } from '../src/main/policy/undo-journal'
+import { LocalStore } from '../src/main/store/database'
+import type { SafeStorageAdapter } from '../src/main/gateway/key-vault'
+import {
+  GEMINI_CHAT_PARAMS_SCHEMA,
+  OPENAI_COMPATIBLE_CHAT_PARAMS_SCHEMA,
+  OLLAMA_CHAT_PARAMS_SCHEMA
+} from '../src/main/gateway/pipeline'
+import type { GatewayStreamEvent } from '../src/shared/gateway'
+
+const secret = 'private-compatible-test-secret-value'
+const prompt = 'Conversation history:\nUser: hello\n\nCurrent request:\nHow are you?'
+const resolver: OpenAICompatibleHostResolver = async () => [{ address: '1.1.1.1', family: 4 }]
+
+describe('OpenAI-compatible gateway service', () => {
+  let directory: string
+  let store: LocalStore
+
+  beforeEach(() => {
+    directory = mkdtempSync(join(tmpdir(), 'orbit-compatible-service-'))
+    store = new LocalStore(join(directory, 'orbit.sqlite'))
+    store.initializeSettings({ startWithWindows: false })
+    store.setOpenAICompatibleConfig(
+      {
+        endpointUrl: 'https://api.example.test/v1',
+        origin: 'https://api.example.test',
+        modelId: 'configured-model',
+        privateAddressConfirmation: null,
+        inputPriceNanoUsdPerMillion: 100_000,
+        outputPriceNanoUsdPerMillion: 200_000
+      },
+      new Date().toISOString()
+    )
+  })
+
+  afterEach(() => {
+    store.close()
+    rmSync(directory, { recursive: true, force: true })
+  })
+
+  const createService = (
+    request: OpenAICompatibleHttpRequest,
+    approvals = new ApprovalCoordinator()
+  ): {
+    service: GatewayService
+    approvals: ApprovalCoordinator
+    keyId: string
+    auditEntries: unknown[]
+  } => {
+    const safeStorage: SafeStorageAdapter = {
+      isEncryptionAvailable: () => true,
+      encryptString: (value) => Buffer.from(`encrypted:${value}`),
+      decryptString: (value) => value.toString().slice('encrypted:'.length)
+    }
+    const vault = new GatewayKeyVault(store, safeStorage)
+    const key = vault.addCompatibleKey({ label: 'Compatible test key', secret })
+    vault.setHealth(key.id, 'healthy', true)
+    vault.setMonthlyBudget({ keyId: key.id, monthlyBudgetNanoUsd: 1_000_000_000 })
+    vault.setEnabled(key.id, true)
+
+    const manifests = new ToolManifestRegistry()
+    manifests.register({
+      id: 'gateway',
+      actions: [
+        {
+          id: 'gemini-chat',
+          name: 'Cloud chat',
+          description: 'Send a cloud chat request.',
+          tier: 3,
+          inputSchema: GEMINI_CHAT_PARAMS_SCHEMA
+        },
+        {
+          id: 'ollama-chat',
+          name: 'Local chat',
+          description: 'Run a local chat request.',
+          tier: 0,
+          inputSchema: OLLAMA_CHAT_PARAMS_SCHEMA
+        },
+        {
+          id: 'openai-compatible-chat',
+          name: 'Compatible cloud chat',
+          description: 'Send a chat request to the configured provider.',
+          tier: 3,
+          inputSchema: OPENAI_COMPATIBLE_CHAT_PARAMS_SCHEMA
+        }
+      ]
+    })
+    manifests.seal()
+    const auditEntries: unknown[] = []
+    const policy = new PolicyEngine({
+      approvals,
+      audit: { record: (entry) => auditEntries.push(entry) },
+      undoJournal: new InMemoryUndoJournal(),
+      killSwitch: new KillSwitch(),
+      manifests,
+      createId: randomUUID
+    })
+    const adapter = new OpenAICompatibleAdapter(resolver, request)
+    return {
+      service: new GatewayService(
+        store,
+        vault,
+        policy,
+        {
+          id: 'gemini',
+          model: 'gemini-test',
+          validate: async () => {},
+          streamChat: async function* () {
+            yield* [] as string[]
+            return { inputTokens: 0, outputTokens: 0 }
+          }
+        },
+        {
+          id: 'ollama',
+          model: 'ollama-test',
+          validate: async () => {},
+          streamChat: async function* () {
+            yield* [] as string[]
+            return { inputTokens: 0, outputTokens: 0 }
+          }
+        },
+        () => {},
+        () => new Date(),
+        undefined,
+        adapter
+      ),
+      approvals,
+      keyId: key.id,
+      auditEntries
+    }
+  }
+
+  it('shows exact outbound text for explicit approval and audits metadata only', async () => {
+    let authorizationHeader: string | undefined
+    const request: OpenAICompatibleHttpRequest = async (_url, input) => {
+      authorizationHeader = input.headers.authorization
+      return {
+        statusCode: 200,
+        body: (async function* () {
+          yield new TextEncoder().encode(
+            'data: {"choices":[{"delta":{"content":"connected"}}]}\n\n'
+          )
+          yield new TextEncoder().encode(
+            'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":1}}\n\n'
+          )
+        })(),
+        dispose: vi.fn()
+      }
+    }
+    const approvals = new ApprovalCoordinator()
+    const { service, keyId, auditEntries } = createService(request, approvals)
+    const events: GatewayStreamEvent[] = []
+    const operation = service.streamChat(
+      {
+        requestId: randomUUID(),
+        taskId: randomUUID(),
+        provider: 'openai-compatible',
+        keyId,
+        modelId: 'configured-model',
+        prompt
+      },
+      (event) => events.push(event)
+    )
+
+    await vi.waitFor(() => expect(approvals.listPending()).toHaveLength(1))
+    const approval = approvals.listPending()[0]
+    expect(approval).toMatchObject({
+      tier: 3,
+      details: `Provider: OpenAI-compatible\nHost: api.example.test\nModel ID: configured-model\n\n${prompt}`
+    })
+    expect(approvals.respond(approval.id, approval.actionHash, true)).toEqual({ accepted: true })
+    await operation
+
+    expect(authorizationHeader).toBe(`Bearer ${secret}`)
+    expect(events.map((event) => event.type)).toEqual(['delta', 'done'])
+    expect(JSON.stringify(auditEntries)).not.toContain(prompt)
+    expect(JSON.stringify(auditEntries)).not.toContain(secret)
+    expect(JSON.stringify(store.listGatewayRequests())).not.toContain(prompt)
+    expect(JSON.stringify(store.listGatewayRequests())).not.toContain(secret)
+  })
+
+  it('rejects voice-originated compatible-provider requests before approval or network access', async () => {
+    const request = vi.fn(async () => ({
+      statusCode: 200,
+      body: (async function* () {
+        yield new Uint8Array(0)
+      })(),
+      dispose: vi.fn()
+    }))
+    const { service, keyId, approvals } = createService(request)
+    const events: GatewayStreamEvent[] = []
+
+    await service.streamChat(
+      {
+        requestId: randomUUID(),
+        taskId: randomUUID(),
+        provider: 'openai-compatible',
+        keyId,
+        modelId: 'configured-model',
+        prompt: 'voice request'
+      },
+      (event) => events.push(event),
+      { source: 'voice' }
+    )
+
+    expect(request).not.toHaveBeenCalled()
+    expect(approvals.listPending()).toEqual([])
+    expect(events).toMatchObject([
+      {
+        type: 'error',
+        code: 'voice_not_allowed'
+      }
+    ])
+  })
+
+  it('only performs the fixed test-connection request after an explicit user call and approval', async () => {
+    let requestBody: string | undefined
+    const request: OpenAICompatibleHttpRequest = async (_url, input) => {
+      requestBody = input.body
+      return {
+        statusCode: 200,
+        body: (async function* () {
+          yield new TextEncoder().encode(
+            'data: {"choices":[{"delta":{"content":"connected"}}]}\n\n'
+          )
+          yield new TextEncoder().encode(
+            'data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":1}}\n\n'
+          )
+        })(),
+        dispose: vi.fn()
+      }
+    }
+    const approvals = new ApprovalCoordinator()
+    const { service, keyId } = createService(request, approvals)
+
+    expect(requestBody).toBeUndefined()
+    const operation = service.testCompatibleConnection(keyId)
+    await vi.waitFor(() => expect(approvals.listPending()).toHaveLength(1))
+    const approval = approvals.listPending()[0]
+    expect(approval.details).toBe(
+      `Provider: OpenAI-compatible\nHost: api.example.test\nModel ID: configured-model\n\n${OPENAI_COMPATIBLE_TEST_PROMPT}`
+    )
+    expect(approval.details).not.toContain('private-compatible-test-secret-value')
+    approvals.respond(approval.id, approval.actionHash, true)
+
+    await expect(operation).resolves.toEqual({
+      host: 'api.example.test',
+      modelId: 'configured-model',
+      mayCountAgainstUsage: true
+    })
+    expect(requestBody).toContain(OPENAI_COMPATIBLE_TEST_PROMPT)
+  })
+})

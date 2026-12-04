@@ -29,7 +29,10 @@ import {
   type PolicyState
 } from '../shared/policy'
 import {
+  AddCompatibleGatewayKeySchema,
   AddGatewayKeySchema,
+  CompatibleProviderModelListSchema,
+  CompatibleProviderTestResultSchema,
   GatewayBudgetSchema,
   GatewayChatRequestSchema,
   GatewayDashboardSchema,
@@ -39,6 +42,8 @@ import {
   GatewayModelSchema,
   GatewayStreamEventSchema,
   GatewayUpdateEventSchema,
+  OpenAICompatibleEndpointSchema,
+  OpenAICompatibleEndpointViewSchema,
   RotateGatewayKeySchema
 } from '../shared/gateway'
 import {
@@ -84,11 +89,16 @@ import type { BrainProgressEvent } from '../shared/brain'
 import { AuditVerificationSchema, SettingsSchema, type Settings } from '../shared/settings'
 import { GeminiAdapter } from './gateway/adapters/gemini'
 import { OllamaAdapter } from './gateway/adapters/ollama'
+import { OpenAICompatibleAdapter } from './gateway/adapters/openai-compatible'
 import { GatewayKeyVault } from './gateway/key-vault'
 import { GatewayService } from './gateway/service'
 import { GatewayRequestRegistry } from './gateway/request-registry'
 import { ConversationChatService } from './conversation/chat-service'
-import { GEMINI_CHAT_PARAMS_SCHEMA, OLLAMA_CHAT_PARAMS_SCHEMA } from './gateway/pipeline'
+import {
+  GEMINI_CHAT_PARAMS_SCHEMA,
+  OLLAMA_CHAT_PARAMS_SCHEMA,
+  OPENAI_COMPATIBLE_CHAT_PARAMS_SCHEMA
+} from './gateway/pipeline'
 import { ApprovalCoordinator } from './policy/approval-coordinator'
 import { engageKillSwitch, KillSwitch } from './policy/kill-switch'
 import { PolicyEngine } from './policy/policy-engine'
@@ -176,7 +186,9 @@ const settingsArgumentsSchema = z.tuple([SettingsSchema])
 const killSwitchArgumentsSchema = z.tuple([KillSwitchUpdateSchema])
 const approvalResponseArgumentsSchema = z.tuple([ApprovalResponseSchema])
 const addGatewayKeyArgumentsSchema = z.tuple([AddGatewayKeySchema])
+const addCompatibleGatewayKeyArgumentsSchema = z.tuple([AddCompatibleGatewayKeySchema])
 const rotateGatewayKeyArgumentsSchema = z.tuple([RotateGatewayKeySchema])
+const compatibleEndpointArgumentsSchema = z.tuple([OpenAICompatibleEndpointSchema])
 const gatewayKeyIdArgumentsSchema = z.tuple([GatewayKeyIdSchema])
 const gatewayKeyEnabledArgumentsSchema = z.tuple([GatewayKeyEnabledSchema])
 const gatewayBudgetArgumentsSchema = z.tuple([GatewayBudgetSchema])
@@ -470,6 +482,14 @@ const initializePolicyEngine = (): void => {
         description: 'Process the visible chat prompt using Ollama on this computer.',
         tier: 0,
         inputSchema: OLLAMA_CHAT_PARAMS_SCHEMA
+      },
+      {
+        id: 'openai-compatible-chat',
+        name: 'Send chat to the configured provider',
+        description:
+          'Send the exact current conversation text to the configured OpenAI-compatible provider.',
+        tier: 3,
+        inputSchema: OPENAI_COMPATIBLE_CHAT_PARAMS_SCHEMA
       }
     ]
   })
@@ -583,7 +603,8 @@ const initializeGatewayService = (): void => {
     new OllamaAdapter(),
     broadcastGatewayUpdate,
     () => new Date(),
-    requireToolPluginLoader()
+    requireToolPluginLoader(),
+    new OpenAICompatibleAdapter()
   )
   gatewayService = service
   conversationChatService = new ConversationChatService(store, service, randomUUID)
@@ -1023,6 +1044,82 @@ const registerGatewayIpc = (): void => {
     noArgumentsSchema.parse(args)
     return z.array(GatewayModelSchema).parse(await requireGatewayService().getModels())
   })
+
+  ipcMain.handle(
+    'gateway:get-compatible-endpoint',
+    (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+      requireTrustedMainWindow(event)
+      noArgumentsSchema.parse(args)
+      return OpenAICompatibleEndpointViewSchema.nullable().parse(
+        requireGatewayService().getCompatibleEndpoint()
+      )
+    }
+  )
+
+  ipcMain.handle(
+    'gateway:configure-compatible-endpoint',
+    async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+      requireTrustedMainWindow(event)
+      const [input] = compatibleEndpointArgumentsSchema.parse(args)
+      return OpenAICompatibleEndpointViewSchema.parse(
+        await requireGatewayService().configureCompatibleEndpoint(input)
+      )
+    }
+  )
+
+  ipcMain.handle(
+    'gateway:clear-compatible-endpoint',
+    (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+      requireTrustedMainWindow(event)
+      noArgumentsSchema.parse(args)
+      requireGatewayService().clearCompatibleEndpoint()
+      return z.undefined().parse(undefined)
+    }
+  )
+
+  ipcMain.handle('gateway:add-compatible-key', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [input] = addCompatibleGatewayKeyArgumentsSchema.parse(args)
+    return GatewayKeySchema.parse(requireGatewayService().addCompatibleKey(input))
+  })
+
+  ipcMain.handle(
+    'gateway:list-compatible-models',
+    async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+      requireTrustedMainWindow(event)
+      const [{ keyId }] = gatewayKeyIdArgumentsSchema.parse(args)
+      return CompatibleProviderModelListSchema.parse(
+        await requireGatewayService().listCompatibleModels(keyId)
+      )
+    }
+  )
+
+  ipcMain.handle(
+    'gateway:test-compatible-connection',
+    async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+      requireTrustedMainWindow(event)
+      const [{ keyId }] = gatewayKeyIdArgumentsSchema.parse(args)
+      const requestId = randomUUID()
+      const taskId = randomUUID()
+      const active = activeGatewayRequests.register({
+        requestId,
+        taskId,
+        ownerId: event.sender.id,
+        conversationId: null
+      })
+      try {
+        return CompatibleProviderTestResultSchema.parse(
+          await requireGatewayService().testCompatibleConnection(keyId, {
+            requestId,
+            taskId,
+            signal: active.controller.signal
+          })
+        )
+      } finally {
+        activeGatewayRequests.finish(requestId, event.sender.id)
+      }
+    }
+  )
 
   ipcMain.handle('gateway:add-key', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
     requireTrustedMainWindow(event)
