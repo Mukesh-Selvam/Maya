@@ -1,0 +1,130 @@
+# ORBIT architecture
+
+ORBIT is a Windows desktop application built with Electron, React and
+TypeScript. The Electron main process is the trusted core. The renderer is
+untrusted and has no direct Node.js access. This describes the current
+repository, not the broader vision in the product and continuation specs.
+
+## Process and trust boundaries
+
+```text
+React renderer
+  | named methods/events; validated data
+  v
+Preload (contextBridge, typed API, Zod parsing)
+  | IPC; main validates sender and payload
+  v
+Electron main process (trusted TypeScript core)
+  +-- policy, approvals, kill switch, audit
+  +-- Brain, quarantine, task/job coordination
+  +-- gateway, providers, key vault
+  +-- tools, Windows SystemAdapter, Code Agent
+  +-- voice capture manager
+  +-- SQLite local store
+       |
+       +-- Ollama on loopback (local chat/embeddings)
+       +-- Gemini (optional cloud provider)
+       +-- pinned native Windows helpers
+```
+
+`src/main/` contains the trusted services. `src/preload/index.ts` exposes named
+operations through `contextBridge` and validates event/result payloads. Main
+handlers validate trusted senders and parse schemas before invoking services.
+The renderer receives no provider secrets or unrestricted filesystem/process
+API. `src/renderer/index.html` applies a Content Security Policy with self-only
+default/script sources and no remote images; inline styles remain permitted.
+
+The current trust model keeps policy, credentials, subprocesses, system tools,
+voice capture and persistence in the main process. Python is not a trusted
+backend; if introduced, it is limited to sandboxed workers over narrow,
+validated channels.
+
+The continuation design calls for a shared typed, versioned event envelope
+with event and correlation IDs. The current app has typed, channel-specific
+IPC and progress events, but not that application-wide event bus; this remains
+an architecture gap rather than an implied capability.
+
+## Request and action flow
+
+1. The user supplies text in a renderer screen or a validated voice transcript.
+   Voice origin is separate metadata and cannot carry a tier or approval.
+2. A main-process service applies request schema checks and routes the request
+   through the Brain or Gateway path. Retrieved files, memory and tool content
+   are untrusted data and pass through the applicable quarantine/validation
+   boundary.
+3. Brain proposals are resolved only against startup-registered tool
+   manifests. Parameters and results are schema-checked; policy derives the
+   tier from the manifest, not from model output.
+4. Tier 2 and Tier 3 actions use the approval coordinator. Approval requests
+   are expiring, single-use and bound to an action hash. Tier 3 requires a
+   human on-screen approval. The kill switch and cancellation paths are
+   enforced in the main process.
+5. Actions are dispatched to the owning tool/system adapter, then the
+   applicable outcome and audit information are persisted. Undo support is
+   action-specific and not universal.
+
+The router is deterministic-first. The model-routed held-out results and
+limitations are recorded in [`eval-results.md`](./eval-results.md); no route
+score is a safety guarantee.
+
+## Gateway and local AI
+
+The gateway contract is in `src/main/gateway/provider.ts`. Current adapters are
+`src/main/gateway/adapters/ollama.ts` and
+`src/main/gateway/adapters/gemini.ts`. The service/pipeline layer handles
+provider selection, key readiness, budget reservation, caching, rate limits,
+retries/fallback, cancellation and request metering. Ollama is the default.
+Gemini is optional cloud: keys are encrypted with Electron `safeStorage` in the
+main process and the renderer receives masked metadata only. Cloud prompts
+require the applicable user approval; see [`LOCAL_AI.md`](./LOCAL_AI.md).
+
+Local Ollama supplies `llama3.2` chat and `nomic-embed-text` memory embeddings.
+Embeddings and local memories are stored in SQLite. There is no model download
+manager or general provider catalog.
+
+## Tools and Code Agent
+
+Built-in tools use the internal registry in `src/main/policy/tool-manifest.ts`
+and runtime in `src/main/tools/tool-runtime.ts`. The registry rejects
+duplicates/invalid tiers and can be sealed after startup. This is not a
+third-party plugin sandbox and does not yet implement all metadata requested
+by continuation contract section 5.
+
+The Code Agent copies eligible source into a bounded task workspace and starts
+supported CLIs through a pinned native launcher. The launcher applies a
+capability-free AppContainer and Job Object limits on the tested Windows
+configuration. Output is bounded, sanitized, redacted before renderer delivery
+and rendered as text; it is not sent to the Brain planner. Phase 10e exact-diff
+approval, controlled copy-out and revert are not implemented.
+
+## Voice
+
+The main-process voice manager launches a hash-pinned capture helper from a
+verified private copy. The helper is intended to capture audio only when
+unmuted. Frames are bounded and strictly parsed; raw PCM is not persisted or
+sent to the renderer. The transcript trust boundary is implemented, but wake
+word, VAD, STT and TTS are not. See [`voice-capture.md`](./voice-capture.md).
+
+## Persistence and lifecycle
+
+`src/main/store/database.ts` owns the local SQLite schema and migrations for
+settings, conversations/messages, jobs, memories, gateway records, audit
+entries and Code Agent task metadata. Code Agent output is not persisted unless
+the user opts in; stored output is redacted. This is local app storage, not an
+encrypted database or a user-facing backup/restore feature.
+
+`src/main/index.ts` initializes the store and services, registers IPC, tray and
+hotkeys, and creates the window. Closing the window keeps the app resident in
+the tray. The single-instance lock routes a second launch to the existing
+window. Shutdown disposes native helpers before exit.
+
+## Current gaps
+
+- No application-wide versioned event envelope/global event bus.
+- No product-wide task ledger or centralized capability-management screen.
+- No user-facing backup/restore, full hardware-profile diagnostics or update
+  rollback.
+- No full conversation-history shell, orbital status visualization or global
+  command palette.
+- No general document ingestion/citations, speech recognition/synthesis,
+  meeting intelligence, external plugin isolation or synchronization.

@@ -50,3 +50,61 @@ This is a snapshot of the current implementation against [PRODUCT-SPEC.md](./PRO
 - **Partly built**: at least one meaningful, directly tested subset exists, while material requirements remain unfinished.
 - **Not started**: there is no implementation of the section's primary capability.
 - **Out of scope for v1.0**: intentionally deferred by the v1.0 scope; this does not mean impossible or permanently rejected.
+
+## Continuation specification: sections 4.1–4.18
+
+The full supplement is maintained in [`CONTINUATION-SPEC.md`](./CONTINUATION-SPEC.md).
+Statuses below apply to the complete requirement; evidence covers only the
+implemented subset.
+
+| Section | Feature | Status | Implementation and evidence |
+| --- | --- | --- | --- |
+| 4.1 | Task execution history, replay and recovery | Partly built | Code Agent state/cancellation and metadata-only task history exist in `src/main/tools/code-agent/task-service.ts` and `src/main/store/database.ts`; `tests/code-agent/task-service.test.ts`, `tests/code-agent/task-card.test.tsx`, `tests/store.test.ts`. No product-wide searchable history of plans, approvals, tool calls or artifacts; safe resumability/replay is not implemented. |
+| 4.2 | Model evaluation and intelligent routing | Partly built | Deterministic-first Brain routing and held-out routing evaluation: `src/main/brain/intent-router.ts`, `tests/routing-eval.test.ts`, `tests/routing-eval-instrumentation.test.ts`, `tests/brain.test.ts`; results in `docs/eval-results.md`. No general task-specific model comparison, human quality-rating loop, policy profiles or model-selection explanation UI. |
+| 4.3 | Permission and approval center | Partly built | Five-tier policy, action-hash-bound approvals and permission UI foundations: `src/main/policy/`, `src/renderer/src/components/ApprovalCard.tsx`; `tests/policy.test.ts`, `tests/action-hash.test.ts`, `tests/code-agent/approval-card.test.tsx`, `tests/trusted-sender.test.ts`. Per-agent/project/session scopes, all requested device/network scopes, expiring grants and a unified management center are incomplete. |
+| 4.4 | Diagnostics and recovery | Partly built | Read-only control diagnostics in `src/main/system/windows-system-adapter.ts`, `src/shared/system.ts`, and Settings; `tests/system.test.ts`. Current checks cover audio, brightness, clipboard-history and app-control availability, not full subsystem health monitoring, safe recovery or redacted diagnostic bundles. |
+| 4.5 | Decision journal and provenance | Not started | `docs/DECISIONS.md` is engineering-decision documentation, not a user-facing runtime journal with alternatives, evidence links, provenance classes, editing or supersession. No runtime module/test. |
+| 4.6 | Update and release manager | Not started | No implemented trusted-source check, release display, integrity verification, pre-update backup, staged update or rollback workflow/test. `electron-updater` is a dependency, not evidence of the feature. |
+| 4.7 | Multimodal intelligence | Partly built | Permissioned screenshot and file operations exist in `src/main/system/` and `src/main/tools/`; `tests/system.test.ts`, `tests/tools.test.ts`. No general image/audio/video/PDF/office ingestion or source-linked extraction pipeline. |
+| 4.8 | Proactive intelligence | Partly built | User-created reminders and local scheduling exist in `src/main/tools/reminder-service.ts` and `src/main/jobs/`; `tests/tools.test.ts`, `tests/store.test.ts`. No opt-in project-signal monitoring, visible sources/schedules, quiet hours or per-source pause controls. |
+| 4.9 | Personal knowledge model / digital twin | Partly built | Local memory and embeddings in `src/main/brain/memory-service.ts` and `src/main/store/database.ts`; `tests/brain.test.ts`, `tests/store.test.ts`, `tests/memory-voice.test.tsx`. No connected entity model of goals, skills, projects and decisions. |
+| 4.10 | Development sandbox | Partly built | Workspace preparation and restricted launcher in `src/main/tools/code-agent/` and `src/native/launcher/`; `tests/code-agent/workspace-manager.test.ts`, `tests/code-agent/process-runner.test.ts`, `tests/code-agent/path-policy.test.ts`. No Git worktree/branch workflow, full command/test report or reviewed apply-to-working-tree flow. |
+| 4.11 | AI output verification | Partly built | Brain tool plans/parameters are validated and Code Agent output is bounded/sanitized; `tests/brain-injection.test.ts`, `tests/brain.test.ts`, `tests/code-agent/output-safety.test.ts`. No integrated verification report across tests, research citations and independent calculations. |
+| 4.12 | Universal command center and workspace awareness | Partly built | Brain request UI and Code Agent workspace selection exist in `src/renderer/src/components/Brain.tsx` and `CodeAgent.tsx`; `tests/brain.test.ts`, `tests/code-agent/workspace-manager.test.ts`. No configurable global command/search shortcut or active-app/selected-text context capture and preview. |
+| 4.13 | Agent simulation and evaluation lab | Partly built | Routing evaluator and dev fake CLI: `tests/routing-eval.test.ts`, `tests/routing-eval-instrumentation.test.ts`, `tests/code-agent/dev-fake-cli.test.ts`, `tests/code-agent/fake-cli.test.ts`. No mock-tool/sample-repository evaluation lab or versioned multi-metric agent suite. |
+| 4.14 | Memory lifecycle and consolidation | Partly built | Local memory can be searched, promoted and deleted with voice provenance: `src/main/brain/memory-service.ts`, `src/main/store/database.ts`; `tests/brain.test.ts`, `tests/store.test.ts`, `tests/memory-voice.test.tsx`. Reviewable deduplication/consolidation, edit/export/disable/retention and all requested scopes are incomplete. |
+| 4.15 | Resource and cost manager | Partly built | Gateway budgets/metering and process observations exist in `src/main/gateway/`, `src/main/tools/`, `src/main/system/`; `tests/gateway.test.ts`, `tests/system.test.ts`. No full CPU/RAM/GPU/disk profile, model download estimates or capacity-based workload controls. |
+| 4.16 | Visual automation builder | Not started | No workflow graph/editor, dry-run, bounded-loop validator or execution-history UI/tests. Reminder scheduling is not a workflow builder. |
+| 4.17 | Meeting intelligence | Not started | Restricted audio capture exists, but no transcription, meeting summary, action item or reviewed follow-up workflow; `tests/voice/voice-capture.test.ts` and `tests/voice/audio-protocol.test.ts` cover only the helper boundary. |
+| 4.18 | Education, career, creator and business workspaces | Not started | No dedicated workspace modules or tests for the listed domains. |
+
+## Capability registry contract: section 5
+
+| Contract element | Status | Evidence and gap |
+| --- | --- | --- |
+| Stable capability/action identity and semantic version | Partly built | `ToolManifest` / `ToolActionManifest` in `src/main/policy/tool-manifest.ts` provide IDs, names and descriptions; no capability version field exists. |
+| Input and output schemas | Partly built | Actions use Zod input schemas and optional output schemas; `tests/policy.test.ts`, `tests/tools.test.ts`. Not every action declares an output schema. |
+| Permissions and risk level | Partly built | Actions declare a five-tier policy level and optional permission/local-only flags. The manifest does not declare all filesystem/network/process/device scopes or the contract's low/medium/high/critical risk field. |
+| Category and tags | Not started | No category/tag metadata contract is present in `ToolActionManifest`. |
+| Execution mode | Not started | The registry does not declare in-process, worker, subprocess or remote execution mode. |
+| Availability | Not started | No installed/enabled/healthy/authenticated/supported fields or availability tests exist. |
+| Timeout and cancellation | Partly built | Jobs and Code Agent execution have cancellation/limits outside the manifest; these are not declared as capability contract fields. See `src/main/jobs/job-queue.ts`, `src/main/tools/code-agent/process-runner.ts`, `tests/code-agent/process-runner.test.ts`. |
+| Audit policy and redaction | Partly built | Optional `audit` and `persist` flags exist, with central audit behavior elsewhere; no per-capability audit/redaction policy object exists. |
+| Registration lifecycle | Partly built | Duplicate IDs and invalid tiers are rejected; registration can be sealed after startup. Evidence: `tests/policy.test.ts`. Dynamic discovery and plugin isolation are absent. |
+
+## Continuation milestones A–L
+
+| Milestone | Scope | Status | Implementation and test evidence |
+| --- | --- | --- | --- |
+| A. Repository audit | Inspect stack, Git state, docs, tests, current phase and gaps. | Built | Repository findings are recorded in this map, `docs/IMPLEMENTATION_STATUS.md`, `docs/CONFLICTS.md` and `docs/ARCHITECTURE.md`; supporting tests are cited per capability below/above. Audit itself is documentation, not a runtime test. |
+| B. Foundation hardening | Secure IPC/API, config, logging, migrations, health and errors. | Partly built | Main/preload validation and SQLite migrations: `src/main/`, `src/preload/index.ts`, `src/main/store/database.ts`; `tests/trusted-sender.test.ts`, `tests/store.test.ts`. Full subsystem health checks are absent. |
+| C. Conversation/provider | Persistent chat, streaming, provider contract and failures. | Partly built | Gateway adapters/pipeline and streaming screen: `src/main/gateway/`, `src/renderer/src/components/Gateway.tsx`; `tests/gateway-adapters.test.ts`, `tests/gateway.test.ts`, `tests/gateway-default.test.tsx`. Persistent conversation-history UI is incomplete. |
+| D. Task/event system | Ledger, queue, correlation IDs, cancellation and history. | Partly built | Persistent queue and Code Agent task lifecycle: `src/main/jobs/`, `src/main/tools/code-agent/task-service.ts`; `tests/code-agent/task-service.test.ts`, `tests/code-agent/process-runner.test.ts`, `tests/store.test.ts`. No typed/versioned application-wide event contract or unified ledger. |
+| E. Permissions/registry | Manifests, policy, approvals and audit. | Partly built | `src/main/policy/` and approval UI; `tests/policy.test.ts`, `tests/action-hash.test.ts`, `tests/code-agent/approval-card.test.tsx`. Registry and permission scopes are narrower than the spec. |
+| F. Local AI/retrieval | Local runtime, document ingestion, embeddings and citations. | Partly built | Ollama chat and memory embeddings: `src/main/gateway/adapters/ollama.ts`, `src/main/brain/memory-service.ts`; `tests/gateway-adapters.test.ts`, `tests/brain.test.ts`. Document ingestion with citations is absent. |
+| G. Agent orchestration | Planner, specialists, collaboration, budgets and verification. | Partly built | Bounded Brain planner/executor: `src/main/brain/`; `tests/brain.test.ts`, `tests/brain-injection.test.ts`. Specialist-agent collaboration and full verification are absent. |
+| H. Developer sandbox | Worktree, restricted commands, diffs and test review. | Partly built | Isolated copied workspaces and AppContainer launcher: `src/main/tools/code-agent/`, `src/native/launcher/`; `tests/code-agent/workspace-manager.test.ts`, `tests/code-agent/process-runner.test.ts`. Git worktree/diff application workflow is incomplete. |
+| I. Voice/multimodal | Push-to-talk, STT/TTS and supported file inputs. | Partly built | Capture/transcript boundary and screenshot/file tools; `tests/voice/`, `tests/system.test.ts`, `tests/tools.test.ts`. No STT/TTS or general multimodal ingestion. |
+| J. Desktop automation | Permissioned file, app, system, browser and workflow tools. | Partly built | Selected Windows tools: `src/main/system/`, `src/main/tools/`; `tests/system.test.ts`, `tests/tools.test.ts`. Browser and visual workflow automation are absent. |
+| K. Recovery/observability | Diagnostics, resources, backups, restore and updater. | Partly built | Timeline, gateway metering and limited control diagnostics; `tests/system.test.ts`, `tests/gateway.test.ts`, `tests/store.test.ts`. No user-facing backup/restore or updater recovery. |
+| L. Ecosystem | MCP, plugin SDK/marketplace and optional sync. | Not started | No external plugin/MCP ecosystem or sync. `src/main/policy/tool-manifest.ts` is an internal registry only; `tests/policy.test.ts` does not verify a plugin ecosystem. |
