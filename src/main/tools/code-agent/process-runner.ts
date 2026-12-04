@@ -1,15 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { constants as fsConstants, createReadStream } from 'node:fs'
-import {
-  chmod,
-  copyFile,
-  lstat,
-  mkdir,
-  mkdtemp,
-  readdir,
-  realpath,
-  rm
-} from 'node:fs/promises'
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, realpath, rm } from 'node:fs/promises'
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { CodeCliInvocation, DetectedCodeCli } from './cli-adapter'
@@ -596,10 +587,11 @@ export class CodeAgentProcessRunner {
         const failure = events.find(
           (event) => isRecord(event) && event['type'] === 'result' && event['outcome'] === 'error'
         )
-        const message = isRecord(failure) && typeof failure['message'] === 'string'
-          ? failure['message']
-          : null
-        throw new Error(message ? `Launcher orphan sweep failed: ${message}` : 'Launcher orphan sweep failed.')
+        const message =
+          isRecord(failure) && typeof failure['message'] === 'string' ? failure['message'] : null
+        throw new Error(
+          message ? `Launcher orphan sweep failed: ${message}` : 'Launcher orphan sweep failed.'
+        )
       }
       return events
     } finally {

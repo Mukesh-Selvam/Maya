@@ -49,9 +49,7 @@ describe('ORBIT product identity', () => {
         const end = contents.indexOf(historyEnd)
         expect(start).toBeGreaterThanOrEqual(0)
         expect(end).toBeGreaterThan(start)
-        contents =
-          contents.slice(0, start) +
-          contents.slice(end + historyEnd.length)
+        contents = contents.slice(0, start) + contents.slice(end + historyEnd.length)
       }
       expect(contents.toLowerCase(), normalizedPath).not.toContain(formerName)
     }

@@ -117,7 +117,9 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
     process.env['ORBIT_TEST_ONLY_SECRET'] = 'must-not-reach-child'
     try {
       const task = await createTask()
-      const secret = await task.runner.run(makeRequest(task, ['read-env', 'ORBIT_TEST_ONLY_SECRET']))
+      const secret = await task.runner.run(
+        makeRequest(task, ['read-env', 'ORBIT_TEST_ONLY_SECRET'])
+      )
       expect(secret.stdout.toString()).toBe('env-absent')
 
       const flood = await task.runner.run(
@@ -416,9 +418,7 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
       })
     )
 
-    await expect(
-      task.runner.sweepLegacyOrphans(task.managedRoot, task.stateRoot)
-    ).resolves.toBe(1)
+    await expect(task.runner.sweepLegacyOrphans(task.managedRoot, task.stateRoot)).resolves.toBe(1)
     expect(existsSync(markerPath)).toBe(false)
     expect(readDirectorySddl(workspace)).toBe(workspaceAclBefore)
     expect(hasSidAce(workspace, containerSid)).toBe(false)
