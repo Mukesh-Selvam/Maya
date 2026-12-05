@@ -2,9 +2,30 @@ import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import type { ConversationSummary } from '../../../shared/conversation'
 import type { PolicyState } from '../../../shared/policy'
+import {
+  ORBITAL_DISMISS_ERROR_FAILED_TEXT,
+  ORBITAL_DISMISS_ERROR_TEXT,
+  ORBITAL_STATUS_UNAVAILABLE_TEXT,
+  formatOrbitalStatusText,
+  formatOrbitalMicrophoneLabel,
+  formatOrbitalProviderAvailability,
+  formatOrbitalProviderLabel,
+  OrbitalStatusReceiver,
+  ORBITAL_STATUS_HEARTBEAT_TIMEOUT_MS,
+  type OrbitalStatusSnapshot
+} from '../../../shared/orbital-status'
+import { OrbitalHome, OrbitalMark } from './OrbitalView'
 
 export type AppScreen =
-  'chat' | 'gateway' | 'brain' | 'memory' | 'tools' | 'code-agent' | 'timeline' | 'settings'
+  | 'home'
+  | 'chat'
+  | 'gateway'
+  | 'brain'
+  | 'memory'
+  | 'tools'
+  | 'code-agent'
+  | 'timeline'
+  | 'settings'
 
 interface AppShellProps {
   activeScreen: AppScreen
@@ -17,6 +38,7 @@ interface AppShellProps {
 }
 
 const availableScreens: Array<{ id: AppScreen; label: string }> = [
+  { id: 'home', label: 'Home' },
   { id: 'chat', label: 'Chat' },
   { id: 'gateway', label: 'Gateway' },
   { id: 'brain', label: 'Brain' },
@@ -27,7 +49,7 @@ const availableScreens: Array<{ id: AppScreen; label: string }> = [
   { id: 'settings', label: 'Settings' }
 ]
 
-const comingSoonScreens = ['Home', 'Research', 'Scheduler', 'API Studio']
+const comingSoonScreens = ['Research', 'Scheduler', 'API Studio']
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'The request could not be completed.'
@@ -52,6 +74,11 @@ function AppShell({
   const [policyState, setPolicyState] = useState<PolicyState | null>(null)
   const [policyError, setPolicyError] = useState('')
   const [isUpdatingPolicy, setIsUpdatingPolicy] = useState(false)
+  const [orbitalStatus, setOrbitalStatus] = useState<OrbitalStatusSnapshot | null>(null)
+  const [orbitalStatusAvailable, setOrbitalStatusAvailable] = useState(false)
+  const [orbitalActionError, setOrbitalActionError] = useState('')
+  const orbitalStatusAvailableRef = useRef(false)
+  const orbitalStaleTimerRef = useRef<number | null>(null)
   const activeConversationIdRef = useRef(activeConversationId)
   const onConversationSelectRef = useRef(onConversationSelect)
   const createdDuringInitialLoadRef = useRef(new Map<string, ConversationSummary>())
@@ -78,6 +105,47 @@ function AppShell({
       })
     return () => {
       isMounted = false
+      unsubscribe()
+    }
+  }, [])
+
+  useEffect(() => {
+    let isMounted = true
+    const receiver = new OrbitalStatusReceiver(ORBITAL_STATUS_HEARTBEAT_TIMEOUT_MS)
+    const setAvailability = (available: boolean): void => {
+      if (orbitalStatusAvailableRef.current === available) return
+      orbitalStatusAvailableRef.current = available
+      setOrbitalStatusAvailable(available)
+    }
+    const applySnapshot = (snapshot: OrbitalStatusSnapshot): void => {
+      const accepted = receiver.receive(snapshot)
+      if (!accepted || !isMounted) return
+      if (accepted.changed) setOrbitalStatus(accepted.snapshot)
+      setAvailability(true)
+      const receivedSequence = accepted.snapshot.sequence
+      if (orbitalStaleTimerRef.current !== null) {
+        window.clearTimeout(orbitalStaleTimerRef.current)
+      }
+      orbitalStaleTimerRef.current = window.setTimeout(() => {
+        if (isMounted && receiver.snapshot?.sequence === receivedSequence) {
+          setAvailability(false)
+        }
+      }, ORBITAL_STATUS_HEARTBEAT_TIMEOUT_MS)
+    }
+    const unsubscribe = window.orbit.orbital.onStatusChanged(applySnapshot)
+    window.orbit.orbital
+      .getStatus()
+      .then(applySnapshot)
+      .catch(() => {
+        if (isMounted) setAvailability(receiver.isAvailable)
+      })
+
+    return () => {
+      isMounted = false
+      if (orbitalStaleTimerRef.current !== null) {
+        window.clearTimeout(orbitalStaleTimerRef.current)
+        orbitalStaleTimerRef.current = null
+      }
       unsubscribe()
     }
   }, [])
@@ -169,14 +237,23 @@ function AppShell({
   }
 
   const isKillSwitchEnabled = policyState?.killSwitchEnabled === true
+  const orbitalStateHasError =
+    orbitalStatus?.state === 'error' || orbitalStatus?.alsoActive.includes('error') === true
+
+  const dismissOrbitalError = async (): Promise<void> => {
+    setOrbitalActionError('')
+    try {
+      await window.orbit.orbital.dismissError()
+    } catch {
+      setOrbitalActionError(ORBITAL_DISMISS_ERROR_FAILED_TEXT)
+    }
+  }
 
   return (
     <div className={`orbit-app-shell${sidebarCollapsed ? ' is-collapsed' : ''}`}>
       <aside className="app-sidebar" aria-label="Application sidebar">
         <div className="sidebar-brand">
-          <span className="orbit-mark" aria-hidden="true">
-            <span />
-          </span>
+          <OrbitalMark snapshot={orbitalStatusAvailable ? orbitalStatus : null} />
           {!sidebarCollapsed && <span className="sidebar-wordmark">ORBIT</span>}
           <button
             type="button"
@@ -329,7 +406,55 @@ function AppShell({
             {policyError && <span className="kill-switch-error">{policyError}</span>}
           </div>
         </header>
-        <div className="app-screen-content">{children}</div>
+        <section className="orbital-status-strip" aria-label="System status">
+          <div className="orbital-status-summary" role="status" aria-live="polite">
+            {orbitalStatusAvailable && orbitalStatus
+              ? formatOrbitalStatusText(orbitalStatus)
+              : ORBITAL_STATUS_UNAVAILABLE_TEXT}
+          </div>
+          <div
+            className={`orbital-microphone-indicator${orbitalStatus?.microphoneMuted ? ' is-muted' : ''}`}
+            aria-label={`Microphone: ${orbitalStatus ? formatOrbitalMicrophoneLabel(orbitalStatus.microphoneStatus) : ORBITAL_STATUS_UNAVAILABLE_TEXT}`}
+          >
+            Microphone:{' '}
+            {orbitalStatus
+              ? formatOrbitalMicrophoneLabel(orbitalStatus.microphoneStatus)
+              : ORBITAL_STATUS_UNAVAILABLE_TEXT}
+          </div>
+          {orbitalStatus && (
+            <details className="orbital-provider-details">
+              <summary>Provider status</summary>
+              <ul>
+                {orbitalStatus.providers.map((provider) => (
+                  <li key={provider.provider}>
+                    <span>{formatOrbitalProviderLabel(provider.provider)}</span>
+                    <span>{formatOrbitalProviderAvailability(provider)}</span>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+          {orbitalStatusAvailable && orbitalStateHasError && (
+            <button
+              type="button"
+              className="orbital-dismiss-error"
+              onClick={() => void dismissOrbitalError()}
+            >
+              {ORBITAL_DISMISS_ERROR_TEXT}
+            </button>
+          )}
+          {orbitalActionError && <span className="orbital-action-error">{orbitalActionError}</span>}
+        </section>
+        <div className="app-screen-content">
+          {activeScreen === 'home' ? (
+            <OrbitalHome
+              snapshot={orbitalStatusAvailable ? orbitalStatus : null}
+              onScreenChange={onScreenChange}
+            />
+          ) : (
+            children
+          )}
+        </div>
       </div>
     </div>
   )
