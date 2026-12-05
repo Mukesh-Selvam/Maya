@@ -1,9 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { BrainMemoryEntrySchema, type BrainMemoryEntry } from '../../shared/brain'
-import { OLLAMA_EMBEDDING_MODEL } from '../gateway/adapters/ollama'
 import type { LocalStore, StoredBrainMemory } from '../store/database'
 
-const MAX_VECTOR_DIMENSION = 8192
 const MAX_MEMORY_CONTENT_LENGTH = 20_000
 
 export class BrainMemoryService {
@@ -11,14 +9,9 @@ export class BrainMemoryService {
 
   constructor(
     private readonly store: LocalStore,
-    private readonly embed: (text: string) => Promise<number[]>,
     private readonly createId: () => string = randomUUID,
-    private readonly now: () => Date = () => new Date(),
-    private readonly embeddingModelId = OLLAMA_EMBEDDING_MODEL
+    private readonly now: () => Date = () => new Date()
   ) {
-    if (!embeddingModelId.trim() || embeddingModelId.length > 128) {
-      throw new Error('Embedding model ID must be between 1 and 128 characters.')
-    }
     this.sessionId = this.createId()
   }
 
@@ -33,18 +26,14 @@ export class BrainMemoryService {
       throw new Error('Memory content must be between 1 and 20,000 characters.')
     }
 
-    const embedding = this.validateVector(await this.embed(trimmed))
-    const vectorBytes = Buffer.allocUnsafe(embedding.length * Float32Array.BYTES_PER_ELEMENT)
-    embedding.forEach((value, index) => vectorBytes.writeFloatLE(value, index * 4))
-
     const record: StoredBrainMemory = {
       id: this.createId(),
       kind,
       source,
       content: trimmed,
-      embedding: vectorBytes,
-      embeddingDimension: embedding.length,
-      embeddingModel: this.embeddingModelId,
+      embedding: null,
+      embeddingDimension: null,
+      embeddingModel: null,
       sourceTaskId,
       sessionId: kind === 'short-term' ? this.sessionId : null,
       createdAt: this.now().toISOString()
@@ -59,16 +48,8 @@ export class BrainMemoryService {
     }
     const memories = this.store
       .listBrainMemories(500)
-      .filter((memory) => memory.embeddingModel === this.embeddingModelId)
       .filter((memory) => memory.kind !== 'short-term' || memory.sessionId === this.sessionId)
-    if (memories.length === 0) return []
-    const queryVector = this.validateVector(await this.embed(query))
-    return memories
-      .map((memory) => ({ memory, score: this.cosineSimilarity(queryVector, memory) }))
-      .filter(({ score }) => score >= 0.2)
-      .sort((left, right) => right.score - left.score)
-      .slice(0, limit)
-      .map(({ memory }) => this.toEntry(memory))
+    return this.searchByKeywords(query, memories, limit)
   }
 
   list(): BrainMemoryEntry[] {
@@ -112,39 +93,29 @@ export class BrainMemoryService {
     await this.add('short-term', `Orbit: ${response}`, input.taskId, source)
   }
 
-  private validateVector(vector: number[]): number[] {
-    if (
-      !Array.isArray(vector) ||
-      vector.length < 1 ||
-      vector.length > MAX_VECTOR_DIMENSION ||
-      vector.some((value) => !Number.isFinite(value) || !Number.isFinite(Math.fround(value)))
-    ) {
-      throw new Error('The embedding provider returned an invalid vector.')
-    }
-    return vector
-  }
-
-  private cosineSimilarity(query: number[], memory: StoredBrainMemory): number {
-    if (
-      memory.embeddingDimension !== query.length ||
-      memory.embedding.length !== memory.embeddingDimension * Float32Array.BYTES_PER_ELEMENT
-    ) {
-      return 0
-    }
-
-    let dot = 0
-    let queryMagnitude = 0
-    let memoryMagnitude = 0
-    for (let index = 0; index < query.length; index += 1) {
-      const storedValue = memory.embedding.readFloatLE(index * 4)
-      const queryValue = query[index]
-      if (queryValue === undefined || !Number.isFinite(storedValue)) return 0
-      dot += queryValue * storedValue
-      queryMagnitude += queryValue * queryValue
-      memoryMagnitude += storedValue * storedValue
-    }
-    const denominator = Math.sqrt(queryMagnitude * memoryMagnitude)
-    return denominator === 0 ? 0 : dot / denominator
+  private searchByKeywords(
+    query: string,
+    memories: StoredBrainMemory[],
+    limit: number
+  ): BrainMemoryEntry[] {
+    const terms = new Set(query.toLocaleLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
+    if (terms.size === 0) return []
+    return memories
+      .map((memory) => {
+        const contentTerms = new Set(
+          memory.content.toLocaleLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []
+        )
+        const matches = [...terms].filter((term) => contentTerms.has(term)).length
+        return { memory, matches }
+      })
+      .filter(({ matches }) => matches > 0)
+      .sort(
+        (left, right) =>
+          right.matches - left.matches ||
+          right.memory.createdAt.localeCompare(left.memory.createdAt)
+      )
+      .slice(0, limit)
+      .map(({ memory }) => this.toEntry(memory))
   }
 
   private toEntry(memory: StoredBrainMemory): BrainMemoryEntry {

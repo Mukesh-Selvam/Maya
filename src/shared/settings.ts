@@ -7,6 +7,7 @@ import type { BrainApi } from './brain'
 import type { CodeAgentApi } from './code-agent'
 import type { VoiceApi } from './voice'
 import type { ChatApi, ConversationApi } from './conversation'
+import type { OrbitalStatusApi } from './orbital-status'
 
 export const HOTKEY_ACCELERATORS = [
   'Alt+M',
@@ -23,7 +24,7 @@ export const HOTKEY_ACCELERATORS = [
 ] as const
 
 const HotkeyAcceleratorSchema = z.enum(HOTKEY_ACCELERATORS)
-export const SettingsSchema = z
+const SettingsBaseSchema = z
   .object({
     startWithWindows: z.boolean(),
     killSwitchHotkey: HotkeyAcceleratorSchema.default('Alt+M'),
@@ -31,6 +32,9 @@ export const SettingsSchema = z
     microphoneDeviceId: z.string().trim().min(1).max(2_048).nullable().default(null),
     rememberVoiceChatInMemory: z.boolean().default(false)
   })
+  .strict()
+
+export const SettingsSchema = SettingsBaseSchema
   .superRefine((settings, context) => {
     if (settings.killSwitchHotkey === settings.muteHotkey) {
       context.addIssue({
@@ -40,9 +44,30 @@ export const SettingsSchema = z
       })
     }
   })
-  .strict()
 
 export type Settings = z.infer<typeof SettingsSchema>
+
+export const PortableSettingsSchema = SettingsBaseSchema.omit({ microphoneDeviceId: true })
+  .strict()
+  .superRefine((settings, context) => {
+    if (settings.killSwitchHotkey === settings.muteHotkey) {
+      context.addIssue({
+        code: 'custom',
+        path: ['muteHotkey'],
+        message: 'Mute and kill-switch hotkeys must be different.'
+      })
+    }
+  })
+export type PortableSettings = z.infer<typeof PortableSettingsSchema>
+
+export const SettingsExportSchema = z
+  .object({
+    format: z.literal('orbit-settings'),
+    version: z.literal(1),
+    settings: PortableSettingsSchema
+  })
+  .strict()
+export type SettingsExport = z.infer<typeof SettingsExportSchema>
 
 export const AuditVerificationSchema = z
   .object({
@@ -58,6 +83,8 @@ export interface OrbitApi {
   settings: {
     get(): Promise<Settings>
     save(settings: Settings): Promise<Settings>
+    exportPortable(): Promise<boolean>
+    importPortable(): Promise<Settings | null>
   }
   audit: {
     verify(): Promise<AuditVerification>
@@ -71,4 +98,5 @@ export interface OrbitApi {
   brain: BrainApi
   codeAgent: CodeAgentApi
   voice: VoiceApi
+  orbital: OrbitalStatusApi
 }

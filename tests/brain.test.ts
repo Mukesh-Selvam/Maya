@@ -2,13 +2,14 @@ import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import Database from 'better-sqlite3'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import { BrainService } from '../src/main/brain/brain-service'
 import { ContentQuarantine } from '../src/main/brain/content-quarantine'
 import { IntentRouter } from '../src/main/brain/intent-router'
 import { BrainMemoryService } from '../src/main/brain/memory-service'
-import { OllamaAdapter } from '../src/main/gateway/adapters/ollama'
+import type { StructuredTextModel } from '../src/main/brain/structured-model'
 import { GatewayChatRequestSchema } from '../src/shared/gateway'
 import { BrainRouteInputSchema } from '../src/shared/brain'
 import type { GatewayStreamEvent } from '../src/shared/gateway'
@@ -37,14 +38,17 @@ describe('Orbit Brain and local memory', () => {
     rmSync(directory, { recursive: true, force: true })
   })
 
-  it('stores local embeddings, retrieves by cosine similarity, promotes and deletes memories', async () => {
-    const memory = new BrainMemoryService(store, async (text) =>
-      text.toLowerCase().includes('notepad') ? [1, 0] : [0, 1]
-    )
+  it('stores keyword-searchable memories with nullable semantic embeddings', async () => {
+    const memory = new BrainMemoryService(store)
     const note = await memory.add('episodic', 'Opened Notepad successfully.')
     await memory.add('long-term', 'The user prefers tea.')
 
     await expect(memory.search('Notepad')).resolves.toMatchObject([{ id: note.id }])
+    expect(store.getBrainMemory(note.id)).toMatchObject({
+      embedding: null,
+      embeddingDimension: null,
+      embeddingModel: null
+    })
     const promoted = await memory.saveLongTerm(note.id)
     expect(promoted.kind).toBe('long-term')
     memory.delete(note.id)
@@ -53,7 +57,7 @@ describe('Orbit Brain and local memory', () => {
   })
 
   it('persists memory across restarts and bounds short-term session context', async () => {
-    const firstMemory = new BrainMemoryService(store, async () => [0.25, 0.75])
+    const firstMemory = new BrainMemoryService(store)
     for (let index = 0; index < 22; index += 1) {
       await firstMemory.add('short-term', `Message ${index}`)
     }
@@ -62,55 +66,124 @@ describe('Orbit Brain and local memory', () => {
     store.close()
 
     store = new LocalStore(join(directory, 'orbit.sqlite'))
-    const restartedMemory = new BrainMemoryService(store, async () => [0.25, 0.75])
+    const restartedMemory = new BrainMemoryService(store)
     expect(restartedMemory.list()).toHaveLength(20)
     expect(restartedMemory.recentShortTerm()).toHaveLength(0)
     await expect(restartedMemory.search('Message')).resolves.toEqual([])
   })
 
-  it('does not search or mix vectors created by a different embedding model', async () => {
-    const modelA = new BrainMemoryService(
-      store,
-      async () => [1, 0],
-      undefined,
-      undefined,
-      'embedding-model-a'
-    )
-    const modelB = new BrainMemoryService(
-      store,
-      async () => [1, 0],
-      undefined,
-      undefined,
-      'embedding-model-b'
-    )
-    const memoryA = await modelA.add('episodic', 'Memory from model A')
-    const memoryB = await modelB.add('episodic', 'Memory from model B')
+  it('keeps historical vectors labelled by model and searches them only by keywords', async () => {
+    const firstVector = Buffer.alloc(8)
+    firstVector.writeFloatLE(1, 0)
+    const secondVector = Buffer.alloc(8)
+    secondVector.writeFloatLE(1, 0)
+    const base = {
+      kind: 'episodic' as const,
+      source: 'typed' as const,
+      embeddingDimension: 2,
+      sourceTaskId: null,
+      sessionId: null,
+      createdAt: new Date().toISOString()
+    }
+    store.addBrainMemory({
+      ...base,
+      id: randomUUID(),
+      content: 'legacy-alpha keyword',
+      embedding: firstVector,
+      embeddingModel: 'historic-model-a'
+    })
+    store.addBrainMemory({
+      ...base,
+      id: randomUUID(),
+      content: 'legacy-beta keyword',
+      embedding: secondVector,
+      embeddingModel: 'historic-model-b'
+    })
+    const memory = new BrainMemoryService(store)
 
-    await expect(modelA.search('same vector')).resolves.toMatchObject([{ id: memoryA.id }])
-    await expect(modelB.search('same vector')).resolves.toMatchObject([{ id: memoryB.id }])
+    await expect(memory.search('alpha')).resolves.toMatchObject([
+      { content: 'legacy-alpha keyword' }
+    ])
+    await expect(memory.search('beta')).resolves.toMatchObject([
+      { content: 'legacy-beta keyword' }
+    ])
+    expect(memory.list()).toHaveLength(2)
   })
 
-  it('rejects invalid embedding vectors instead of persisting unusable memories', async () => {
-    const memory = new BrainMemoryService(store, async () => [Number.NaN])
-    await expect(memory.add('episodic', 'Invalid vector')).rejects.toThrow(
-      'embedding provider returned an invalid vector'
-    )
-    expect(memory.list()).toHaveLength(0)
+  it('migrates historical vectors without changing their model or dimension', async () => {
+    store.close()
+    const databasePath = join(directory, 'orbit.sqlite')
+    const legacy = new Database(databasePath)
+    const historicalVector = Buffer.alloc(8)
+    historicalVector.writeFloatLE(0.25, 0)
+    historicalVector.writeFloatLE(0.75, 4)
+    legacy.exec(`
+      DROP TABLE brain_memories;
+      CREATE TABLE brain_memories (
+        id TEXT PRIMARY KEY NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('short-term', 'long-term', 'episodic')),
+        content TEXT NOT NULL,
+        embedding BLOB NOT NULL,
+        embedding_dimension INTEGER NOT NULL CHECK (embedding_dimension > 0),
+        source_task_id TEXT,
+        session_id TEXT,
+        created_at TEXT NOT NULL,
+        embedding_model TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'typed'
+      );
+      DELETE FROM schema_migrations WHERE version = 13;
+    `)
+    legacy
+      .prepare(
+        `INSERT INTO brain_memories
+         (id, kind, content, embedding, embedding_dimension, source_task_id, session_id,
+          created_at, embedding_model, source)
+         VALUES (?, 'episodic', ?, ?, 2, NULL, NULL, ?, ?, 'typed')`
+      )
+      .run('historic-memory', 'preserved historical vector', historicalVector, new Date().toISOString(), 'historical-embedder')
+    legacy.close()
+
+    store = new LocalStore(databasePath)
+
+    expect(store.getBrainMemory('historic-memory')).toMatchObject({
+      embedding: historicalVector,
+      embeddingDimension: 2,
+      embeddingModel: 'historical-embedder'
+    })
   })
 
   it('previews a manifest-validated three-step plan, executes it sequentially, and saves results', async () => {
-    const fixture = createBrainFixture(store, {
-      intent: 'plan',
-      title: 'Run three safe steps',
-      steps: [1, 2, 3].map((value) => ({
-        toolName: 'test__echo',
-        parameters: { value: `step-${value}` },
-        purpose: `Run step ${value}`
-      }))
-    })
+    const fixture = createBrainFixture(
+      store,
+      {
+        intent: 'plan',
+        title: 'Run three safe steps',
+        steps: [
+          {
+            toolName: 'system__set_volume',
+            parameters: { percent: 18 },
+            purpose: 'Set the requested volume.'
+          },
+          {
+            toolName: 'system__set_brightness',
+            parameters: { percent: 27 },
+            purpose: 'Set the requested brightness.'
+          },
+          {
+            toolName: 'system__set_dark_mode',
+            parameters: { enabled: true },
+            purpose: 'Enable the requested dark mode.'
+          }
+        ]
+      },
+      undefined,
+      undefined,
+      false,
+      0
+    )
     const route = await fixture.service.route({
       requestId: randomUUID(),
-      prompt: 'Run three steps'
+      prompt: 'Set volume to 18%, set brightness to 27%, and set dark mode.'
     })
     expect(route.intent).toBe('plan')
     if (route.intent !== 'plan') throw new Error('Expected a plan preview.')
@@ -119,7 +192,11 @@ describe('Orbit Brain and local memory', () => {
     const events: string[] = []
     await fixture.service.runPlan(route.plan.id, (event) => events.push(event.type))
 
-    expect(fixture.toolCalls).toEqual(['step-1', 'step-2', 'step-3'])
+    expect(fixture.toolCalls).toEqual([
+      'system__set_volume',
+      'system__set_brightness',
+      'system__set_dark_mode'
+    ])
     expect(events).toEqual([
       'step-started',
       'step-succeeded',
@@ -136,7 +213,7 @@ describe('Orbit Brain and local memory', () => {
     )
   })
 
-  it('streams local chat without automatic tool execution and stores short-term context', async () => {
+  it('streams free-provider chat without automatic tool execution and stores short-term context', async () => {
     const fixture = createBrainFixture(store, { intent: 'chat' })
     const input = {
       requestId: randomUUID(),
@@ -238,57 +315,43 @@ describe('Orbit Brain and local memory', () => {
     ).toBe(false)
 
     const route = await fixture.service.route(voiceInput)
-    expect(route.intent).toBe('tool')
-    if (route.intent !== 'tool') throw new Error('Expected the user-requested plan.')
-    expect(route.plan.steps).toMatchObject([
-      { toolName: 'system__set_volume', tier: 1, parameters: { percent: 50 } }
-    ])
-    fixture.service.cancelVoiceInteractions()
-    await expect(fixture.service.runPlan(route.plan.id, () => {})).rejects.toMatchObject({
-      reason: 'undo_missing'
+    expect(route).toEqual({
+      intent: 'clarification',
+      question: 'Online Brain actions must be started from the app and approved on screen.'
     })
+    expect(fixture.structuredCalls.count).toBe(0)
   })
 
-  it('aborts only active voice chat and never routes voice chat to a cloud adapter', async () => {
+  it('rejects voice chat before any cloud adapter call', async () => {
     const fixture = createBrainFixture(store, { intent: 'chat' })
-    let startChat: () => void = () => {}
-    const started = new Promise<void>((resolve) => {
-      startChat = resolve
-    })
+    const streamChat = vi.fn(async () => {})
     const service = new BrainService(
       fixture.router,
       fixture.memory,
       {
-        streamChat: async (
-          rawRequest: unknown,
-          _emit: (event: GatewayStreamEvent) => void,
-          options?: { allowTools?: boolean; signal?: AbortSignal }
-        ) => {
-          const request = GatewayChatRequestSchema.parse(rawRequest)
-          fixture.gatewayProviders.push(request.provider)
-          startChat()
-          await new Promise<void>((resolve) => {
-            options?.signal?.addEventListener('abort', () => resolve(), { once: true })
-          })
-          expect(request.provider).toBe('ollama')
-        }
+        getModels: async () => [
+          {
+            id: 'openai-compatible:configured-model',
+            provider: 'openai-compatible',
+            model: 'configured-model',
+            keyIds: [randomUUID()]
+          }
+        ],
+        streamChat
       },
       fixture.tools,
       new PersistentJobQueue(store),
       new ApprovalCoordinator()
     )
     const events: string[] = []
-    const chat = service.chat(
+    await service.chat(
       { requestId: randomUUID(), prompt: 'Say hello', source: 'voice' },
       (event) => events.push(event.type)
     )
-
-    await started
-    service.cancelVoiceInteractions()
-    await chat
-    expect(events).toEqual(['chat-cancelled'])
+    expect(events).toEqual(['chat-error'])
+    expect(streamChat).not.toHaveBeenCalled()
     expect(fixture.memory.list()).toEqual([])
-    expect(fixture.gatewayProviders).toEqual(['ollama'])
+    expect(fixture.gatewayProviders).toEqual([])
     expect(
       BrainRouteInputSchema.safeParse({
         requestId: randomUUID(),
@@ -300,7 +363,55 @@ describe('Orbit Brain and local memory', () => {
     ).toBe(false)
   })
 
-  it('voice stop leaves a running voice plan and pending approval untouched', async () => {
+  it('aborts an active typed cloud chat when Brain work is cancelled', async () => {
+    const fixture = createBrainFixture(store, { intent: 'chat' })
+    let markStarted: () => void = () => {}
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+    const service = new BrainService(
+      fixture.router,
+      fixture.memory,
+      {
+        getModels: async () => [
+          {
+            id: 'openai-compatible:configured-model',
+            provider: 'openai-compatible',
+            model: 'configured-model',
+            keyIds: [randomUUID()]
+          }
+        ],
+        streamChat: async (
+          rawRequest: unknown,
+          _emit: (event: GatewayStreamEvent) => void,
+          options?: { allowTools?: boolean; signal?: AbortSignal }
+        ) => {
+          const request = GatewayChatRequestSchema.parse(rawRequest)
+          expect(request.provider).toBe('openai-compatible')
+          markStarted()
+          await new Promise<void>((resolve) => {
+            options?.signal?.addEventListener('abort', () => resolve(), { once: true })
+          })
+        }
+      },
+      fixture.tools,
+      new PersistentJobQueue(store),
+      new ApprovalCoordinator()
+    )
+    const events: string[] = []
+    const chat = service.chat(
+      { requestId: randomUUID(), prompt: 'Stop this request', source: 'typed' },
+      (event) => events.push(event.type)
+    )
+
+    await started
+    service.cancelAllPlans()
+    await chat
+
+    expect(events).toEqual(['chat-cancelled'])
+  })
+
+  it('typed chat cancellation does not affect a running plan or pending approval', async () => {
     let releaseFirstStep: () => void = () => {}
     let markFirstStepStarted: () => void = () => {}
     const firstStepStarted = new Promise<void>((resolve) => {
@@ -315,22 +426,33 @@ describe('Orbit Brain and local memory', () => {
         intent: 'plan',
         title: 'Run task and request approval',
         steps: [
-          { toolName: 'test__echo', parameters: { value: 'running' }, purpose: 'Run a task' },
-          { toolName: 'test__echo', parameters: { value: 'next' }, purpose: 'Run next step' }
+          {
+            toolName: 'system__set_volume',
+            parameters: { percent: 31 },
+            purpose: 'Set the requested volume.'
+          },
+          {
+            toolName: 'system__set_brightness',
+            parameters: { percent: 42 },
+            purpose: 'Set the requested brightness.'
+          }
         ]
       },
       async (params) => {
         markFirstStepStarted()
         await firstStepGate
         return params
-      }
+      },
+      undefined,
+      false,
+      0
     )
     const route = await fixture.service.route({
       requestId: randomUUID(),
-      prompt: 'Run both steps',
-      source: 'voice'
+      prompt: 'Set volume to 31%, then set brightness to 42%.',
+      source: 'typed'
     })
-    if (route.intent !== 'plan') throw new Error('Expected the voice plan.')
+    if (route.intent !== 'plan') throw new Error('Expected the typed plan.')
 
     const events: string[] = []
     const run = fixture.service.runPlan(route.plan.id, (event) => events.push(event.type))
@@ -345,7 +467,7 @@ describe('Orbit Brain and local memory', () => {
     })
     expect(fixture.approvals.listPending()).toHaveLength(1)
     fixture.service.cancelVoiceInteractions()
-    expect(fixture.toolCalls).toEqual(['running'])
+    expect(fixture.toolCalls).toEqual(['system__set_volume'])
     expect(fixture.approvals.listPending()).toHaveLength(1)
     expect(events).not.toContain('run-cancelled')
 
@@ -357,7 +479,7 @@ describe('Orbit Brain and local memory', () => {
     expect(events).toContain('run-cancelled')
   })
 
-  it('kill switch cancels Brain work and invokes job and Code Agent cancellation paths', async () => {
+  it('kill switch cancels typed Brain work and invokes job and Code Agent cancellation paths', async () => {
     let releaseFirstStep: () => void = () => {}
     let markFirstStepStarted: () => void = () => {}
     const firstStepStarted = new Promise<void>((resolve) => {
@@ -372,22 +494,33 @@ describe('Orbit Brain and local memory', () => {
         intent: 'plan',
         title: 'Run task and request approval',
         steps: [
-          { toolName: 'test__echo', parameters: { value: 'running' }, purpose: 'Run a task' },
-          { toolName: 'test__echo', parameters: { value: 'next' }, purpose: 'Run next step' }
+          {
+            toolName: 'system__set_volume',
+            parameters: { percent: 31 },
+            purpose: 'Set the requested volume.'
+          },
+          {
+            toolName: 'system__set_brightness',
+            parameters: { percent: 42 },
+            purpose: 'Set the requested brightness.'
+          }
         ]
       },
       async (params) => {
         markFirstStepStarted()
         await firstStepGate
         return params
-      }
+      },
+      undefined,
+      false,
+      0
     )
     const route = await fixture.service.route({
       requestId: randomUUID(),
-      prompt: 'Run both steps',
-      source: 'voice'
+      prompt: 'Set volume to 31%, then set brightness to 42%.',
+      source: 'typed'
     })
-    if (route.intent !== 'plan') throw new Error('Expected the voice plan.')
+    if (route.intent !== 'plan') throw new Error('Expected the typed plan.')
     const events: string[] = []
     const run = fixture.service.runPlan(route.plan.id, (event) => events.push(event.type))
     await firstStepStarted
@@ -417,7 +550,7 @@ describe('Orbit Brain and local memory', () => {
     expect(codeAgentCancelled).toHaveBeenCalledOnce()
   })
 
-  it('does not remember voice chat by default and stores it with voice provenance when opted in', async () => {
+  it('never sends or remembers voice chat, even when voice memory is enabled', async () => {
     const defaultFixture = createBrainFixture(store, { intent: 'chat' })
     await defaultFixture.service.chat(
       { requestId: randomUUID(), prompt: 'Voice transcript', source: 'voice' },
@@ -430,8 +563,7 @@ describe('Orbit Brain and local memory', () => {
       { requestId: randomUUID(), prompt: 'Voice transcript', source: 'voice' },
       () => {}
     )
-    expect(optedInFixture.memory.list()).toHaveLength(2)
-    expect(optedInFixture.memory.list().map((entry) => entry.source)).toEqual(['voice', 'voice'])
+    expect(optedInFixture.memory.list()).toEqual([])
   })
 
   it('deterministically routes supported commands and clarifies incomplete requests', async () => {
@@ -627,21 +759,32 @@ describe('Orbit Brain and local memory', () => {
 
   it('rejects model parameters not permitted by the registered strict manifest schema', async () => {
     const fixture = createBrainFixture(store, {
-      intent: 'tool',
-      title: 'Echo a value',
-      steps: [{ toolName: 'test__echo', parameters: { value: 'ok', tier: 3 }, purpose: 'Echo' }]
+      intent: 'plan',
+      title: 'Set brightness and volume',
+      steps: [
+        {
+          toolName: 'system__set_volume',
+          parameters: { percent: 18 },
+          purpose: 'Set the requested volume.'
+        },
+        {
+          toolName: 'system__set_brightness',
+          parameters: { percent: 27, tier: 3 },
+          purpose: 'Set the requested brightness.'
+        }
+      ]
     })
     await expect(
       fixture.service.route({
         requestId: randomUUID(),
-        prompt: 'Echo a value'
+        prompt: 'Set volume to 18%, then set brightness to 27%.'
       })
     ).resolves.toMatchObject({
       intent: 'clarification',
       question: expect.stringContaining("couldn't make a safe plan")
     })
     expect(fixture.toolCalls).toEqual([])
-    expect(fixture.structuredCalls.count).toBe(3)
+    expect(fixture.structuredCalls.kinds).toEqual(['classifier', 'planner', 'planner'])
   })
 
   it('cancels the active job and prevents later plan steps from running', async () => {
@@ -654,22 +797,32 @@ describe('Orbit Brain and local memory', () => {
       {
         intent: 'plan',
         title: 'Stop after the first step',
-        steps: [1, 2].map((value) => ({
-          toolName: 'test__echo',
-          parameters: { value: `step-${value}` },
-          purpose: `Run step ${value}`
-        }))
+        steps: [
+          {
+            toolName: 'system__set_volume',
+            parameters: { percent: 31 },
+            purpose: 'Set the requested volume.'
+          },
+          {
+            toolName: 'system__set_brightness',
+            parameters: { percent: 42 },
+            purpose: 'Set the requested brightness.'
+          }
+        ]
       },
       async (params, signal) =>
         new Promise((_resolve, reject) => {
           started?.()
           signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
           void params
-        })
+        }),
+      undefined,
+      false,
+      0
     )
     const route = await fixture.service.route({
       requestId: randomUUID(),
-      prompt: 'Run then cancel'
+      prompt: 'Set volume to 31%, then set brightness to 42%.'
     })
     if (route.intent !== 'plan') throw new Error('Expected a plan preview.')
 
@@ -678,7 +831,7 @@ describe('Orbit Brain and local memory', () => {
     fixture.service.cancelPlan(route.plan.id)
     await execution
 
-    expect(fixture.toolCalls).toEqual(['step-1'])
+    expect(fixture.toolCalls).toEqual(['system__set_volume'])
     expect(fixture.memory.list()).toHaveLength(0)
   })
 })
@@ -688,7 +841,8 @@ function createBrainFixture(
   modelIntent: unknown,
   handler: ToolActionHandler['handler'] = async (params) => params,
   plannerIntent: unknown = modelIntent,
-  rememberVoiceChat = false
+  rememberVoiceChat = false,
+  systemActionTier: 0 | 1 = 1
 ): {
   service: BrainService
   router: IntentRouter
@@ -700,10 +854,10 @@ function createBrainFixture(
   gatewayProviders: string[]
   approvals: ApprovalCoordinator
   killSwitch: KillSwitch
-  structuredCalls: { count: number }
+  structuredCalls: { count: number; kinds: string[] }
 } {
   const toolCalls: string[] = []
-  const structuredCalls = { count: 0 }
+  const structuredCalls = { count: 0, kinds: [] as string[] }
   const registry = new ToolManifestRegistry()
   const queue = new PersistentJobQueue(store)
   const loader = new ToolPluginLoader(registry, queue)
@@ -736,40 +890,50 @@ function createBrainFixture(
       id: 'set-volume',
       name: 'Set system volume',
       description: 'Set the system volume from 0 to 100 percent.',
-      tier: 1,
-      permission: 'system.control',
+      tier: systemActionTier,
       inputSchema: z.object({ percent: z.number().int().min(0).max(100) }).strict(),
       outputSchema: z
         .object({ previousPercent: z.number().int(), percent: z.number().int() })
         .strict()
     },
-    handler: async (params) => params
+    handler: async (params, signal, context) => {
+      toolCalls.push('system__set_volume')
+      await handler(params, signal, context)
+      const { percent } = z.object({ percent: z.number().int() }).parse(params)
+      return { previousPercent: percent, percent }
+    }
   }
   const brightnessAction: ToolActionHandler = {
     manifest: {
       id: 'set-brightness',
       name: 'Set display brightness',
       description: 'Set display brightness.',
-      tier: 1,
-      permission: 'system.control',
+      tier: systemActionTier,
       inputSchema: z.object({ percent: z.number().int().min(0).max(100) }).strict(),
       outputSchema: z
         .object({ previousPercent: z.number().int(), percent: z.number().int() })
         .strict()
     },
-    handler: async (params) => params
+    handler: async (params, signal, context) => {
+      toolCalls.push('system__set_brightness')
+      await handler(params, signal, context)
+      const { percent } = z.object({ percent: z.number().int() }).parse(params)
+      return { previousPercent: percent, percent }
+    }
   }
   const darkModeAction: ToolActionHandler = {
     manifest: {
       id: 'set-dark-mode',
       name: 'Set Windows dark mode',
       description: 'Set Windows dark mode.',
-      tier: 1,
-      permission: 'system.configuration',
+      tier: systemActionTier,
       inputSchema: z.object({ enabled: z.boolean() }).strict(),
       outputSchema: z.object({ enabled: z.boolean() }).strict()
     },
-    handler: async (params) => params
+    handler: async (params, signal, context) => {
+      toolCalls.push('system__set_dark_mode')
+      return handler(params, signal, context)
+    }
   }
   loader.registerPlugin(
     {
@@ -844,16 +1008,20 @@ function createBrainFixture(
     })
   )
 
-  const memory = new BrainMemoryService(store, async (text) => [text.length + 1, 2])
-  const adapter = new OllamaAdapter(async (_input, init) => {
+  const memory = new BrainMemoryService(store)
+  const adapter: StructuredTextModel = {
+    structuredChat: async (_prompt, schema) => {
     structuredCalls.count += 1
-    const requestBody = JSON.parse(String(init?.body)) as {
-      model: string
-      format: { properties?: Record<string, unknown> }
-    }
-    expect(requestBody.model).toBe('llama3.2')
-    const isClassifier = Boolean(requestBody.format.properties?.['route'])
-    const isQuarantine = Boolean(requestBody.format.properties?.['summaries'])
+    const schemaProperties = schema['properties']
+    const properties =
+      typeof schemaProperties === 'object' && schemaProperties !== null
+        ? schemaProperties as Record<string, unknown>
+        : {}
+    const isClassifier = Boolean(properties['route'])
+    const isQuarantine = Boolean(properties['summaries'])
+    structuredCalls.kinds.push(
+      isClassifier ? 'classifier' : isQuarantine ? 'quarantine' : 'planner'
+    )
     const intent = modelIntent as {
       intent?: string
       title?: string
@@ -885,21 +1053,22 @@ function createBrainFixture(
             ]
           })
         : JSON.stringify({ title: plan.title, steps: plan.steps })
-    return new Response(
-      JSON.stringify({
-        message: { content },
-        done: true,
-        prompt_eval_count: 2,
-        eval_count: 3
-      }),
-      { headers: { 'content-type': 'application/json' } }
-    )
-  })
+    return content
+    }
+  }
   const router = new IntentRouter(adapter, loader, memory)
   const gatewayToolOptions: Array<boolean | undefined> = []
   const gatewayPrompts: string[] = []
   const gatewayProviders: string[] = []
   const gateway = {
+    getModels: async () => [
+      {
+        id: 'openai-compatible:configured-model',
+        provider: 'openai-compatible' as const,
+        model: 'configured-model',
+        keyIds: [randomUUID()]
+      }
+    ],
     streamChat: async (
       rawRequest: unknown,
       emit: (event: GatewayStreamEvent) => void,
@@ -909,7 +1078,7 @@ function createBrainFixture(
       const request = GatewayChatRequestSchema.parse(rawRequest)
       gatewayProviders.push(request.provider)
       gatewayPrompts.push(request.prompt)
-      emit({ requestId: request.requestId, type: 'delta', text: 'Local reply' })
+      emit({ requestId: request.requestId, type: 'delta', text: 'Free provider reply' })
       emit({ requestId: request.requestId, type: 'done' })
     }
   }

@@ -156,37 +156,37 @@ export class OpenAICompatibleAdapter implements GatewayProvider {
         'The provider endpoint uses a link-local, cloud metadata, or reserved address, which is blocked.'
       )
     }
-    if (family > 0 && !literalClass?.loopback && !literalClass?.private) {
+    if (family > 0) {
       throw new GatewayProviderError(
         'endpoint_ip_literal_remote',
         false,
-        'Remote provider endpoints must use a hostname because TLS certificates cannot be validated for IP literals.'
+        'Provider endpoints must use a public hostname because TLS certificates cannot be validated for IP literals.'
       )
     }
-    if (
-      url.protocol !== 'https:' &&
-      !(url.protocol === 'http:' && (literalClass?.loopback || localName))
-    ) {
+    if (localName) {
+      throw new GatewayProviderError(
+        'endpoint_address_blocked',
+        false,
+        'Loopback and private-network endpoints are disabled in cloud-only mode.'
+      )
+    }
+    if (url.protocol !== 'https:') {
       throw new GatewayProviderError(
         'endpoint_https_required',
         false,
-        'Remote provider endpoints must use HTTPS. HTTP is allowed only for loopback.'
+        'Online provider endpoints must use HTTPS.'
       )
     }
 
     let addresses: ResolvedAddress[]
-    if (family > 0) {
-      addresses = [{ address: host, family }]
-    } else {
-      try {
-        addresses = await this.resolveHost(host)
-      } catch {
-        throw new GatewayProviderError(
-          'endpoint_unresolved',
-          false,
-          'The provider host could not be resolved.'
-        )
-      }
+    try {
+      addresses = await this.resolveHost(host)
+    } catch {
+      throw new GatewayProviderError(
+        'endpoint_unresolved',
+        false,
+        'The provider host could not be resolved.'
+      )
     }
     if (addresses.length === 0 || addresses.length > 32) {
       throw new GatewayProviderError(
@@ -209,29 +209,11 @@ export class OpenAICompatibleAdapter implements GatewayProvider {
       )
     }
 
-    const isLoopbackEndpoint = family > 0 ? literalClass?.loopback === true : localName
-    if (isLoopbackEndpoint) {
-      if (addressClasses.some(({ loopback }) => !loopback)) {
-        throw new GatewayProviderError(
-          'endpoint_address_blocked',
-          false,
-          'A loopback provider name must resolve only to loopback addresses.'
-        )
-      }
-    } else if (family > 0 && literalClass?.private) {
-      const expectedConfirmation = canonicalAddress(host, family)
-      if (input.privateAddressConfirmation !== expectedConfirmation) {
-        throw new GatewayProviderError(
-          'private_address_confirmation_required',
-          false,
-          `Confirm the private provider address by entering ${expectedConfirmation}.`
-        )
-      }
-    } else if (addressClasses.some(({ loopback, private: isPrivate }) => loopback || isPrivate)) {
+    if (addressClasses.some(({ loopback, private: isPrivate }) => loopback || isPrivate)) {
       throw new GatewayProviderError(
         'endpoint_address_blocked',
         false,
-        'Remote provider names cannot resolve to loopback or private addresses.'
+        'Online provider hosts cannot resolve to loopback or private addresses.'
       )
     }
 
@@ -628,10 +610,6 @@ function checkSubnet(
   const blockList = new BlockList()
   blockList.addSubnet(subnet, prefix, type)
   return blockList.check(address, type)
-}
-
-function canonicalAddress(address: string, family: number): string {
-  return family === 6 ? address.toLowerCase() : address
 }
 
 function looksLikeSecret(value: string): boolean {

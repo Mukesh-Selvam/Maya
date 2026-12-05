@@ -160,11 +160,7 @@ describe('Gateway key vault and pipeline', () => {
       yield 'unexpected'
       throw new Error('Provider must not be called.')
     })
-    const ollama = createProvider('ollama', async function* () {
-      yield 'unexpected'
-      return { inputTokens: 0, outputTokens: 0 }
-    })
-    const pipeline = new GatewayPipeline(store, vault, { gemini, ollama })
+    const pipeline = new GatewayPipeline(store, vault, { gemini })
 
     await expect(
       pipeline.run(
@@ -191,10 +187,6 @@ describe('Gateway key vault and pipeline', () => {
     })
     const pipeline = new GatewayPipeline(store, vault, {
       gemini: createProvider('gemini', async function* () {
-        yield 'unused'
-        return { inputTokens: 0, outputTokens: 0 }
-      }),
-      ollama: createProvider('ollama', async function* () {
         yield 'unused'
         return { inputTokens: 0, outputTokens: 0 }
       }),
@@ -231,10 +223,6 @@ describe('Gateway key vault and pipeline', () => {
     })
     const pipeline = new GatewayPipeline(store, vault, {
       gemini: createProvider('gemini', async function* () {
-        yield 'unused'
-        return { inputTokens: 0, outputTokens: 0 }
-      }),
-      ollama: createProvider('ollama', async function* () {
         yield 'unused'
         return { inputTokens: 0, outputTokens: 0 }
       }),
@@ -281,10 +269,6 @@ describe('Gateway key vault and pipeline', () => {
     })
     const pipeline = new GatewayPipeline(store, vault, {
       gemini: createProvider('gemini', async function* () {
-        yield 'unused'
-        return { inputTokens: 0, outputTokens: 0 }
-      }),
-      ollama: createProvider('ollama', async function* () {
         yield 'unused'
         return { inputTokens: 0, outputTokens: 0 }
       }),
@@ -338,10 +322,6 @@ describe('Gateway key vault and pipeline', () => {
           yield 'unused'
           return { inputTokens: 0, outputTokens: 0 }
         }),
-        ollama: createProvider('ollama', async function* () {
-          yield 'unused'
-          return { inputTokens: 0, outputTokens: 0 }
-        }),
         openaiCompatible: compatible
       },
       () => {},
@@ -385,10 +365,6 @@ describe('Gateway key vault and pipeline', () => {
         yield 'unused'
         return { inputTokens: 0, outputTokens: 0 }
       }),
-      ollama: createProvider('ollama', async function* () {
-        yield 'unused'
-        return { inputTokens: 0, outputTokens: 0 }
-      }),
       openaiCompatible: compatible
     })
 
@@ -422,10 +398,6 @@ describe('Gateway key vault and pipeline', () => {
       yield 'success'
       return { inputTokens: 2, outputTokens: 1, source: 'estimate' }
     })
-    const ollama = createProvider('ollama', async function* () {
-      yield 'must not run'
-      return { inputTokens: 0, outputTokens: 0 }
-    })
     const pipeline = new GatewayPipeline(
       store,
       vault,
@@ -434,7 +406,6 @@ describe('Gateway key vault and pipeline', () => {
           yield 'unused'
           return { inputTokens: 0, outputTokens: 0 }
         }),
-        ollama,
         openaiCompatible: compatible
       },
       () => {},
@@ -453,7 +424,6 @@ describe('Gateway key vault and pipeline', () => {
       () => {}
     )
     expect(compatibleCalls).toBe(2)
-    expect(ollama.calls).toBe(0)
     expect(
       store.listGatewayRequests().filter((entry) => entry.provider === 'openai-compatible')
     ).toHaveLength(2)
@@ -473,10 +443,6 @@ describe('Gateway key vault and pipeline', () => {
     })
     const pipeline = new GatewayPipeline(store, vault, {
       gemini: createProvider('gemini', async function* () {
-        yield 'unused'
-        return { inputTokens: 0, outputTokens: 0 }
-      }),
-      ollama: createProvider('ollama', async function* () {
         yield 'unused'
         return { inputTokens: 0, outputTokens: 0 }
       }),
@@ -503,17 +469,17 @@ describe('Gateway key vault and pipeline', () => {
     expect(emitted).toBe('partial')
   })
 
-  it('retries the same cloud provider without automatically switching to local', async () => {
+  it('retries the same cloud provider without automatically switching to local or another route', async () => {
     const keyId = createReadyKey()
     const gemini = createProvider('gemini', async function* () {
       yield* [] as string[]
       throw new GatewayProviderError('provider_unavailable', true, 'Unavailable.')
     })
-    const ollama = createProvider('ollama', async function* () {
+    const compatible = createProvider('openai-compatible', async function* () {
       yield 'must not run'
       return { inputTokens: 5, outputTokens: 2 }
     })
-    const pipeline = new GatewayPipeline(store, vault, { gemini, ollama }, () => {}, {
+    const pipeline = new GatewayPipeline(store, vault, { gemini, openaiCompatible: compatible }, () => {}, {
       sleep: async () => {}
     })
     let emitted = ''
@@ -535,7 +501,7 @@ describe('Gateway key vault and pipeline', () => {
     ).rejects.toMatchObject({ code: 'provider_unavailable' })
 
     expect(gemini.calls).toBe(2)
-    expect(ollama.calls).toBe(0)
+    expect(compatible.calls).toBe(0)
     expect(emitted).toBe('')
     const records = store.listGatewayRequests()
     expect(records.map((request) => request.status)).toEqual(['failed', 'failed'])
@@ -543,25 +509,23 @@ describe('Gateway key vault and pipeline', () => {
   })
 
   it('serves a cached response without a second provider call', async () => {
-    const ollama = createProvider('ollama', async function* () {
+    const keyId = createReadyKey()
+    const gemini = createProvider('gemini', async function* () {
       yield 'cached'
       return { inputTokens: 2, outputTokens: 1 }
     })
-    const gemini = createProvider('gemini', async function* () {
-      yield 'unused'
-      return { inputTokens: 0, outputTokens: 0 }
-    })
-    const pipeline = new GatewayPipeline(store, vault, { gemini, ollama })
+    const pipeline = new GatewayPipeline(store, vault, { gemini })
     const firstRequest = {
       taskId: randomUUID(),
-      provider: 'ollama' as const,
+      provider: 'gemini' as const,
+      keyId,
       prompt: 'same question'
     }
 
     await pipeline.run({ ...firstRequest, requestId: randomUUID() }, () => {})
     await pipeline.run({ ...firstRequest, requestId: randomUUID() }, () => {})
 
-    expect(ollama.calls).toBe(1)
+    expect(gemini.calls).toBe(1)
     expect(
       store
         .listGatewayRequests()
@@ -571,11 +535,13 @@ describe('Gateway key vault and pipeline', () => {
   })
 
   it('executes a model tool call and sends its result back for a final answer', async () => {
+    configureCompatible()
+    const keyId = createReadyCompatibleKey()
     let toolHandlerCalls = 0
     let providerCalls = 0
-    const ollama: GatewayProvider = {
-      id: 'ollama',
-      model: 'test-ollama',
+    const compatible: GatewayProvider = {
+      id: 'openai-compatible',
+      model: 'configured-model',
       validate: async () => {},
       streamChat: async function* () {
         yield 'unused'
@@ -603,14 +569,16 @@ describe('Gateway key vault and pipeline', () => {
       yield 'unused'
       return { inputTokens: 0, outputTokens: 0 }
     })
-    const pipeline = new GatewayPipeline(store, vault, { gemini, ollama })
+    const pipeline = new GatewayPipeline(store, vault, { gemini, openaiCompatible: compatible })
     let response = ''
 
     await pipeline.run(
       {
         requestId: randomUUID(),
         taskId: randomUUID(),
-        provider: 'ollama',
+        provider: 'openai-compatible',
+        keyId,
+        modelId: 'configured-model',
         prompt: 'Find my notes'
       },
       (event) => {
@@ -646,7 +614,7 @@ describe('Gateway key vault and pipeline', () => {
     })
     let streamContinuedAfterAbort = false
     const sleep = vi.fn(async () => {})
-    const ollama = createProvider('ollama', async function* (signal) {
+    const gemini = createProvider('gemini', async function* (signal) {
       markStarted()
       await new Promise<void>((resolve) => {
         signal?.addEventListener('abort', () => resolve(), { once: true })
@@ -658,11 +626,11 @@ describe('Gateway key vault and pipeline', () => {
       yield 'must never be emitted'
       return { inputTokens: 0, outputTokens: 0 }
     })
-    const gemini = createProvider('gemini', async function* () {
+    const compatible = createProvider('openai-compatible', async function* () {
       yield 'must not be called'
       return { inputTokens: 0, outputTokens: 0 }
     })
-    const pipeline = new GatewayPipeline(store, vault, { gemini, ollama }, () => {}, {
+    const pipeline = new GatewayPipeline(store, vault, { gemini, openaiCompatible: compatible }, () => {}, {
       sleep,
       maxAttempts: 2
     })
@@ -672,7 +640,8 @@ describe('Gateway key vault and pipeline', () => {
       {
         requestId: randomUUID(),
         taskId: randomUUID(),
-        provider: 'ollama',
+        provider: 'gemini',
+        keyId: createReadyKey(),
         prompt: 'cancel this'
       },
       (event) => {
@@ -686,8 +655,8 @@ describe('Gateway key vault and pipeline', () => {
     controller.abort(new Error('cancelled by voice stop'))
     await expect(request).rejects.toThrow('cancelled by voice stop')
 
-    expect(ollama.calls).toBe(1)
-    expect(gemini.calls).toBe(0)
+    expect(gemini.calls).toBe(1)
+    expect(compatible.calls).toBe(0)
     expect(sleep).not.toHaveBeenCalled()
     expect(streamContinuedAfterAbort).toBe(false)
     expect(emitted).toEqual([])

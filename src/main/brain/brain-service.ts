@@ -32,14 +32,17 @@ interface ActiveRun {
   cancelled: boolean
 }
 
-type BrainChatGateway = Pick<GatewayService, 'streamChat'>
+interface ActiveChat {
+  controller: AbortController
+  source: BrainRouteInput['source']
+}
+
+type BrainChatGateway = Pick<GatewayService, 'getModels' | 'streamChat'>
 
 export class BrainService {
   private readonly plans = new Map<string, StoredPlan>()
   private readonly activeRuns = new Map<string, ActiveRun>()
-  private readonly activeVoiceRoutes = new Set<string>()
-  private readonly cancelledVoiceRoutes = new Set<string>()
-  private readonly activeVoiceChats = new Map<string, AbortController>()
+  private readonly activeChats = new Map<string, ActiveChat>()
   readonly quarantine: ContentQuarantine
 
   constructor(
@@ -61,38 +64,34 @@ export class BrainService {
 
   async route(rawInput: unknown): Promise<BrainRouteResult> {
     const input = BrainRouteInputSchema.parse(rawInput)
-    if (input.source === 'voice') this.activeVoiceRoutes.add(input.requestId)
-    try {
-      const result = await this.router.route({ ...input, taskId: this.createTaskId() })
-      if (input.source === 'voice' && this.cancelledVoiceRoutes.has(input.requestId)) {
-        return { intent: 'cancelled' }
+    if (input.source === 'voice') {
+      return {
+        intent: 'clarification',
+        question: 'Online Brain actions must be started from the app and approved on screen.'
       }
-      if (result.intent === 'tool' || result.intent === 'plan') {
-        this.plans.set(result.plan.id, {
-          plan: result.plan,
-          originalPrompt: separateUntrustedPrompt(input.prompt).originalRequest,
-          source: input.source
-        })
-      }
-      return result
-    } finally {
-      this.activeVoiceRoutes.delete(input.requestId)
-      this.cancelledVoiceRoutes.delete(input.requestId)
     }
+    const result = await this.router.route({ ...input, taskId: this.createTaskId() })
+    if (result.intent === 'tool' || result.intent === 'plan') {
+      this.plans.set(result.plan.id, {
+        plan: result.plan,
+        originalPrompt: separateUntrustedPrompt(input.prompt).originalRequest,
+        source: input.source
+      })
+    }
+    return result
   }
 
   async chat(rawInput: unknown, emit: (event: BrainProgressEvent) => void): Promise<void> {
     const input: BrainRouteInput = BrainRouteInputSchema.parse(rawInput)
-    if (input.source !== 'voice') return this.chatInput(input, emit)
-    if (this.activeVoiceChats.has(input.requestId)) {
-      throw new Error('This voice interaction is already running.')
+    if (this.activeChats.has(input.requestId)) {
+      throw new Error('This chat request is already running.')
     }
     const controller = new AbortController()
-    this.activeVoiceChats.set(input.requestId, controller)
+    this.activeChats.set(input.requestId, { controller, source: input.source })
     try {
       await this.chatInput(input, emit, controller.signal)
     } finally {
-      this.activeVoiceChats.delete(input.requestId)
+      this.activeChats.delete(input.requestId)
     }
   }
 
@@ -101,6 +100,16 @@ export class BrainService {
     emit: (event: BrainProgressEvent) => void,
     signal?: AbortSignal
   ): Promise<void> {
+    if (input.source === 'voice') {
+      emit(
+        BrainProgressEventSchema.parse({
+          type: 'chat-error',
+          requestId: input.requestId,
+          message: 'Voice-originated requests cannot be sent to an online provider.'
+        })
+      )
+      return
+    }
     const taskId = this.createTaskId()
     const request = separateUntrustedPrompt(input.prompt)
     let quarantinedContext: QuarantinedContent[]
@@ -149,10 +158,33 @@ export class BrainService {
       `Current request:\n${request.originalRequest}`
     ].join('\n\n')
 
+    const model = (await this.gateway.getModels()).find(
+      (candidate) =>
+        candidate.provider === 'openai-compatible' && candidate.keyIds.length > 0
+    )
+    const keyId = model?.keyIds[0]
+    if (!model || !keyId) {
+      emit(
+        BrainProgressEventSchema.parse({
+          type: 'chat-error',
+          requestId: input.requestId,
+          message: 'Connect a free / not billed compatible model before using Brain chat.'
+        })
+      )
+      return
+    }
+
     let response = ''
     let failed = false
     await this.gateway.streamChat(
-      { requestId: input.requestId, taskId, provider: 'ollama', prompt },
+      {
+        requestId: input.requestId,
+        taskId,
+        provider: 'openai-compatible',
+        keyId,
+        modelId: model.model,
+        prompt
+      },
       (gatewayEvent) => {
         if (signal?.aborted) return
         if (gatewayEvent.type === 'delta') {
@@ -183,7 +215,7 @@ export class BrainService {
           )
         }
       },
-      { allowTools: false, ...(signal ? { signal } : {}) }
+      { allowTools: false, signal, source: 'typed' }
     )
     if (signal?.aborted) {
       emit(BrainProgressEventSchema.parse({ type: 'chat-cancelled', requestId: input.requestId }))
@@ -306,9 +338,8 @@ export class BrainService {
   }
 
   cancelAllPlans(): void {
-    for (const controller of this.activeVoiceChats.values()) controller.abort()
-    this.activeVoiceChats.clear()
-    for (const requestId of this.activeVoiceRoutes) this.cancelledVoiceRoutes.add(requestId)
+    for (const { controller } of this.activeChats.values()) controller.abort()
+    this.activeChats.clear()
     for (const [planId, run] of this.activeRuns) {
       run.cancelled = true
       this.approvals.cancelTask(run.taskId)
@@ -319,8 +350,11 @@ export class BrainService {
   }
 
   cancelVoiceInteractions(): void {
-    for (const controller of this.activeVoiceChats.values()) controller.abort()
-    this.activeVoiceChats.clear()
+    for (const [requestId, chat] of this.activeChats) {
+      if (chat.source !== 'voice') continue
+      chat.controller.abort()
+      this.activeChats.delete(requestId)
+    }
   }
 
   listMemories(): BrainMemoryEntry[] {

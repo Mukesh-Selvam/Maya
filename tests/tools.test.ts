@@ -83,7 +83,7 @@ describe('Orbit tool runtime', () => {
     )
   })
 
-  it('keeps file contents out of non-local model tool definitions', () => {
+  it('keeps file contents out of cloud model tool definitions', () => {
     const folders = new ApprovedFolderAccess(store)
     const { loader } = createRuntime(store, folders)
 

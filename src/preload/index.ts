@@ -1,7 +1,11 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { IpcRendererEvent } from 'electron'
 import { z } from 'zod'
-import { AuditVerificationSchema, SettingsSchema, type OrbitApi } from '../shared/settings'
+import {
+  AuditVerificationSchema,
+  SettingsSchema,
+  type OrbitApi
+} from '../shared/settings'
 import {
   CodeAgentOutputBatchSchema,
   CodeAgentFakeModeSchema,
@@ -33,6 +37,8 @@ import {
   GatewayKeyIdSchema,
   GatewayKeySchema,
   GatewayModelSchema,
+  GatewayProviderConsentInputSchema,
+  GatewayProviderConsentStatusSchema,
   GatewayStreamEventSchema,
   GatewayUpdateEventSchema,
   OpenAICompatibleEndpointSchema,
@@ -89,6 +95,7 @@ import {
   VoiceStateSchema,
   VoiceTranscriptSchema
 } from '../shared/voice'
+import { OrbitalStatusSnapshotSchema } from '../shared/orbital-status'
 
 function streamBrain(
   channel: 'brain:chat' | 'brain:run-plan',
@@ -143,6 +150,14 @@ const orbitApi: OrbitApi = {
       const validatedSettings = SettingsSchema.parse(settings)
       const result: unknown = await ipcRenderer.invoke('settings:save', validatedSettings)
       return SettingsSchema.parse(result)
+    },
+    exportPortable: async () => {
+      const result: unknown = await ipcRenderer.invoke('settings:export-portable')
+      return z.boolean().parse(result)
+    },
+    importPortable: async () => {
+      const result: unknown = await ipcRenderer.invoke('settings:import-portable')
+      return SettingsSchema.nullable().parse(result)
     }
   },
   audit: {
@@ -187,6 +202,26 @@ const orbitApi: OrbitApi = {
     getModels: async () => {
       const result: unknown = await ipcRenderer.invoke('gateway:get-models')
       return z.array(GatewayModelSchema).parse(result)
+    },
+    getProviderConsents: async () => {
+      const result: unknown = await ipcRenderer.invoke('gateway:get-provider-consents')
+      return z.array(GatewayProviderConsentStatusSchema).parse(result)
+    },
+    grantProviderConsent: async (input) => {
+      const validatedInput = GatewayProviderConsentInputSchema.parse(input)
+      const result: unknown = await ipcRenderer.invoke(
+        'gateway:grant-provider-consent',
+        validatedInput
+      )
+      return GatewayProviderConsentStatusSchema.parse(result)
+    },
+    revokeProviderConsent: async (input) => {
+      const validatedInput = GatewayProviderConsentInputSchema.parse(input)
+      const result: unknown = await ipcRenderer.invoke(
+        'gateway:revoke-provider-consent',
+        validatedInput
+      )
+      return GatewayProviderConsentStatusSchema.parse(result)
     },
     getCompatibleEndpoint: async () => {
       const result: unknown = await ipcRenderer.invoke('gateway:get-compatible-endpoint')
@@ -633,6 +668,23 @@ const orbitApi: OrbitApi = {
       }
       ipcRenderer.on('voice:caption', listener)
       return () => ipcRenderer.removeListener('voice:caption', listener)
+    }
+  },
+  orbital: {
+    getStatus: async () => {
+      const result: unknown = await ipcRenderer.invoke('orbital:get-status')
+      return OrbitalStatusSnapshotSchema.parse(result)
+    },
+    onStatusChanged: (callback) => {
+      const listener = (_event: IpcRendererEvent, rawSnapshot: unknown): void => {
+        callback(OrbitalStatusSnapshotSchema.parse(rawSnapshot))
+      }
+      ipcRenderer.on('orbital:status-changed', listener)
+      return () => ipcRenderer.removeListener('orbital:status-changed', listener)
+    },
+    dismissError: async () => {
+      const result: unknown = await ipcRenderer.invoke('orbital:dismiss-error')
+      z.undefined().parse(result)
     }
   }
 }

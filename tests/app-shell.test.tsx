@@ -1,10 +1,13 @@
 // @vitest-environment happy-dom
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { Profiler } from 'react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import AppShell, { type AppScreen } from '../src/renderer/src/components/AppShell'
 import type { ConversationSummary } from '../src/shared/conversation'
 import type { PolicyState } from '../src/shared/policy'
+import type { OrbitalStatusSnapshot } from '../src/shared/orbital-status'
+import { ORBITAL_STATUS_HEARTBEAT_TIMEOUT_MS } from '../src/shared/orbital-status'
 
 const firstConversation: ConversationSummary = {
   id: '98b8892e-fae1-4512-9999-747bd306f50a',
@@ -24,19 +27,45 @@ const secondConversation: ConversationSummary = {
 }
 
 const initialPolicy: PolicyState = { killSwitchEnabled: false, pendingApprovals: [] }
+const initialOrbitalStatus: OrbitalStatusSnapshot = {
+  version: 2,
+  sequence: 1,
+  updatedAt: '2026-01-01T00:00:00.000Z',
+  state: 'idle',
+  alsoActive: [],
+  pendingApprovalCount: 0,
+  killSwitchEnabled: false,
+  microphoneMuted: true,
+  microphoneStatus: 'muted',
+  networkAvailable: true,
+  offline: true,
+  providers: [
+    { provider: 'gemini', configured: false, availability: 'unknown' },
+    { provider: 'openai-compatible', configured: false, availability: 'unknown' }
+  ]
+}
 
 function renderShell({
   conversations = [],
-  policy = initialPolicy
+  policy = initialPolicy,
+  orbitalStatus = initialOrbitalStatus,
+  orbitalStatusUnavailable = false,
+  activeScreen = 'gateway'
 }: {
   conversations?: ConversationSummary[]
   policy?: PolicyState
+  orbitalStatus?: OrbitalStatusSnapshot
+  orbitalStatusUnavailable?: boolean
+  activeScreen?: AppScreen
 } = {}): {
   onScreenChange: ReturnType<typeof vi.fn>
   setKillSwitch: ReturnType<typeof vi.fn>
   list: ReturnType<typeof vi.fn>
   search: ReturnType<typeof vi.fn>
   create: ReturnType<typeof vi.fn>
+  dismissOrbitalError: ReturnType<typeof vi.fn>
+  emitStatus: (snapshot: OrbitalStatusSnapshot) => void
+  getRenderCount: () => number
 } {
   const list = vi.fn(async () => conversations)
   const search = vi.fn(async () => conversations)
@@ -45,8 +74,11 @@ function renderShell({
     ...policy,
     killSwitchEnabled: enabled
   }))
+  const dismissOrbitalError = vi.fn(async () => undefined)
   const onScreenChange = vi.fn()
   const onConversationSelect = vi.fn()
+  let statusListener: ((snapshot: OrbitalStatusSnapshot) => void) | null = null
+  let renderCount = 0
 
   Object.defineProperty(window, 'orbit', {
     configurable: true,
@@ -56,27 +88,53 @@ function renderShell({
         getState: vi.fn(async () => policy),
         setKillSwitch,
         onStateChanged: vi.fn(() => () => undefined)
+      },
+      orbital: {
+        getStatus: orbitalStatusUnavailable
+          ? vi.fn(async () => {
+              throw new Error('Status unavailable')
+            })
+          : vi.fn(async () => orbitalStatus),
+        onStatusChanged: vi.fn((callback: (snapshot: OrbitalStatusSnapshot) => void) => {
+          statusListener = callback
+          return () => {
+            statusListener = null
+          }
+        }),
+        dismissError: dismissOrbitalError
       }
     }
   })
 
   render(
-    <AppShell
-      activeScreen="gateway"
-      onScreenChange={onScreenChange}
-      activeConversationId={conversations[0]?.id ?? null}
-      onConversationSelect={onConversationSelect}
-      conversationListRevision={0}
-    >
-      <main>Current screen</main>
-    </AppShell>
+    <Profiler id="app-shell" onRender={() => (renderCount += 1)}>
+      <AppShell
+        activeScreen={activeScreen}
+        onScreenChange={onScreenChange}
+        activeConversationId={conversations[0]?.id ?? null}
+        onConversationSelect={onConversationSelect}
+        conversationListRevision={0}
+      >
+        <main>Current screen</main>
+      </AppShell>
+    </Profiler>
   )
 
-  return { onScreenChange, setKillSwitch, list, search, create }
+  return {
+    onScreenChange,
+    setKillSwitch,
+    list,
+    search,
+    create,
+    dismissOrbitalError,
+    emitStatus: (snapshot) => statusListener?.(snapshot),
+    getRenderCount: () => renderCount
+  }
 }
 
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
   Reflect.deleteProperty(window, 'orbit')
 })
 
@@ -95,6 +153,15 @@ describe('ORBIT application shell', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Brain' }))
     expect(onScreenChange).toHaveBeenCalledWith('brain')
+  })
+
+  it('marks the active Home screen in the sidebar', () => {
+    const { onScreenChange } = renderShell({ activeScreen: 'home' })
+    const home = screen.getByRole('button', { name: 'Home' })
+
+    expect(home.getAttribute('aria-current')).toBe('page')
+    fireEvent.click(home)
+    expect(onScreenChange).toHaveBeenCalledWith('home')
   })
 
   it('calls the real create API when New chat is clicked', async () => {
@@ -119,6 +186,83 @@ describe('ORBIT application shell', () => {
   it('shows the empty state when there are no conversations', async () => {
     renderShell()
     expect(await screen.findByText('No conversations yet')).toBeTruthy()
+  })
+
+  it('shows winning and secondary status, microphone state, and provider details', async () => {
+    renderShell({
+      orbitalStatus: {
+        ...initialOrbitalStatus,
+        state: 'needs-approval',
+        alsoActive: ['acting', 'listening'],
+        pendingApprovalCount: 1,
+        microphoneMuted: false,
+        microphoneStatus: 'listening',
+        offline: true,
+        networkAvailable: true,
+        providers: [
+          { provider: 'gemini', configured: false, availability: 'unknown' },
+          { provider: 'openai-compatible', configured: true, availability: 'unreachable' }
+        ]
+      }
+    })
+
+    expect((await screen.findByRole('status')).textContent).toBe(
+      'Needs approval. Also active: Acting, Listening. Offline: no configured provider is reachable.'
+    )
+    expect(screen.getByLabelText('Microphone: Listening')).toBeTruthy()
+    fireEvent.click(screen.getByText('Provider status'))
+    expect(screen.getAllByText('Unreachable')).toHaveLength(1)
+  })
+
+  it('shows status unavailable when no initial snapshot arrives and keeps the mic indicator visible', async () => {
+    renderShell({ orbitalStatusUnavailable: true })
+
+    expect((await screen.findByRole('status')).textContent).toBe('Status unavailable')
+    expect(screen.getByLabelText('Microphone: Status unavailable')).toBeTruthy()
+  })
+
+  it('switches to status unavailable when the heartbeat expires', async () => {
+    vi.useFakeTimers()
+    renderShell()
+
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(screen.getByRole('status').textContent).toBe(
+      'Idle. Offline: no configured provider is reachable.'
+    )
+
+    await act(async () => {
+      vi.advanceTimersByTime(ORBITAL_STATUS_HEARTBEAT_TIMEOUT_MS + 500)
+    })
+    expect(screen.getByRole('status').textContent).toBe('Status unavailable')
+  })
+
+  it('does not re-render the shell for an unchanged heartbeat snapshot', async () => {
+    const { emitStatus, getRenderCount } = renderShell()
+    await screen.findByText('No conversations yet')
+    await act(async () => {
+      await Promise.resolve()
+    })
+    const beforeHeartbeat = getRenderCount()
+
+    await act(async () => {
+      emitStatus({
+        ...initialOrbitalStatus,
+        sequence: initialOrbitalStatus.sequence + 1,
+        updatedAt: '2026-01-01T00:00:05.000Z'
+      })
+    })
+
+    expect(getRenderCount()).toBe(beforeHeartbeat)
+  })
+
+  it('dismisses persistent errors through the status API', async () => {
+    const { dismissOrbitalError } = renderShell({
+      orbitalStatus: { ...initialOrbitalStatus, state: 'error' }
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Dismiss error' }))
+    await waitFor(() => expect(dismissOrbitalError).toHaveBeenCalledOnce())
   })
 
   it('collapses and expands the sidebar without losing navigation', async () => {
@@ -206,6 +350,11 @@ describe('ORBIT application shell', () => {
             killSwitchEnabled: enabled
           })),
           onStateChanged: vi.fn(() => () => undefined)
+        },
+        orbital: {
+          getStatus: vi.fn(async () => initialOrbitalStatus),
+          onStatusChanged: vi.fn(() => () => undefined),
+          dismissError: vi.fn(async () => undefined)
         }
       }
     })
@@ -221,6 +370,7 @@ describe('ORBIT application shell', () => {
       </AppShell>
     )
     const screens: AppScreen[] = [
+      'home',
       'chat',
       'gateway',
       'brain',

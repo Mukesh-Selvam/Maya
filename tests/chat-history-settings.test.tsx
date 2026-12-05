@@ -48,5 +48,12 @@ describe('chat history privacy settings', () => {
     const note = await screen.findByTestId('chat-history-storage-note')
     expect(note.textContent).toContain('stored locally on this device and is not encrypted')
     expect(note.textContent).toContain('only when')
+    expect(
+      screen.getByText(/Typed prompts are sent to the selected online provider after consent/)
+    ).toBeTruthy()
+    expect(
+      screen.getByText(/Providers may log or train on prompts, including free tiers/)
+    ).toBeTruthy()
+    expect(screen.getByText(/Audio stays on this device/)).toBeTruthy()
   })
 })

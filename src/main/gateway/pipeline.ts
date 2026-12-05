@@ -34,12 +34,6 @@ export const GEMINI_CHAT_PARAMS_SCHEMA = z
   })
   .strict()
 
-export const OLLAMA_CHAT_PARAMS_SCHEMA = z
-  .object({
-    prompt: z.string().trim().min(1).max(100_000)
-  })
-  .strict()
-
 export const OPENAI_COMPATIBLE_CHAT_PARAMS_SCHEMA = z
   .object({
     keyId: z.string().uuid(),
@@ -101,7 +95,6 @@ export class GatewayPipeline {
     private readonly vault: GatewayKeyVault,
     private readonly providers: {
       gemini: GatewayProvider
-      ollama: GatewayProvider
       openaiCompatible?: GatewayProvider
     },
     private readonly onRequestLogged: (requestId: string) => void = () => {},
@@ -143,11 +136,10 @@ export class GatewayPipeline {
     }
     const provider = this.providerFor(request.provider)
     const model = compatibleConfig?.modelId ?? provider.model
-    let keyId: string | null = null
+    const keyId = request.keyId
     let reservationId: string | null = null
 
-    if (request.provider !== 'ollama') {
-      keyId = request.keyId
+    {
       let key: GatewayKey
       try {
         key = this.vault.getKey(request.keyId)
@@ -249,7 +241,7 @@ export class GatewayPipeline {
         this.recordRequest({
           provider: cached.provider,
           model: cached.model,
-          keyId: cached.provider === 'ollama' ? null : keyId,
+          keyId,
           tool: 'chat',
           inputTokens: cached.usage.inputTokens,
           outputTokens: cached.usage.outputTokens,
@@ -265,9 +257,7 @@ export class GatewayPipeline {
         return
       }
 
-      if (
-        !this.takeToken(request.provider === 'ollama' ? 'ollama' : `${request.provider}:${keyId}`)
-      ) {
+      if (!this.takeToken(`${request.provider}:${keyId}`)) {
         this.recordBlocked(
           request,
           keyId,
@@ -280,10 +270,7 @@ export class GatewayPipeline {
 
       let secret: string | undefined
       try {
-        secret =
-          request.provider === 'ollama'
-            ? undefined
-            : this.vault.getEnabledSecret(keyId!, compatibleConfig?.origin)
+        secret = this.vault.getEnabledSecret(keyId, compatibleConfig?.origin)
       } catch {
         throw new GatewayPipelineError(
           'key_not_ready',
@@ -565,7 +552,6 @@ export class GatewayPipeline {
 
   private providerFor(provider: GatewayProvider['id']): GatewayProvider {
     if (provider === 'gemini') return this.providers.gemini
-    if (provider === 'ollama') return this.providers.ollama
     if (!this.providers.openaiCompatible) {
       throw new GatewayPipelineError(
         'provider_not_configured',
@@ -580,7 +566,6 @@ export class GatewayPipeline {
     usage: GatewayUsage,
     compatibleConfig?: OpenAICompatibleProviderConfig
   ): number {
-    if (provider === 'ollama') return 0
     if (provider === 'openai-compatible') {
       if (compatibleConfig?.freeNotBilled) return 0
       const inputPrice = compatibleConfig?.inputPriceNanoUsdPerMillion
@@ -635,7 +620,7 @@ export class GatewayPipeline {
       .update(
         JSON.stringify([
           request.provider,
-          request.provider === 'ollama' ? null : request.keyId,
+          request.keyId,
           config?.origin ?? null,
           config?.modelId ?? this.providerFor(request.provider).model,
           request.prompt

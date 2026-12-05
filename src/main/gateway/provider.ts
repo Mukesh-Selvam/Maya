@@ -25,7 +25,7 @@ export type GatewayProviderChunk =
   | { type: 'tool-call'; id: string; name: string; arguments: unknown }
 
 export interface GatewayProvider {
-  readonly id: 'gemini' | 'ollama' | 'openai-compatible'
+  readonly id: 'gemini' | 'openai-compatible'
   readonly model: string
   validate(secret?: string): Promise<void>
   streamChat(

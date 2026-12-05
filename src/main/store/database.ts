@@ -485,6 +485,61 @@ const migrations = [
         ADD COLUMN not_billed_by_provider INTEGER NOT NULL DEFAULT 0
         CHECK (not_billed_by_provider IN (0, 1));
     `
+  },
+  {
+    version: 13,
+    sql: `
+      ALTER TABLE brain_memories RENAME TO brain_memories_with_required_embeddings;
+
+      CREATE TABLE brain_memories (
+        id TEXT PRIMARY KEY NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('short-term', 'long-term', 'episodic')),
+        content TEXT NOT NULL,
+        embedding BLOB,
+        embedding_dimension INTEGER CHECK (embedding_dimension IS NULL OR embedding_dimension > 0),
+        source_task_id TEXT,
+        session_id TEXT,
+        created_at TEXT NOT NULL,
+        embedding_model TEXT
+          CHECK (embedding_model IS NULL OR length(embedding_model) BETWEEN 1 AND 128),
+        source TEXT NOT NULL DEFAULT 'typed'
+          CHECK (source IN ('typed', 'voice')),
+        CHECK (
+          (embedding IS NULL AND embedding_dimension IS NULL AND embedding_model IS NULL) OR
+          (embedding IS NOT NULL AND embedding_dimension IS NOT NULL AND embedding_model IS NOT NULL)
+        )
+      );
+
+      INSERT INTO brain_memories
+        (id, kind, content, embedding, embedding_dimension, source_task_id,
+         session_id, created_at, embedding_model, source)
+      SELECT id, kind, content, embedding, embedding_dimension, source_task_id,
+             session_id, created_at, embedding_model, source
+      FROM brain_memories_with_required_embeddings;
+
+      DROP TABLE brain_memories_with_required_embeddings;
+
+      CREATE INDEX brain_memories_kind_created_at
+        ON brain_memories(kind, created_at DESC);
+      CREATE INDEX brain_memories_session_created_at
+        ON brain_memories(session_id, created_at DESC);
+      CREATE INDEX brain_memories_embedding_model_created_at
+        ON brain_memories(embedding_model, created_at DESC);
+    `
+  },
+  {
+    version: 14,
+    sql: `
+      CREATE TABLE gateway_provider_consents (
+        provider TEXT NOT NULL CHECK (provider IN ('gemini', 'openai-compatible')),
+        origin TEXT NOT NULL CHECK (length(origin) <= 512),
+        model_id TEXT NOT NULL CHECK (length(model_id) BETWEEN 1 AND 128),
+        granted_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT,
+        PRIMARY KEY (provider, origin, model_id)
+      );
+    `
   }
 ] as const
 
@@ -537,6 +592,15 @@ export interface StoredGatewayKey {
   monthlyBudgetNanoUsd: number
   createdAt: string
   lastValidatedAt: string | null
+}
+
+export interface StoredGatewayProviderConsent {
+  provider: 'gemini' | 'openai-compatible'
+  origin: string
+  modelId: string
+  grantedAt: string
+  expiresAt: string
+  revokedAt: string | null
 }
 
 export interface GatewayRequestRecord {
@@ -595,9 +659,9 @@ export interface StoredBrainMemory {
   kind: 'short-term' | 'long-term' | 'episodic'
   source: 'typed' | 'voice'
   content: string
-  embedding: Buffer
-  embeddingDimension: number
-  embeddingModel: string
+  embedding: Buffer | null
+  embeddingDimension: number | null
+  embeddingModel: string | null
   sourceTaskId: string | null
   sessionId: string | null
   createdAt: string
@@ -683,9 +747,9 @@ interface BrainMemoryRow {
   kind: StoredBrainMemory['kind']
   source: StoredBrainMemory['source']
   content: string
-  embedding: Buffer
-  embedding_dimension: number
-  embedding_model: string
+  embedding: Buffer | null
+  embedding_dimension: number | null
+  embedding_model: string | null
   source_task_id: string | null
   session_id: string | null
   created_at: string
@@ -1518,6 +1582,69 @@ export class LocalStore {
     })
   }
 
+  getGatewayProviderConsent(
+    provider: StoredGatewayProviderConsent['provider'],
+    origin: string,
+    modelId: string
+  ): StoredGatewayProviderConsent | undefined {
+    const row = this.database
+      .prepare(
+        `SELECT provider, origin, model_id, granted_at, expires_at, revoked_at
+         FROM gateway_provider_consents
+         WHERE provider = ? AND origin = ? AND model_id = ?`
+      )
+      .get(provider, origin, modelId) as
+      | {
+          provider: StoredGatewayProviderConsent['provider']
+          origin: string
+          model_id: string
+          granted_at: string
+          expires_at: string
+          revoked_at: string | null
+        }
+      | undefined
+    return row
+      ? {
+          provider: row.provider,
+          origin: row.origin,
+          modelId: row.model_id,
+          grantedAt: row.granted_at,
+          expiresAt: row.expires_at,
+          revokedAt: row.revoked_at
+        }
+      : undefined
+  }
+
+  grantGatewayProviderConsent(
+    input: Omit<StoredGatewayProviderConsent, 'revokedAt'>
+  ): void {
+    this.database
+      .prepare(
+        `INSERT INTO gateway_provider_consents
+          (provider, origin, model_id, granted_at, expires_at, revoked_at)
+         VALUES (@provider, @origin, @modelId, @grantedAt, @expiresAt, NULL)
+         ON CONFLICT(provider, origin, model_id) DO UPDATE SET
+           granted_at = excluded.granted_at,
+           expires_at = excluded.expires_at,
+           revoked_at = NULL`
+      )
+      .run(input)
+  }
+
+  revokeGatewayProviderConsent(
+    provider: StoredGatewayProviderConsent['provider'],
+    origin: string,
+    modelId: string,
+    revokedAt: string
+  ): void {
+    this.database
+      .prepare(
+        `UPDATE gateway_provider_consents SET revoked_at = ?
+         WHERE provider = ? AND origin = ? AND model_id = ?`
+      )
+      .run(revokedAt, provider, origin, modelId)
+  }
+
   setOpenAICompatibleConfig(rawConfig: OpenAICompatibleProviderConfig, updatedAt: string): void {
     const config = OpenAICompatibleProviderConfigSchema.parse(rawConfig)
     const existing = this.getOpenAICompatibleConfig()
@@ -1964,7 +2091,22 @@ export class LocalStore {
   }
 
   addBrainMemory(memory: StoredBrainMemory): void {
-    if (memory.embedding.length !== memory.embeddingDimension * Float32Array.BYTES_PER_ELEMENT) {
+    const hasEmbedding =
+      memory.embedding !== null &&
+      memory.embeddingDimension !== null &&
+      memory.embeddingModel !== null
+    const noEmbedding =
+      memory.embedding === null &&
+      memory.embeddingDimension === null &&
+      memory.embeddingModel === null
+    if (!hasEmbedding && !noEmbedding) {
+      throw new Error('Memory embedding metadata must be either complete or null.')
+    }
+    if (
+      memory.embedding !== null &&
+      memory.embeddingDimension !== null &&
+      memory.embedding.length !== memory.embeddingDimension * Float32Array.BYTES_PER_ELEMENT
+    ) {
       throw new Error('Memory embedding size does not match its dimension.')
     }
     this.database

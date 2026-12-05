@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { SettingsSchema } from '../../src/shared/settings'
+import {
+  PortableSettingsSchema,
+  SettingsExportSchema,
+  SettingsSchema
+} from '../../src/shared/settings'
 
 describe('voice settings safety', () => {
   it('defaults legacy settings to separate safe hotkeys and Windows default input', () => {
@@ -25,5 +29,33 @@ describe('voice settings safety', () => {
     )
     expect(() => SettingsSchema.parse({ ...base, killSwitchHotkey: 'Control+Alt+M' })).toThrow()
     expect(() => SettingsSchema.parse({ ...base, tier: 3, approved: true })).toThrow()
+  })
+
+  it('exports portable preferences without keys or machine-specific microphone selection', () => {
+    const portableSettings = {
+      startWithWindows: false,
+      killSwitchHotkey: 'Alt+M',
+      muteHotkey: 'Alt+Shift+M',
+      rememberVoiceChatInMemory: false
+    }
+    const transfer = SettingsExportSchema.parse({
+      format: 'orbit-settings',
+      version: 1,
+      settings: portableSettings
+    })
+
+    expect(transfer.settings).toEqual(portableSettings)
+    expect(() =>
+      SettingsExportSchema.parse({
+        ...transfer,
+        apiKeys: ['test-placeholder']
+      })
+    ).toThrow()
+    expect(() =>
+      PortableSettingsSchema.parse({
+        ...portableSettings,
+        microphoneDeviceId: 'machine-specific-device'
+      })
+    ).toThrow()
   })
 })

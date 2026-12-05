@@ -72,13 +72,11 @@ describe('Orbit Windows system tools', () => {
   it('keeps clipboard history out of Gemini tool calls and available locally', async () => {
     const { loader } = createRuntime(store, createFakeAdapter())
     const taskId = randomUUID()
-    const gemini = createGatewayToolOptions(loader, taskId, 'gemini')
-    const ollama = createGatewayToolOptions(loader, taskId, 'ollama')
+    const cloud = createGatewayToolOptions(loader, taskId)
 
-    expect(gemini.tools.map((tool) => tool.name)).not.toContain('system__clipboard_history')
-    expect(ollama.tools.map((tool) => tool.name)).toContain('system__clipboard_history')
-    expect(() => gemini.execute('system__clipboard_history', {})).toThrow(
-      'only available to local providers'
+    expect(cloud.tools.map((tool) => tool.name)).not.toContain('system__clipboard_history')
+    expect(() => cloud.execute('system__clipboard_history', {})).toThrow(
+      'This tool is unavailable to cloud providers.'
     )
   })
 

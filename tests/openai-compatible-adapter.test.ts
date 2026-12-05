@@ -22,9 +22,9 @@ const endpoint: OpenAICompatibleEndpointInput = {
   endpointUrl: 'https://api.example.test/v1',
   modelId: 'configured-model',
   privateAddressConfirmation: null,
-  freeNotBilled: false,
-  inputPriceNanoUsdPerMillion: 100_000,
-  outputPriceNanoUsdPerMillion: 200_000
+  freeNotBilled: true,
+  inputPriceNanoUsdPerMillion: null,
+  outputPriceNanoUsdPerMillion: null
 }
 
 function createAdapter(
@@ -187,17 +187,23 @@ describe('OpenAI-compatible adapter', () => {
   })
 
   it('rejects zero, negative and fractional entered prices', () => {
+    const paidEndpoint: OpenAICompatibleEndpointInput = {
+      ...endpoint,
+      freeNotBilled: false,
+      inputPriceNanoUsdPerMillion: 100_000,
+      outputPriceNanoUsdPerMillion: 200_000
+    }
     for (const invalidPrice of [0, -1, 1.5]) {
       expect(
         OpenAICompatibleEndpointSchema.safeParse({
-          ...endpoint,
+          ...paidEndpoint,
           inputPriceNanoUsdPerMillion: invalidPrice
         }).success
       ).toBe(false)
     }
     expect(
       OpenAICompatibleEndpointSchema.safeParse({
-        ...endpoint,
+        ...paidEndpoint,
         freeNotBilled: true,
         inputPriceNanoUsdPerMillion: null,
         outputPriceNanoUsdPerMillion: null
@@ -205,7 +211,7 @@ describe('OpenAI-compatible adapter', () => {
     ).toBe(true)
     expect(
       OpenAICompatibleEndpointSchema.safeParse({
-        ...endpoint,
+        ...paidEndpoint,
         freeNotBilled: true
       }).success
     ).toBe(false)
@@ -284,7 +290,7 @@ describe('OpenAI-compatible adapter', () => {
       })
     ).rejects.toMatchObject({
       code: 'endpoint_https_required',
-      message: 'Remote provider endpoints must use HTTPS. HTTP is allowed only for loopback.'
+      message: 'Online provider endpoints must use HTTPS.'
     })
 
     const privateDnsAdapter = createAdapter(request, async () => [
@@ -293,7 +299,7 @@ describe('OpenAI-compatible adapter', () => {
     ])
     await expect(privateDnsAdapter.normalizeAndValidateEndpoint(endpoint)).rejects.toMatchObject({
       code: 'endpoint_address_blocked',
-      message: 'Remote provider names cannot resolve to loopback or private addresses.'
+      message: 'Online provider hosts cannot resolve to loopback or private addresses.'
     })
     expect(request).not.toHaveBeenCalled()
   })
@@ -313,7 +319,7 @@ describe('OpenAI-compatible adapter', () => {
     })
   })
 
-  it('rejects remote public IP literals but permits loopback literals', async () => {
+  it('rejects public IP literals and loopback endpoints in cloud-only mode', async () => {
     const request = vi.fn(async () => makeResponse(200, []))
     const adapter = createAdapter(request)
 
@@ -325,14 +331,18 @@ describe('OpenAI-compatible adapter', () => {
     ).rejects.toMatchObject({
       code: 'endpoint_ip_literal_remote',
       message:
-        'Remote provider endpoints must use a hostname because TLS certificates cannot be validated for IP literals.'
+        'Provider endpoints must use a public hostname because TLS certificates cannot be validated for IP literals.'
     })
 
-    const loopback = await adapter.normalizeAndValidateEndpoint({
-      ...endpoint,
-      endpointUrl: 'http://127.0.0.1:11434/v1'
+    await expect(
+      adapter.normalizeAndValidateEndpoint({
+        ...endpoint,
+        endpointUrl: 'http://localhost:11434/v1'
+      })
+    ).rejects.toMatchObject({
+      code: 'endpoint_address_blocked',
+      message: 'Loopback and private-network endpoints are disabled in cloud-only mode.'
     })
-    expect(loopback.origin).toBe('http://127.0.0.1:11434')
     expect(request).not.toHaveBeenCalled()
   })
 
@@ -386,7 +396,7 @@ describe('OpenAI-compatible adapter', () => {
     )
   })
 
-  it('requires explicit confirmation naming an RFC1918 literal endpoint', async () => {
+  it('rejects RFC1918 literal endpoints in cloud-only mode', async () => {
     const request = vi.fn(async () => makeResponse(200, []))
     const adapter = createAdapter(request)
 
@@ -396,15 +406,10 @@ describe('OpenAI-compatible adapter', () => {
         endpointUrl: 'https://192.168.1.12/v1'
       })
     ).rejects.toMatchObject({
-      code: 'private_address_confirmation_required',
-      message: 'Confirm the private provider address by entering 192.168.1.12.'
+      code: 'endpoint_ip_literal_remote',
+      message:
+        'Provider endpoints must use a public hostname because TLS certificates cannot be validated for IP literals.'
     })
-
-    const config = await adapter.normalizeAndValidateEndpoint({
-      ...endpoint,
-      endpointUrl: 'https://192.168.1.12/v1',
-      privateAddressConfirmation: '192.168.1.12'
-    })
-    expect(config.origin).toBe('https://192.168.1.12')
+    expect(request).not.toHaveBeenCalled()
   })
 })

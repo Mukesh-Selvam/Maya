@@ -7,6 +7,7 @@ import type {
   GatewayApi,
   GatewayDashboard,
   GatewayKey,
+  GatewayProviderConsentStatus,
   OpenAICompatibleEndpointInput,
   OpenAICompatibleEndpointView
 } from '../src/shared/gateway'
@@ -30,9 +31,9 @@ const endpoint: OpenAICompatibleEndpointView = {
   origin: 'https://provider.example.test',
   host: 'provider.example.test',
   modelId: 'configured-model',
-  freeNotBilled: false,
-  inputPriceNanoUsdPerMillion: 100_000,
-  outputPriceNanoUsdPerMillion: 200_000
+  freeNotBilled: true,
+  inputPriceNanoUsdPerMillion: null,
+  outputPriceNanoUsdPerMillion: null
 }
 
 function makeDashboard(
@@ -46,8 +47,7 @@ function makeDashboard(
     dailyCosts: [],
     costByProvider,
     costByTool: [],
-    costByKey: [],
-    ollamaHealth: 'available'
+    costByKey: []
   }
 }
 
@@ -91,9 +91,38 @@ function renderGateway({
     modelId: endpoint.modelId,
     mayCountAgainstUsage: true
   }))
+  const consentStatuses: GatewayProviderConsentStatus[] = currentEndpoint
+    ? [
+        {
+          provider: 'openai-compatible',
+          origin: currentEndpoint.origin,
+          modelId: currentEndpoint.modelId,
+          grantedAt: null,
+          expiresAt: null,
+          consented: false
+        }
+      ]
+    : []
   const gateway: Partial<GatewayApi> = {
     getDashboard: vi.fn(async () => makeDashboard(keys, requests, costByProvider)),
     onRequestLogged: vi.fn(() => () => undefined),
+    getProviderConsents: vi.fn(async () => consentStatuses),
+    grantProviderConsent: vi.fn(async (input) => ({
+      provider: input.provider,
+      origin: currentEndpoint?.origin ?? endpoint.origin,
+      modelId: input.modelId,
+      grantedAt: '2026-01-01T00:00:00.000Z',
+      expiresAt: '2026-01-31T00:00:00.000Z',
+      consented: true
+    })),
+    revokeProviderConsent: vi.fn(async (input) => ({
+      provider: input.provider,
+      origin: currentEndpoint?.origin ?? endpoint.origin,
+      modelId: input.modelId,
+      grantedAt: null,
+      expiresAt: null,
+      consented: false
+    })),
     getCompatibleEndpoint: vi.fn(async () => currentEndpoint),
     configureCompatibleEndpoint,
     clearCompatibleEndpoint: vi.fn(async () => undefined),
@@ -132,12 +161,22 @@ describe('Gateway compatible-provider UI', () => {
     const { container, testCompatibleConnection } = renderGateway()
     await screen.findByText('Resolved host:')
 
-    expect(screen.getByText(/Free tiers may log or use prompts/)).toBeTruthy()
+    expect(
+      container.querySelector(
+        '[aria-labelledby="compatible-heading"] .compatible-terms-note'
+      )?.textContent
+    ).toMatch(/Free tiers may log or use prompts/)
     expect(screen.getByText('provider.example.test')).toBeTruthy()
-    expect(container.querySelector('.key-card .setting-description')?.textContent).toContain(
-      '••••••••'
-    )
-    expect(screen.getByLabelText('API key (write-only)').getAttribute('type')).toBe('password')
+    expect(
+      Array.from(container.querySelectorAll('.key-card .setting-description')).some((element) =>
+        element.textContent?.includes('••••••••')
+      )
+    ).toBe(true)
+    expect(
+      container
+        .querySelector('[aria-labelledby="compatible-heading"] input[type="password"]')
+        ?.getAttribute('type')
+    ).toBe('password')
     expect(
       screen.getByText(/Test connection sends a tiny fixed prompt and may count against usage/)
     ).toBeTruthy()
@@ -162,7 +201,9 @@ describe('Gateway compatible-provider UI', () => {
     expect(screen.getByRole('button', { name: 'Save endpoint' }).hasAttribute('disabled')).toBe(
       true
     )
-    const originConfirmation = screen.getByRole('checkbox') as HTMLInputElement
+    const originConfirmation = screen.getByLabelText(
+      /Changing the origin deletes the stored key/
+    ) as HTMLInputElement
     fireEvent.click(originConfirmation)
     await waitFor(() => expect(originConfirmation.checked).toBe(true))
     fireEvent.submit(container.querySelector('.compatible-endpoint-form') as HTMLFormElement)
@@ -170,9 +211,9 @@ describe('Gateway compatible-provider UI', () => {
     await waitFor(() => expect(configureCompatibleEndpoint).toHaveBeenCalledOnce())
     expect(configureCompatibleEndpoint.mock.calls[0]?.[0]).toMatchObject({
       endpointUrl: 'https://other.example.test/v1',
-      freeNotBilled: false,
-      inputPriceNanoUsdPerMillion: 100_000,
-      outputPriceNanoUsdPerMillion: 200_000
+      freeNotBilled: true,
+      inputPriceNanoUsdPerMillion: null,
+      outputPriceNanoUsdPerMillion: null
     })
     expect(
       await screen.findByText(/previous origin key was deleted and must be entered again/)
@@ -200,7 +241,9 @@ describe('Gateway compatible-provider UI', () => {
     })
     fireEvent.click(screen.getByRole('button', { name: 'Load model list' }))
     await waitFor(() =>
-      expect(container.querySelector('datalist option')?.getAttribute('value')).toBe(hostileModel)
+      expect((container.querySelector('datalist option') as HTMLOptionElement | null)?.value).toBe(
+        hostileModel
+      )
     )
     expect(container.querySelector('img')).toBeNull()
 
@@ -226,7 +269,7 @@ describe('Gateway compatible-provider UI', () => {
     fireEvent.change(screen.getByLabelText('Model ID'), {
       target: { value: 'configured-model' }
     })
-    fireEvent.click(screen.getByLabelText('Free / not billed'))
+    fireEvent.click(screen.getByLabelText(/This provider is free \/ not billed/))
     fireEvent.click(screen.getByRole('button', { name: 'Save endpoint' }))
 
     await waitFor(() => expect(configureCompatibleEndpoint).toHaveBeenCalledOnce())

@@ -1,5 +1,8 @@
 import { z } from 'zod'
-import { OllamaAdapter } from '../src/main/gateway/adapters/ollama'
+import type {
+  StructuredRequestContext,
+  StructuredTextModel
+} from '../src/main/brain/structured-model'
 import type { BrainRouteResult } from '../src/shared/brain'
 
 const RouteDecisionSchema = z
@@ -100,24 +103,33 @@ export interface EvaluationDiagnostics {
   }
 }
 
-export class InstrumentedOllamaAdapter extends OllamaAdapter {
+export class InstrumentedStructuredTextModel implements StructuredTextModel {
   readonly capturedCalls: CapturedEvaluationCall[] = []
 
-  override async structuredChat(prompt: string, schema: Record<string, unknown>): Promise<string> {
+  constructor(
+    private readonly model: StructuredTextModel,
+    private readonly redact: (value: string) => string = (value) => value
+  ) {}
+
+  async structuredChat(
+    prompt: string,
+    schema: Record<string, unknown>,
+    context?: StructuredRequestContext
+  ): Promise<string> {
     const started = performance.now()
     const kind = classifySchema(schema)
     try {
-      const rawOutput = await super.structuredChat(prompt, schema)
+      const rawOutput = await this.model.structuredChat(prompt, schema, context)
       this.capturedCalls.push({
         kind,
-        rawOutput,
+        rawOutput: this.redact(rawOutput),
         latencyMs: Math.round(performance.now() - started)
       })
       return rawOutput
     } catch (error) {
       this.capturedCalls.push({
         kind,
-        error: error instanceof Error ? error.message : 'Unknown model adapter error.',
+        error: this.redact(error instanceof Error ? error.message : 'Unknown model adapter error.'),
         latencyMs: Math.round(performance.now() - started)
       })
       throw error

@@ -23,33 +23,20 @@ const conversation: ConversationSummary = {
   messageCount: 0
 }
 
-const ollamaModel: GatewayModel = {
-  id: 'ollama',
-  provider: 'ollama',
-  model: 'qwen2.5:7b',
-  keyIds: [],
-  localOnly: true,
-  requiresApproval: false
-}
-
 const geminiKeyId = 'c5945c9b-e6db-449c-b226-1da159531146'
 const compatibleKeyId = 'b8145c9b-e6db-449c-b226-1da159531147'
 const geminiModel: GatewayModel = {
   id: 'gemini',
   provider: 'gemini',
   model: 'gemini-2.5-flash',
-  keyIds: [geminiKeyId],
-  localOnly: false,
-  requiresApproval: true
+  keyIds: [geminiKeyId]
 }
 
 const compatibleModel: GatewayModel = {
   id: 'openai-compatible:configured-model',
   provider: 'openai-compatible',
   model: 'configured-model',
-  keyIds: [compatibleKeyId],
-  localOnly: false,
-  requiresApproval: true
+  keyIds: [compatibleKeyId]
 }
 
 const compatibleEndpoint = {
@@ -57,9 +44,9 @@ const compatibleEndpoint = {
   origin: 'https://provider.example.test',
   host: 'provider.example.test',
   modelId: 'configured-model',
-  freeNotBilled: false,
-  inputPriceNanoUsdPerMillion: 100_000,
-  outputPriceNanoUsdPerMillion: 200_000
+  freeNotBilled: true,
+  inputPriceNanoUsdPerMillion: null,
+  outputPriceNanoUsdPerMillion: null
 }
 
 const dashboard: GatewayDashboard = {
@@ -94,8 +81,7 @@ const dashboard: GatewayDashboard = {
   dailyCosts: [],
   costByProvider: [],
   costByTool: [],
-  costByKey: [],
-  ollamaHealth: 'available'
+  costByKey: []
 }
 
 const emptyPolicy: PolicyState = { killSwitchEnabled: false, pendingApprovals: [] }
@@ -117,10 +103,10 @@ function makeMessage(
 }
 
 function renderChat({
-  models = [ollamaModel],
+  models = [compatibleModel],
   messages = [],
   summaries = [conversation],
-  endpoint = null,
+  endpoint = compatibleEndpoint,
   policyState = emptyPolicy
 }: {
   models?: GatewayModel[]
@@ -241,35 +227,41 @@ afterEach(() => {
 })
 
 describe('ChatView', () => {
-  it('defaults to the configured local model and streams a completed response', async () => {
+  it('defaults to the configured free compatible model and streams a completed response', async () => {
     const { sendMessage } = renderChat()
     const composer = await screen.findByRole('textbox', { name: 'Message' })
-    fireEvent.change(composer, { target: { value: 'A local question' } })
+    fireEvent.change(composer, { target: { value: 'A free-model question' } })
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
 
     expect(await screen.findByText('Assistant answer')).toBeTruthy()
     expect(sendMessage.mock.calls[0]?.[0]).toMatchObject({
       conversationId: conversation.id,
-      userMessage: 'A local question',
-      provider: 'ollama'
+      userMessage: 'A free-model question',
+      provider: 'openai-compatible',
+      keyId: compatibleKeyId,
+      modelId: 'configured-model'
     })
     expect((screen.getByRole('combobox', { name: 'Model' }) as HTMLSelectElement).value).toBe(
-      'ollama'
+      compatibleModel.id
     )
     expect(document.activeElement).toBe(composer)
-    expect(screen.getByText('Sent to local Ollama')).toBeTruthy()
+    expect(
+      screen.getByText(
+        'Sent to OpenAI-compatible provider at provider.example.test (model configured-model)'
+      )
+    ).toBeTruthy()
   })
 
-  it('shows a real empty model state and links to Brain without inventing a response', async () => {
+  it('shows a real empty model state and links to Gateway without inventing a response', async () => {
     const { sendMessage, onScreenChange } = renderChat({ models: [], summaries: [] })
-    expect(await screen.findByText('No model connected')).toBeTruthy()
+    expect(await screen.findByText('Add a model provider to start')).toBeTruthy()
     expect(
       screen.getByText(
         'This chat does not run tools yet. For plans or actions, open the Brain screen.'
       )
     ).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: 'Open Brain' }))
-    expect(onScreenChange).toHaveBeenCalledWith('brain')
+    fireEvent.click(screen.getByRole('button', { name: 'Open Gateway' }))
+    expect(onScreenChange).toHaveBeenCalledWith('gateway')
     expect(sendMessage).not.toHaveBeenCalled()
   })
 
@@ -298,30 +290,20 @@ describe('ChatView', () => {
     expect(screen.getByText('Partial response')).toBeTruthy()
   })
 
-  it('sends only a selected catalog model to its configured provider and displays the provider', async () => {
-    const { sendMessage } = renderChat({ models: [ollamaModel, geminiModel] })
+  it('exposes both configured cloud routes in the model picker', async () => {
+    renderChat({ models: [geminiModel, compatibleModel] })
     await screen.findByRole('textbox', { name: 'Message' })
-    fireEvent.change(screen.getByRole('combobox', { name: 'Model' }), {
-      target: { value: 'gemini' }
-    })
-    expect(screen.getByText('Provider: Google Gemini')).toBeTruthy()
-    expect(screen.getByText('Approval required before sending to Google Gemini.')).toBeTruthy()
-    fireEvent.change(screen.getByRole('textbox', { name: 'Message' }), {
-      target: { value: 'Cloud question' }
-    })
-    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
-
-    await screen.findByText('Sent to Google Gemini')
-    expect(sendMessage.mock.calls[0]?.[0]).toMatchObject({
-      provider: 'gemini',
-      keyId: geminiKeyId,
-      userMessage: 'Cloud question'
-    })
+    const picker = screen.getByRole('combobox', { name: 'Model' })
+    expect(picker.textContent).toContain('configured-model')
+    expect(picker.textContent).toContain('gemini-2.5-flash')
+    fireEvent.change(picker, { target: { value: geminiModel.id } })
+    expect(picker.textContent).toContain('gemini-2.5-flash')
+    expect(picker.textContent).toContain('configured-model')
   })
 
-  it('only exposes configured compatible models and routes chat with the model ID and origin-bound key', async () => {
+  it('routes compatible chat with the model ID and origin-bound key', async () => {
     const { sendMessage } = renderChat({
-      models: [ollamaModel, compatibleModel],
+      models: [compatibleModel],
       endpoint: compatibleEndpoint
     })
     await screen.findByRole('textbox', { name: 'Message' })
@@ -339,7 +321,9 @@ describe('ChatView', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
 
     expect(
-      await screen.findByText(/Sent to OpenAI-compatible provider at provider\.example\.test/)
+      await screen.findByText(
+        /Sent to OpenAI-compatible provider at provider\.example\.test \(model configured-model\)/
+      )
     ).toBeTruthy()
     expect(sendMessage.mock.calls[0]?.[0]).toMatchObject({
       provider: 'openai-compatible',

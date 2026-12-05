@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   analyzeEvaluationCalls,
-  InstrumentedOllamaAdapter,
+  InstrumentedStructuredTextModel,
   type EvaluationDiagnostics,
   type EvaluationInstrumentationContext,
   type PlanValidationAdapter
@@ -74,17 +74,14 @@ const validator: PlanValidationAdapter = {
 }
 
 describe('routing evaluator instrumentation', () => {
-  it('handles the same known plan identically for both Ollama model configurations', async () => {
-    const modelConfigurations = ['llama3.2', 'qwen2.5:7b']
+  it('handles the same known plan identically through provider-neutral model implementations', async () => {
+    const modelConfigurations = ['gemini', 'openai-compatible']
     const traces: Array<{ rawOutput: string; diagnostics: EvaluationDiagnostics }> = []
 
-    for (const model of modelConfigurations) {
-      const request: typeof fetch = async () =>
-        new Response(JSON.stringify({ message: { content: planOutput }, done: true }), {
-          status: 200,
-          headers: { 'content-type': 'application/json' }
-        })
-      const adapter = new InstrumentedOllamaAdapter(request, model)
+    for (const _provider of modelConfigurations) {
+      const adapter = new InstrumentedStructuredTextModel({
+        structuredChat: async () => planOutput
+      })
       const rawOutput = await adapter.structuredChat('Return the known test plan.', plannerSchema)
       const diagnostics = analyzeEvaluationCalls(
         [{ kind: 'classifier', rawOutput: routeOutput, latencyMs: 1 }, ...adapter.capturedCalls],

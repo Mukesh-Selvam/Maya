@@ -52,7 +52,7 @@ const GeminiResponseSchema = z
 const GeminiModelSchema = z.object({ name: z.string() }).passthrough()
 
 export const GEMINI_MODEL = 'gemini-4-hydrogen'
-const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
+export const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
 
 export class GeminiAdapter implements GatewayProvider {
   readonly id = 'gemini' as const

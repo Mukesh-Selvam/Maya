@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { UntrustedContentSourceSchema } from './untrusted-content'
 import { GatewayStreamEventSchema } from './gateway'
 
 export const CONVERSATION_LIMITS = Object.freeze({
@@ -93,11 +94,11 @@ const ConversationChatBaseSchema = z.object({
   conversationId: z.string().uuid(),
   requestId: z.string().uuid(),
   taskId: z.string().uuid(),
-  userMessage: UserMessageSchema
+  userMessage: UserMessageSchema,
+  untrustedSources: z.array(UntrustedContentSourceSchema).max(8).default([])
 })
 
 export const ConversationChatRequestSchema = z.discriminatedUnion('provider', [
-  ConversationChatBaseSchema.extend({ provider: z.literal('ollama') }).strict(),
   ConversationChatBaseSchema.extend({
     provider: z.literal('gemini'),
     keyId: z.string().uuid()

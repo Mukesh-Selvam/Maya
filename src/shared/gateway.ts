@@ -2,6 +2,7 @@ import { z } from 'zod'
 
 export const GatewayProviderSchema = z.enum(['gemini', 'ollama', 'openai-compatible'])
 export type GatewayProviderId = z.infer<typeof GatewayProviderSchema>
+const ActiveGatewayProviderSchema = z.enum(['gemini', 'openai-compatible'])
 
 const ProviderModelIdSchema = z
   .string()
@@ -20,14 +21,32 @@ const ProviderModelIdSchema = z
 export const GatewayModelSchema = z
   .object({
     id: z.string().min(1).max(256),
-    provider: GatewayProviderSchema,
+    provider: ActiveGatewayProviderSchema,
     model: ProviderModelIdSchema,
-    keyIds: z.array(z.string().uuid()).max(500),
-    localOnly: z.boolean(),
-    requiresApproval: z.boolean()
+    keyIds: z.array(z.string().uuid()).max(500)
   })
   .strict()
 export type GatewayModel = z.infer<typeof GatewayModelSchema>
+
+export const GatewayProviderConsentStatusSchema = z
+  .object({
+    provider: ActiveGatewayProviderSchema,
+    origin: z.string().url(),
+    modelId: ProviderModelIdSchema,
+    grantedAt: z.string().datetime().nullable(),
+    expiresAt: z.string().datetime().nullable(),
+    consented: z.boolean()
+  })
+  .strict()
+export type GatewayProviderConsentStatus = z.infer<typeof GatewayProviderConsentStatusSchema>
+
+export const GatewayProviderConsentInputSchema = z
+  .object({
+    provider: ActiveGatewayProviderSchema,
+    modelId: ProviderModelIdSchema
+  })
+  .strict()
+export type GatewayProviderConsentInput = z.infer<typeof GatewayProviderConsentInputSchema>
 
 export const GatewayKeyHealthSchema = z.enum(['unknown', 'healthy', 'invalid', 'unavailable'])
 export type GatewayKeyHealth = z.infer<typeof GatewayKeyHealthSchema>
@@ -104,8 +123,7 @@ export const GatewayDashboardSchema = z
     dailyCosts: z.array(GatewayDailyCostSchema),
     costByProvider: z.array(GatewayCostGroupSchema),
     costByTool: z.array(GatewayCostGroupSchema),
-    costByKey: z.array(GatewayCostGroupSchema),
-    ollamaHealth: z.enum(['available', 'unavailable'])
+    costByKey: z.array(GatewayCostGroupSchema)
   })
   .strict()
 export type GatewayDashboard = z.infer<typeof GatewayDashboardSchema>
@@ -230,14 +248,6 @@ export const GatewayChatRequestSchema = z.discriminatedUnion('provider', [
     .object({
       requestId: z.string().uuid(),
       taskId: z.string().uuid(),
-      provider: z.literal('ollama'),
-      prompt: ChatPromptSchema
-    })
-    .strict(),
-  z
-    .object({
-      requestId: z.string().uuid(),
-      taskId: z.string().uuid(),
       provider: z.literal('openai-compatible'),
       keyId: z.string().uuid(),
       modelId: ProviderModelIdSchema,
@@ -272,8 +282,7 @@ export const GatewayStreamEventSchema = z.discriminatedUnion('type', [
       requestId: z.string().uuid(),
       type: z.literal('error'),
       code: z.string().min(1).max(64),
-      message: z.string().min(1).max(256),
-      switchToLocalAvailable: z.boolean().optional()
+      message: z.string().min(1).max(256)
     })
     .strict(),
   z
@@ -294,6 +303,9 @@ export type GatewayUpdateEvent = z.infer<typeof GatewayUpdateEventSchema>
 export interface GatewayApi {
   getDashboard(): Promise<GatewayDashboard>
   getModels(): Promise<GatewayModel[]>
+  getProviderConsents(): Promise<GatewayProviderConsentStatus[]>
+  grantProviderConsent(input: GatewayProviderConsentInput): Promise<GatewayProviderConsentStatus>
+  revokeProviderConsent(input: GatewayProviderConsentInput): Promise<GatewayProviderConsentStatus>
   getCompatibleEndpoint(): Promise<OpenAICompatibleEndpointView | null>
   configureCompatibleEndpoint(
     input: OpenAICompatibleEndpointInput

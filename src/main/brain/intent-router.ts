@@ -6,7 +6,6 @@ import {
   type BrainRouteInput,
   type BrainRouteResult
 } from '../../shared/brain'
-import type { OllamaAdapter } from '../gateway/adapters/ollama'
 import type { ToolPluginLoader, ModelToolDefinition } from '../tools/tool-runtime'
 import {
   ContentQuarantine,
@@ -14,6 +13,7 @@ import {
   type QuarantinedContent,
   type UntrustedContent
 } from './content-quarantine'
+import type { StructuredRequestContext, StructuredTextModel } from './structured-model'
 
 export interface MemorySearch {
   search(query: string, limit?: number): Promise<Array<{ content: string; kind?: string }>>
@@ -83,14 +83,14 @@ export class IntentRouter {
   readonly quarantine: ContentQuarantine
 
   constructor(
-    private readonly ollama: OllamaAdapter,
+    private readonly model: StructuredTextModel,
     private readonly tools: ToolPluginLoader,
     private readonly memory: MemorySearch,
     private readonly createId: () => string = randomUUID,
     private readonly now: () => Date = () => new Date(),
     quarantine?: ContentQuarantine
   ) {
-    this.quarantine = quarantine ?? new ContentQuarantine(ollama)
+    this.quarantine = quarantine ?? new ContentQuarantine(model)
   }
 
   get lastRouteSource(): IntentRouteSource {
@@ -150,18 +150,16 @@ export class IntentRouter {
     let taintedContent: QuarantinedContent[] = []
     if (untrustedContent.length > 0) {
       try {
-        taintedContent = await this.quarantine.summarizeMany(untrustedContent)
+        taintedContent = await this.quarantine.summarizeMany(untrustedContent, {
+          taskId: input.taskId
+        })
       } catch {
         return this.externalContentClarification()
       }
     }
 
     const selectedNames = new Set(decision.tools)
-    const customTestAllowlist =
-      originalAllowlist.size === 0 &&
-      decision.tools.length > 0 &&
-      decision.tools.every((name) => name.startsWith('test__'))
-    if (!customTestAllowlist && decision.tools.some((name) => !originalAllowlist.has(name))) {
+    if (decision.tools.some((name) => !originalAllowlist.has(name))) {
       return this.safePlanResult()
     }
     const selectedTools = availableTools.filter((tool) => selectedNames.has(tool.name))
@@ -223,17 +221,16 @@ export class IntentRouter {
     return this.plan(plannerPrompt, decision, selectedTools, input.taskId, {
       allowedToolNames: tainted
         ? requestedTools
-        : originalAllowlist.size > 0
-          ? originalAllowlist
-          : customTestAllowlist
-            ? selectedNames
-            : originalAllowlist,
+        : originalAllowlist,
       ...(tainted && expectedSteps ? { expectedSteps } : {}),
       maxTier: tainted ? 1 : 3,
       maxSteps: decision.route === 'single_tool' ? 1 : readOnlyIntent ? 3 : 5,
       tainted,
       readOnlyIntent
-    })
+    }, tainted ? {
+      taskId: input.taskId,
+      untrustedSources: [...new Set(untrustedContent.map(({ source }) => source))]
+    } : undefined)
   }
 
   private async classify(
@@ -248,7 +245,7 @@ export class IntentRouter {
     let correction = ''
     for (let attempt = 0; attempt < MAX_STRUCTURED_ATTEMPTS; attempt += 1) {
       try {
-        const content = await this.ollama.structuredChat(
+        const content = await this.model.structuredChat(
           correction ? `${basePrompt}\n\n${correction}` : basePrompt,
           schema
         )
@@ -284,15 +281,17 @@ export class IntentRouter {
     decision: RouteDecision,
     selectedTools: ModelToolDefinition[],
     taskId: string,
-    constraints: PlanConstraints
+    constraints: PlanConstraints,
+    requestContext?: StructuredRequestContext
   ): Promise<BrainRouteResult> {
     const schema = this.createPlannerSchema(selectedTools, decision)
     let correction = ''
     for (let attempt = 0; attempt < MAX_STRUCTURED_ATTEMPTS; attempt += 1) {
       try {
-        const content = await this.ollama.structuredChat(
+        const content = await this.model.structuredChat(
           correction ? `${basePrompt}\n\n${correction}` : basePrompt,
-          schema
+          schema,
+          requestContext
         )
         const proposed = PlanResponseSchema.parse(JSON.parse(content))
         const uniqueSteps = deduplicateSteps(proposed.steps)
@@ -368,11 +367,14 @@ export class IntentRouter {
     title: string,
     steps: ProposedStep[],
     taskId: string,
-    _allowedToolNames?: Set<string>
+    allowedToolNames: Set<string>
   ): BrainRouteResult {
     try {
       const uniqueSteps = deduplicateSteps(steps)
-      if (uniqueSteps.length !== 1) {
+      if (
+        uniqueSteps.length !== 1 ||
+        uniqueSteps.some((step) => !allowedToolNames.has(step.toolName))
+      ) {
         throw new Error('The deterministic plan used an unrequested or oversized plan.')
       }
       return this.buildValidatedPlan(intent, title, uniqueSteps, taskId)
@@ -831,20 +833,21 @@ function inferRequestedToolNames(text: string): string[] {
   }
   const path = extractPath(text)
   if (path) {
-    add('files__search', /\b(?:search|find)\b/)
+    add('files__search', /\b(?:search|find|locate|look for|look through|look up|track down)\b/)
     add('files__read', /\b(?:read|show the contents of|display the contents of)\b/)
     add('files__summarize', /\b(?:summarize|summary of|extractive summary)\b/)
   }
   add(
     'processes__performance',
     /\b(?:show|inspect|list|read|check|report|what|analyze)\b/,
-    /\b(cpu|memory|process(?:es)?|system performance)\b/i.test(text)
+    /\b(cpu|memory|process(?:es)?|system performance)\b/i.test(text) ||
+      isPerformanceRequest(text)
   )
 
   const timestamp = /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(text)
   add(
     'scheduler__create_reminder',
-    /\b(?:remind me|schedule a reminder|set a local reminder|create a reminder)\b/,
+    /\b(?:remind me|reminder to|add a reminder to|schedule a reminder|set a local reminder|create a reminder)\b/,
     timestamp
   )
 
@@ -855,7 +858,8 @@ function inferRequestedToolNames(text: string): string[] {
     add('system__close_app', /\b(?:close|ask .+ to close)\b/, !/\bclose all\b/i.test(text))
   }
 
-  const percent = /\b\d{1,3}\s*percent\b/i.test(text) || /\b\d{1,3}\s*%\b/.test(text)
+  const percent =
+    /\b\d{1,3}\s*percent\b/i.test(text) || /\b\d{1,3}\s*%(?!\w)/i.test(text)
   add(
     'system__set_volume',
     /\b(?:set|change|adjust|put|drop|lower|raise|turn|nudge|knock)\b/,

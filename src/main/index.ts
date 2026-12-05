@@ -9,6 +9,7 @@ import {
   dialog,
   globalShortcut,
   safeStorage,
+  net,
   Notification,
   desktopCapturer,
   screen
@@ -16,7 +17,7 @@ import {
 import type { IpcMainInvokeEvent, MenuItemConstructorOptions } from 'electron'
 import { join } from 'path'
 import { existsSync } from 'node:fs'
-import { mkdir } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { z } from 'zod'
@@ -40,11 +41,15 @@ import {
   GatewayKeyEnabledSchema,
   GatewayKeyIdSchema,
   GatewayModelSchema,
+  GatewayProviderConsentInputSchema,
+  GatewayProviderConsentStatusSchema,
   GatewayStreamEventSchema,
   GatewayUpdateEventSchema,
   OpenAICompatibleEndpointSchema,
   OpenAICompatibleEndpointViewSchema,
-  RotateGatewayKeySchema
+  RotateGatewayKeySchema,
+  type GatewayProviderId,
+  type GatewayStreamEvent
 } from '../shared/gateway'
 import {
   ChatCancelRequestSchema,
@@ -86,9 +91,14 @@ import {
   BrainRunInputSchema
 } from '../shared/brain'
 import type { BrainProgressEvent } from '../shared/brain'
-import { AuditVerificationSchema, SettingsSchema, type Settings } from '../shared/settings'
+import {
+  AuditVerificationSchema,
+  PortableSettingsSchema,
+  SettingsExportSchema,
+  SettingsSchema,
+  type Settings
+} from '../shared/settings'
 import { GeminiAdapter } from './gateway/adapters/gemini'
-import { OllamaAdapter } from './gateway/adapters/ollama'
 import { OpenAICompatibleAdapter } from './gateway/adapters/openai-compatible'
 import { GatewayKeyVault } from './gateway/key-vault'
 import { GatewayService } from './gateway/service'
@@ -96,7 +106,7 @@ import { GatewayRequestRegistry } from './gateway/request-registry'
 import { ConversationChatService } from './conversation/chat-service'
 import {
   GEMINI_CHAT_PARAMS_SCHEMA,
-  OLLAMA_CHAT_PARAMS_SCHEMA,
+  GatewayPipelineError,
   OPENAI_COMPATIBLE_CHAT_PARAMS_SCHEMA
 } from './gateway/pipeline'
 import { ApprovalCoordinator } from './policy/approval-coordinator'
@@ -150,6 +160,8 @@ import {
 } from '../shared/code-agent-diff'
 import { isDevFakeCliEnabled } from './tools/code-agent/dev-fake-cli'
 import { VoiceCaptureManager } from './voice/voice-capture'
+import { OrbitalStatusService } from './orbital/orbital-status-service'
+import { OrbitalStatusSnapshotSchema } from '../shared/orbital-status'
 import {
   VoiceCaptionSchema,
   VoiceDeviceListSchema,
@@ -180,6 +192,7 @@ let trustedAppUrl: string | null = null
 let isQuitting = false
 let serviceShutdownPending = false
 let registeredHotkeys: Pick<Settings, 'killSwitchHotkey' | 'muteHotkey'> | null = null
+let unsubscribeOrbitalStatus: (() => void) | null = null
 
 const noArgumentsSchema = z.tuple([])
 const settingsArgumentsSchema = z.tuple([SettingsSchema])
@@ -193,6 +206,7 @@ const gatewayKeyIdArgumentsSchema = z.tuple([GatewayKeyIdSchema])
 const gatewayKeyEnabledArgumentsSchema = z.tuple([GatewayKeyEnabledSchema])
 const gatewayBudgetArgumentsSchema = z.tuple([GatewayBudgetSchema])
 const gatewayChatArgumentsSchema = z.tuple([GatewayChatRequestSchema])
+const gatewayProviderConsentArgumentsSchema = z.tuple([GatewayProviderConsentInputSchema])
 const conversationListArgumentsSchema = z.tuple([ConversationListQuerySchema])
 const conversationSearchArgumentsSchema = z.tuple([ConversationSearchSchema])
 const conversationRenameArgumentsSchema = z.tuple([ConversationRenameSchema])
@@ -217,6 +231,7 @@ const voiceMutedArgumentsSchema = z.tuple([z.boolean()])
 const killSwitch = new KillSwitch()
 const approvalCoordinator = new ApprovalCoordinator(randomUUID)
 const activeGatewayRequests = new GatewayRequestRegistry()
+const orbitalStatusService = new OrbitalStatusService(undefined, undefined, () => net.isOnline())
 
 const getPolicyState = (): PolicyState =>
   PolicyStateSchema.parse({
@@ -231,8 +246,30 @@ const broadcastPolicyState = (): void => {
   }
 }
 
+const broadcastOrbitalStatus = (snapshot: unknown): void => {
+  const validatedSnapshot = OrbitalStatusSnapshotSchema.parse(snapshot)
+  for (const window of BrowserWindow.getAllWindows()) {
+    if (!window.isDestroyed()) {
+      window.webContents.send('orbital:status-changed', validatedSnapshot)
+    }
+  }
+}
+
+const syncOrbitalHeartbeatVisibility = (): void => {
+  const hasVisibleWindow = BrowserWindow.getAllWindows().some(
+    (window) => !window.isDestroyed() && window.isVisible() && !window.isMinimized()
+  )
+  orbitalStatusService.setHeartbeatPaused(!hasVisibleWindow)
+}
+
+const handleOrbitalWindowShown = (): void => {
+  syncOrbitalHeartbeatVisibility()
+  orbitalStatusService.publishCurrentSnapshot()
+}
+
 const broadcastVoiceState = (state: VoiceState): void => {
   const validatedState = VoiceStateSchema.parse(state)
+  orbitalStatusService.setVoiceState(validatedState)
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('voice:state-changed', validatedState)
   }
@@ -253,6 +290,10 @@ export function publishVoiceCaption(rawCaption: unknown): void {
 }
 
 approvalCoordinator.subscribe(broadcastPolicyState)
+approvalCoordinator.subscribe(() => {
+  orbitalStatusService.setPendingApprovalCount(approvalCoordinator.listPending().length)
+})
+killSwitch.subscribe((enabled) => orbitalStatusService.setKillSwitchEnabled(enabled))
 
 const requireStore = (): LocalStore => {
   if (!localStore) throw new Error('Local storage is not initialized.')
@@ -386,6 +427,24 @@ const broadcastGatewayUpdate = (): void => {
   mainWindow.webContents.send('gateway:request-logged', event)
 }
 
+const trackGatewayStatusEvent = (provider: GatewayProviderId, event: GatewayStreamEvent): void => {
+  if (provider === 'ollama') return
+  if (event.type === 'done') {
+    orbitalStatusService.recordProviderResponse(provider, true)
+  } else if (
+    event.type === 'error' &&
+    (event.code === 'network_error' || event.code === 'provider_unavailable')
+  ) {
+    orbitalStatusService.recordProviderResponse(provider, false)
+  } else if (event.type === 'tool-status') {
+    if (event.status === 'started') {
+      orbitalStatusService.startOperation(event.jobId, 'acting')
+    } else {
+      orbitalStatusService.finishOperation(event.jobId, event.status === 'failed')
+    }
+  }
+}
+
 const broadcastToolJob = (job: z.infer<typeof ToolJobSchema>): void => {
   const validatedJob = ToolJobSchema.parse(job)
   if (!mainWindow || mainWindow.isDestroyed()) return
@@ -475,13 +534,6 @@ const initializePolicyEngine = (): void => {
         description: 'Send the visible chat prompt to Google Gemini for processing.',
         tier: 3,
         inputSchema: GEMINI_CHAT_PARAMS_SCHEMA
-      },
-      {
-        id: 'ollama-chat',
-        name: 'Run chat with local Ollama',
-        description: 'Process the visible chat prompt using Ollama on this computer.',
-        tier: 0,
-        inputSchema: OLLAMA_CHAT_PARAMS_SCHEMA
       },
       {
         id: 'openai-compatible-chat',
@@ -600,23 +652,23 @@ const initializeGatewayService = (): void => {
     new GatewayKeyVault(store, safeStorage, randomUUID),
     requirePolicyEngine(),
     new GeminiAdapter(),
-    new OllamaAdapter(),
     broadcastGatewayUpdate,
     () => new Date(),
     requireToolPluginLoader(),
-    new OpenAICompatibleAdapter()
+    new OpenAICompatibleAdapter(),
+    killSwitch
   )
   gatewayService = service
   conversationChatService = new ConversationChatService(store, service, randomUUID)
 }
 
 const initializeBrainService = (): void => {
-  const ollama = new OllamaAdapter()
-  const quarantine = new ContentQuarantine(ollama)
+  const cloudModel = requireGatewayService()
+  const quarantine = new ContentQuarantine(cloudModel)
   contentQuarantine = quarantine
-  const memory = new BrainMemoryService(requireStore(), (text) => ollama.embed(text), randomUUID)
+  const memory = new BrainMemoryService(requireStore())
   const router = new IntentRouter(
-    ollama,
+    cloudModel,
     requireToolPluginLoader(),
     memory,
     randomUUID,
@@ -675,6 +727,11 @@ const initializeCodeAgentTaskService = async (): Promise<void> => {
     },
     onTaskChanged: (task) => {
       const validatedTask = CodeAgentTaskSchema.parse(task)
+      if (validatedTask.status === 'running' || validatedTask.status === 'cancelling') {
+        orbitalStatusService.startOperation(validatedTask.id, 'acting')
+      } else {
+        orbitalStatusService.finishOperation(validatedTask.id, validatedTask.status === 'failed')
+      }
       for (const window of BrowserWindow.getAllWindows()) {
         if (!window.isDestroyed()) window.webContents.send('code-agent:task-changed', validatedTask)
       }
@@ -743,6 +800,7 @@ const setKillSwitch = (enabled: boolean): PolicyState => {
     for (const request of activeGatewayRequests.cancelAll()) {
       approvalCoordinator.cancelTask(request.taskId)
     }
+    gatewayService?.abortInternalRequests()
     updateTrayMenu()
     broadcastPolicyState()
     requireStore().appendAuditEntry('policy.kill_switch', { enabled: true })
@@ -843,9 +901,73 @@ const registerStorageIpc = (): void => {
     }
   )
 
+  ipcMain.handle(
+    'settings:export-portable',
+    async (event: IpcMainInvokeEvent, ...args: unknown[]): Promise<boolean> => {
+      requireTrustedMainWindow(event)
+      noArgumentsSchema.parse(args)
+      if (!mainWindow || mainWindow.isDestroyed()) throw new Error('ORBIT window is unavailable.')
+      const result = await dialog.showSaveDialog(mainWindow, {
+        title: 'Export portable settings',
+        defaultPath: 'orbit-settings.json',
+        filters: [{ name: 'JSON settings', extensions: ['json'] }]
+      })
+      if (result.canceled || !result.filePath) return false
+      const transfer = SettingsExportSchema.parse({
+        format: 'orbit-settings',
+        version: 1,
+        settings: PortableSettingsSchema.parse(requireStore().getSettings())
+      })
+      await writeFile(result.filePath, JSON.stringify(transfer, null, 2), {
+        encoding: 'utf8',
+        flag: 'w'
+      })
+      return true
+    }
+  )
+
+  ipcMain.handle(
+    'settings:import-portable',
+    async (event: IpcMainInvokeEvent, ...args: unknown[]): Promise<Settings | null> => {
+      requireTrustedMainWindow(event)
+      noArgumentsSchema.parse(args)
+      if (!mainWindow || mainWindow.isDestroyed()) throw new Error('ORBIT window is unavailable.')
+      const result = await dialog.showOpenDialog(mainWindow, {
+        title: 'Import portable settings',
+        filters: [{ name: 'JSON settings', extensions: ['json'] }],
+        properties: ['openFile']
+      })
+      if (result.canceled || result.filePaths.length === 0) return null
+      const source = result.filePaths[0]
+      if (!source) return null
+      const file = await readFile(source)
+      if (file.byteLength > 65_536) throw new Error('Settings files must be at most 64 KiB.')
+      const transfer = SettingsExportSchema.parse(JSON.parse(file.toString('utf8')))
+      const current = SettingsSchema.parse(requireStore().getSettings())
+      return SettingsSchema.parse(
+        await saveSettings(SettingsSchema.parse({ ...current, ...transfer.settings }))
+      )
+    }
+  )
+
   ipcMain.handle('audit:verify', (_event: IpcMainInvokeEvent, ...args: unknown[]) => {
     noArgumentsSchema.parse(args)
     return AuditVerificationSchema.parse(requireStore().verifyAuditLog())
+  })
+}
+
+const registerOrbitalIpc = (): void => {
+  ipcMain.handle('orbital:get-status', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    noArgumentsSchema.parse(args)
+    return OrbitalStatusSnapshotSchema.parse(orbitalStatusService.getSnapshot())
+  })
+
+  ipcMain.handle('orbital:dismiss-error', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    noArgumentsSchema.parse(args)
+    orbitalStatusService.dismissError()
+    return z.undefined().parse(undefined)
   })
 }
 
@@ -1036,14 +1158,51 @@ const registerGatewayIpc = (): void => {
   ipcMain.handle('gateway:get-dashboard', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
     requireTrustedMainWindow(event)
     noArgumentsSchema.parse(args)
-    return GatewayDashboardSchema.parse(await requireGatewayService().getDashboard())
+    const gateway = requireGatewayService()
+    const dashboard = GatewayDashboardSchema.parse(await gateway.getDashboard())
+    orbitalStatusService.recordGatewayDashboard(dashboard, gateway.getCompatibleEndpoint())
+    return dashboard
   })
 
   ipcMain.handle('gateway:get-models', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
     requireTrustedMainWindow(event)
     noArgumentsSchema.parse(args)
-    return z.array(GatewayModelSchema).parse(await requireGatewayService().getModels())
+    const models = z.array(GatewayModelSchema).parse(await requireGatewayService().getModels())
+    return models
   })
+
+  ipcMain.handle(
+    'gateway:get-provider-consents',
+    (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+      requireTrustedMainWindow(event)
+      noArgumentsSchema.parse(args)
+      return z
+        .array(GatewayProviderConsentStatusSchema)
+        .parse(requireGatewayService().getProviderConsents())
+    }
+  )
+
+  ipcMain.handle(
+    'gateway:grant-provider-consent',
+    (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+      requireTrustedMainWindow(event)
+      const [input] = gatewayProviderConsentArgumentsSchema.parse(args)
+      return GatewayProviderConsentStatusSchema.parse(
+        requireGatewayService().grantProviderConsent(input)
+      )
+    }
+  )
+
+  ipcMain.handle(
+    'gateway:revoke-provider-consent',
+    (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+      requireTrustedMainWindow(event)
+      const [input] = gatewayProviderConsentArgumentsSchema.parse(args)
+      return GatewayProviderConsentStatusSchema.parse(
+        requireGatewayService().revokeProviderConsent(input)
+      )
+    }
+  )
 
   ipcMain.handle(
     'gateway:get-compatible-endpoint',
@@ -1107,15 +1266,30 @@ const registerGatewayIpc = (): void => {
         ownerId: event.sender.id,
         conversationId: null
       })
+      orbitalStatusService.setProviderAvailability('openai-compatible', true, 'unknown')
+      orbitalStatusService.startOperation(taskId, 'thinking')
+      let failed = false
       try {
-        return CompatibleProviderTestResultSchema.parse(
+        const result = CompatibleProviderTestResultSchema.parse(
           await requireGatewayService().testCompatibleConnection(keyId, {
             requestId,
             taskId,
             signal: active.controller.signal
           })
         )
+        orbitalStatusService.recordProviderResponse('openai-compatible', true)
+        return result
+      } catch (error) {
+        if (
+          error instanceof GatewayPipelineError &&
+          (error.code === 'network_error' || error.code === 'provider_unavailable')
+        ) {
+          orbitalStatusService.recordProviderResponse('openai-compatible', false)
+        }
+        failed = true
+        throw error
       } finally {
+        orbitalStatusService.finishOperation(taskId, failed)
         activeGatewayRequests.finish(requestId, event.sender.id)
       }
     }
@@ -1131,6 +1305,19 @@ const registerGatewayIpc = (): void => {
     requireTrustedMainWindow(event)
     const [{ keyId }] = gatewayKeyIdArgumentsSchema.parse(args)
     const key = await requireGatewayService().validateKey(keyId)
+    const availability =
+      key.health === 'healthy'
+        ? 'reachable'
+        : key.health === 'unavailable' || key.health === 'invalid'
+          ? 'unreachable'
+          : 'unknown'
+    if (key.provider === 'openai-compatible') {
+      orbitalStatusService.setProviderAvailability(
+        key.provider,
+        key.status === 'enabled',
+        availability
+      )
+    }
     return GatewayKeySchema.parse(key)
   })
 
@@ -1172,21 +1359,31 @@ const registerGatewayIpc = (): void => {
         ownerId: event.sender.id,
         conversationId: null
       })
+      if (request.provider === 'openai-compatible') {
+        orbitalStatusService.setProviderAvailability(request.provider, true, 'unknown')
+      }
+      orbitalStatusService.startOperation(request.requestId, 'thinking')
       let terminalSent = false
+      let operationFailed = false
       try {
         await requireGatewayService().streamChat(
           request,
           (streamEvent) => {
             const validatedEvent = GatewayStreamEventSchema.parse(streamEvent)
+            trackGatewayStatusEvent(request.provider, validatedEvent)
             if (validatedEvent.type === 'done' || validatedEvent.type === 'error') {
               terminalSent = true
             }
+            if (validatedEvent.type === 'error') operationFailed = true
             if (!event.sender.isDestroyed()) {
               event.sender.send('gateway:chat:event', validatedEvent)
             }
           },
           { allowTools: false, signal: active.controller.signal }
         )
+      } catch (error) {
+        operationFailed = true
+        throw error
       } finally {
         const result = activeGatewayRequests.finish(request.requestId, event.sender.id)
         if (result === 'cancelled' && !terminalSent && !event.sender.isDestroyed()) {
@@ -1200,6 +1397,7 @@ const registerGatewayIpc = (): void => {
             })
           )
         }
+        orbitalStatusService.finishOperation(request.requestId, operationFailed)
       }
       z.undefined().parse(undefined)
     }
@@ -1359,7 +1557,10 @@ const registerChatIpc = (): void => {
       ownerId: event.sender.id,
       conversationId: request.conversationId
     })
+    orbitalStatusService.setProviderAvailability(request.provider, true, 'unknown')
+    orbitalStatusService.startOperation(request.requestId, 'thinking')
     let terminalSent = false
+    let operationFailed = false
     const emit = (rawEvent: ConversationStreamEvent): void => {
       const streamEvent = ConversationStreamEventSchema.parse(rawEvent)
       if (
@@ -1368,6 +1569,16 @@ const registerChatIpc = (): void => {
         streamEvent.type === 'stopped'
       ) {
         terminalSent = true
+      }
+      if (streamEvent.type === 'error') {
+        operationFailed = true
+        if (streamEvent.code === 'network_error' || streamEvent.code === 'provider_unavailable') {
+          orbitalStatusService.recordProviderResponse(request.provider, false)
+        }
+      } else if (streamEvent.type === 'done') {
+        orbitalStatusService.recordProviderResponse(request.provider, true)
+      } else if (streamEvent.type === 'tool-status') {
+        trackGatewayStatusEvent(request.provider, streamEvent)
       }
       if (!event.sender.isDestroyed()) event.sender.send('chat:event', streamEvent)
     }
@@ -1380,6 +1591,7 @@ const registerChatIpc = (): void => {
         emit
       )
     } catch (error) {
+      operationFailed = true
       const finish = activeGatewayRequests.finish(request.requestId, event.sender.id)
       if (!terminalSent) {
         if (finish === 'cancelled') {
@@ -1410,6 +1622,7 @@ const registerChatIpc = (): void => {
           })
         }
       }
+      orbitalStatusService.finishOperation(request.requestId, operationFailed)
       z.undefined().parse(undefined)
     }
   })
@@ -1425,23 +1638,51 @@ const registerBrainIpc = (): void => {
   ipcMain.handle('brain:chat', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
     requireTrustedMainWindow(event)
     const [input] = z.tuple([BrainRouteInputSchema]).parse(args)
-    await requireBrainService().chat(input, (progress: BrainProgressEvent) => {
-      if (!event.sender.isDestroyed()) {
-        event.sender.send('brain:progress', BrainProgressEventSchema.parse(progress))
-      }
-    })
-    return z.undefined().parse(undefined)
+    orbitalStatusService.startOperation(input.requestId, 'thinking')
+    let failed = false
+    try {
+      await requireBrainService().chat(input, (progress: BrainProgressEvent) => {
+        const validatedProgress = BrainProgressEventSchema.parse(progress)
+        if (validatedProgress.type === 'chat-error') failed = true
+        if (!event.sender.isDestroyed()) {
+          event.sender.send('brain:progress', validatedProgress)
+        }
+      })
+      return z.undefined().parse(undefined)
+    } catch (error) {
+      failed = true
+      throw error
+    } finally {
+      orbitalStatusService.finishOperation(input.requestId, failed)
+    }
   })
 
   ipcMain.handle('brain:run-plan', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
     requireTrustedMainWindow(event)
     const [{ planId }] = z.tuple([BrainRunInputSchema]).parse(args)
-    await requireBrainService().runPlan(planId, (progress: BrainProgressEvent) => {
-      if (!event.sender.isDestroyed()) {
-        event.sender.send('brain:progress', BrainProgressEventSchema.parse(progress))
-      }
-    })
-    return z.undefined().parse(undefined)
+    orbitalStatusService.startOperation(planId, 'thinking')
+    let failed = false
+    try {
+      await requireBrainService().runPlan(planId, (progress: BrainProgressEvent) => {
+        const validatedProgress = BrainProgressEventSchema.parse(progress)
+        if (validatedProgress.type === 'step-started') {
+          orbitalStatusService.setOperationActivity(planId, 'acting')
+        } else if (validatedProgress.type === 'step-succeeded') {
+          orbitalStatusService.setOperationActivity(planId, 'thinking')
+        } else if (validatedProgress.type === 'run-failed') {
+          failed = true
+        }
+        if (!event.sender.isDestroyed()) {
+          event.sender.send('brain:progress', validatedProgress)
+        }
+      })
+      return z.undefined().parse(undefined)
+    } catch (error) {
+      failed = true
+      throw error
+    } finally {
+      orbitalStatusService.finishOperation(planId, failed)
+    }
   })
 
   ipcMain.handle('brain:cancel-plan', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
@@ -1764,6 +2005,10 @@ function createWindow(): void {
   })
 
   mainWindow = window
+  window.on('show', handleOrbitalWindowShown)
+  window.on('hide', syncOrbitalHeartbeatVisibility)
+  window.on('minimize', syncOrbitalHeartbeatVisibility)
+  window.on('restore', syncOrbitalHeartbeatVisibility)
   const rendererUrl = is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined
   trustedAppUrl = rendererUrl ?? pathToFileURL(join(__dirname, '../renderer/index.html')).href
 
@@ -1841,6 +2086,7 @@ if (!hasSingleInstanceLock) {
       initializeBrainService()
       await initializeCodeAgentTaskService()
       registerStorageIpc()
+      registerOrbitalIpc()
       registerPolicyIpc()
       registerCodeAgentIpc()
       registerGatewayIpc()
@@ -1850,6 +2096,7 @@ if (!hasSingleInstanceLock) {
       registerVoiceIpc()
       registerToolsIpc()
       registerSystemIpc()
+      unsubscribeOrbitalStatus = orbitalStatusService.subscribe(broadcastOrbitalStatus)
       createTray()
       try {
         registerGlobalHotkeys(requireStore().getSettings())
@@ -1895,6 +2142,9 @@ app.on('before-quit', (event) => {
   }
   brainService?.cancelAllPlans()
   brainService = null
+  unsubscribeOrbitalStatus?.()
+  unsubscribeOrbitalStatus = null
+  orbitalStatusService.dispose()
   approvalCoordinator.cancelPending()
   isQuitting = true
   globalShortcut.unregisterAll()

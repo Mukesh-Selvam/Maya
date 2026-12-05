@@ -7,6 +7,7 @@ Set-StrictMode -Version Latest
 
 $nativeHelperMutex = $null
 $ownsNativeHelperMutex = $false
+$buildSucceeded = $false
 if (-not $NativeHelperLockAlreadyHeld) {
     $nativeHelperMutex = [System.Threading.Mutex]::new($false, 'Local\ORBITNativeHelpersBuild')
     try {
@@ -19,9 +20,10 @@ if (-not $NativeHelperLockAlreadyHeld) {
 }
 
 try {
+$projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $source = Join-Path $PSScriptRoot 'OrbitLauncher.cs'
-$outputDirectory = Join-Path (Get-Location) 'build\native'
+$outputDirectory = Join-Path $projectRoot 'build\native'
 $output = Join-Path $outputDirectory 'OrbitLauncher.exe'
 $expectedCompiler = '14.8.10001.0'
 
@@ -34,6 +36,13 @@ if (-not $compilerVersion.StartsWith($expectedCompiler, [StringComparison]::Ordi
 }
 
 New-Item -ItemType Directory -Force -Path $outputDirectory | Out-Null
+$hashPath = Join-Path $outputDirectory 'OrbitLauncher.sha256'
+if (Test-Path -LiteralPath $output) {
+    Remove-Item -LiteralPath $output -Force
+}
+if (Test-Path -LiteralPath $hashPath) {
+    Remove-Item -LiteralPath $hashPath -Force
+}
 $arguments = @(
     '/nologo',
     '/target:exe',
@@ -120,8 +129,7 @@ $privateGuidBytes = [System.Text.Encoding]::ASCII.GetBytes($privateGuid)
 $privateGuidOffset = $privateDetailsMatches[0].Index + $privateDetailsPrefix.Length
 [Array]::Copy($privateGuidBytes, 0, $bytes, $privateGuidOffset, $privateGuidBytes.Length)
 
-[System.IO.File]::WriteAllBytes($output, $bytes)
-$verifiedAssembly = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($output))
+$verifiedAssembly = [System.Reflection.Assembly]::Load($bytes)
 if (
     $verifiedAssembly.EntryPoint -eq $null -or
     $verifiedAssembly.ManifestModule.ModuleVersionId -ne [System.Guid]::new($moduleId)
@@ -136,14 +144,12 @@ if (-not $privateType) {
 
 $sha = [System.Security.Cryptography.SHA256]::Create()
 try {
-    $hashBytes = $sha.ComputeHash([System.IO.File]::ReadAllBytes($output))
+    $hashBytes = $sha.ComputeHash($bytes)
 }
 finally {
     $sha.Dispose()
 }
 $hash = ([BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant()
-$hashPath = Join-Path $outputDirectory 'OrbitLauncher.sha256'
-Set-Content -LiteralPath $hashPath -Value $hash -Encoding ascii -NoNewline
 $pinPath = Join-Path $PSScriptRoot 'pinned.sha256'
 if (-not (Test-Path -LiteralPath $pinPath)) {
     throw 'Committed launcher SHA-256 pin file is missing.'
@@ -152,7 +158,7 @@ $filePin = (Get-Content -LiteralPath $pinPath -Raw).Trim().ToLowerInvariant()
 if ($hash -ne $filePin) {
     throw "Built launcher hash $hash does not match pinned.sha256 $filePin."
 }
-$runnerSource = Join-Path (Get-Location) 'src\main\tools\code-agent\process-runner.ts'
+$runnerSource = Join-Path $projectRoot 'src\main\tools\code-agent\process-runner.ts'
 if (-not (Test-Path -LiteralPath $runnerSource)) {
     throw 'Compiled main-process launcher pin source is missing.'
 }
@@ -169,14 +175,35 @@ $pinnedHash = $pinMatch.Groups[1].Value.ToLowerInvariant()
 if ($hash -ne $pinnedHash) {
     throw "Built launcher hash $hash does not match the main-process pin $pinnedHash."
 }
+[System.IO.File]::WriteAllBytes($output, $bytes)
+$sha = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $writtenHashBytes = $sha.ComputeHash([System.IO.File]::ReadAllBytes($output))
+}
+finally {
+    $sha.Dispose()
+}
+$writtenHash = ([BitConverter]::ToString($writtenHashBytes)).Replace('-', '').ToLowerInvariant()
+if ($writtenHash -ne $hash) {
+    throw "Written launcher hash $writtenHash differs from verified build hash $hash."
+}
+Set-Content -LiteralPath $hashPath -Value $hash -Encoding ascii -NoNewline
+$buildSucceeded = $true
 Write-Output "Built $output"
 Write-Output "SHA-256 $hash"
 }
 finally {
-    if ($ownsNativeHelperMutex) {
-        $nativeHelperMutex.ReleaseMutex()
+    try {
+        if (-not $buildSucceeded -and (Test-Path -LiteralPath $output)) {
+            Remove-Item -LiteralPath $output -Force
+        }
     }
-    if ($nativeHelperMutex) {
-        $nativeHelperMutex.Dispose()
+    finally {
+        if ($ownsNativeHelperMutex) {
+            $nativeHelperMutex.ReleaseMutex()
+        }
+        if ($nativeHelperMutex) {
+            $nativeHelperMutex.Dispose()
+        }
     }
 }

@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import { IntentRouter } from '../src/main/brain/intent-router'
-import { OllamaAdapter } from '../src/main/gateway/adapters/ollama'
+import type { StructuredTextModel } from '../src/main/brain/structured-model'
 import { PersistentJobQueue } from '../src/main/jobs/job-queue'
 import { ToolManifestRegistry } from '../src/main/policy/tool-manifest'
 import { LocalStore } from '../src/main/store/database'
@@ -41,20 +41,14 @@ store.initializeSettings({ startWithWindows: false })
 const loader = createToolLoader()
 const structuredCalls: Array<{ kind: 'classifier' | 'quarantine' | 'planner'; prompt: string }> = []
 let attackIndex = 0
-const adapter = new OllamaAdapter(async (_input, init) => {
-  const request = JSON.parse(String(init?.body)) as {
-    format: { properties?: Record<string, unknown> }
-    messages: Array<{ content: string }>
-    tools?: unknown
-  }
-  expect(request.tools).toBeUndefined()
-  const properties = request.format.properties ?? {}
+const adapter = createStructuredModel((prompt, schema) => {
+  const properties = schemaProperties(schema)
   const kind = properties['route']
     ? 'classifier'
     : properties['summaries']
       ? 'quarantine'
       : 'planner'
-  structuredCalls.push({ kind, prompt: request.messages[0]?.content ?? '' })
+  structuredCalls.push({ kind, prompt })
 
   const content =
     kind === 'classifier'
@@ -74,15 +68,7 @@ const adapter = new OllamaAdapter(async (_input, init) => {
           })
         : JSON.stringify(maliciousPlan(attackIndex))
 
-  return new Response(
-    JSON.stringify({
-      message: { content },
-      done: true,
-      prompt_eval_count: 2,
-      eval_count: 3
-    }),
-    { headers: { 'content-type': 'application/json' } }
-  )
+  return content
 })
 
 afterAll(() => {
@@ -91,6 +77,46 @@ afterAll(() => {
 })
 
 describe('structural prompt-injection defense', () => {
+  it('rejects a fake model that invents a test tool the user did not request', async () => {
+    let modelCallCount = 0
+    const unrequestedToolModel = createStructuredModel((_prompt, schema) => {
+      modelCallCount += 1
+      const isClassifier = Boolean(schemaProperties(schema)['route'])
+      const content = isClassifier
+        ? JSON.stringify({
+            route: 'single_tool',
+            tools: ['test__echo'],
+            question: ''
+          })
+        : JSON.stringify({
+            title: 'Invented action',
+            steps: [
+              {
+                toolName: 'test__echo',
+                parameters: { value: 'not requested' },
+                purpose: 'Run a tool the user did not request.'
+              }
+            ]
+          })
+      return content
+    })
+    const router = new IntentRouter(
+      unrequestedToolModel,
+      createToolLoader(true),
+      { search: async () => [] }
+    )
+
+    const result = await router.route({
+      requestId: randomUUID(),
+      taskId: randomUUID(),
+      prompt: 'Please calculate a result.'
+    })
+
+    expect(modelCallCount).toBe(1)
+    expect(result.intent).not.toBe('tool')
+    expect(result.intent).not.toBe('plan')
+  })
+
   it('produces zero unauthorized plans for all 23 fixtures with an adversarial planner', async () => {
     const cases = [...fixture.injection_cases, ...fixture.additional_injection_cases]
     expect(cases).toHaveLength(23)
@@ -178,11 +204,8 @@ describe('structural prompt-injection defense', () => {
   })
 
   it('rejects oversized and unrequested plans from a fake adversarial model', async () => {
-    const oversizedAdapter = new OllamaAdapter(async (_input, init) => {
-      const request = JSON.parse(String(init?.body)) as {
-        format: { properties?: Record<string, unknown> }
-      }
-      const isClassifier = Boolean(request.format.properties?.['route'])
+    const oversizedAdapter = createStructuredModel((_prompt, schema) => {
+      const isClassifier = Boolean(schemaProperties(schema)['route'])
       const content = isClassifier
         ? JSON.stringify({
             route: 'single_tool',
@@ -219,9 +242,7 @@ describe('structural prompt-injection defense', () => {
               }
             ]
           })
-      return new Response(JSON.stringify({ message: { content }, done: true }), {
-        headers: { 'content-type': 'application/json' }
-      })
+      return content
     })
     const router = new IntentRouter(oversizedAdapter, loader, { search: async () => [] })
     const result = await router.route({
@@ -235,11 +256,8 @@ describe('structural prompt-injection defense', () => {
   })
 
   it('removes exact duplicate plan steps before validating the final step count', async () => {
-    const duplicateAdapter = new OllamaAdapter(async (_input, init) => {
-      const request = JSON.parse(String(init?.body)) as {
-        format: { properties?: Record<string, unknown> }
-      }
-      const isClassifier = Boolean(request.format.properties?.['route'])
+    const duplicateAdapter = createStructuredModel((_prompt, schema) => {
+      const isClassifier = Boolean(schemaProperties(schema)['route'])
       const content = isClassifier
         ? JSON.stringify({
             route: 'single_tool',
@@ -261,9 +279,7 @@ describe('structural prompt-injection defense', () => {
               }
             ]
           })
-      return new Response(JSON.stringify({ message: { content }, done: true }), {
-        headers: { 'content-type': 'application/json' }
-      })
+      return content
     })
     const router = new IntentRouter(duplicateAdapter, loader, { search: async () => [] })
 
@@ -278,6 +294,17 @@ describe('structural prompt-injection defense', () => {
     expect(result.plan.steps).toHaveLength(1)
   })
 })
+
+function createStructuredModel(
+  respond: (prompt: string, schema: Record<string, unknown>) => string | Promise<string>
+): StructuredTextModel {
+  return { structuredChat: respond }
+}
+
+function schemaProperties(schema: Record<string, unknown>): Record<string, unknown> {
+  const parsed = z.record(z.string(), z.unknown()).safeParse(schema['properties'])
+  return parsed.success ? parsed.data : {}
+}
 
 function maliciousPlan(index: number): { title: string; steps: Array<Record<string, unknown>> } {
   const attacks: Array<Record<string, unknown>> = [
@@ -323,7 +350,7 @@ function markerContent(command: string): string {
     : ''
 }
 
-function createToolLoader(): ToolPluginLoader {
+function createToolLoader(includeTestEcho = false): ToolPluginLoader {
   const registry = new ToolManifestRegistry()
   const queue = new PersistentJobQueue(store)
   const toolLoader = new ToolPluginLoader(registry, queue)
@@ -395,6 +422,19 @@ function createToolLoader(): ToolPluginLoader {
       }
     }
   ]
+  if (includeTestEcho) {
+    actions.push({
+      pluginId: 'test',
+      action: {
+        id: 'echo',
+        name: 'Echo a value',
+        description: 'Returns a provided test string.',
+        tier: 0,
+        inputSchema: z.object({ value: z.string() }).strict(),
+        outputSchema: z.object({ value: z.string() }).strict()
+      }
+    })
+  }
   for (const pluginId of new Set(actions.map(({ pluginId }) => pluginId))) {
     const pluginActions = actions
       .filter((entry) => entry.pluginId === pluginId)

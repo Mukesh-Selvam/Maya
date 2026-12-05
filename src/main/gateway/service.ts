@@ -1,55 +1,69 @@
 import { randomUUID } from 'node:crypto'
 import {
+  AddGatewayKeySchema,
   AddCompatibleGatewayKeySchema,
   GatewayChatRequestSchema,
   GatewayModelSchema,
   OpenAICompatibleEndpointSchema,
   OpenAICompatibleEndpointViewSchema,
+  GatewayProviderConsentInputSchema,
+  GatewayProviderConsentStatusSchema,
+  type GatewayChatRequest,
   type GatewayDashboard,
   type GatewayKey,
-  type GatewayModel
+  type GatewayModel,
+  type GatewayProviderConsentInput,
+  type GatewayProviderConsentStatus
 } from '../../shared/gateway'
 import { PolicyDeniedError, PolicyEngine } from '../policy/policy-engine'
+import { KillSwitch } from '../policy/kill-switch'
 import { LocalStore } from '../store/database'
-import { GEMINI_MODEL } from './adapters/gemini'
 import { GeminiAdapter } from './adapters/gemini'
-import { OLLAMA_MODEL } from './adapters/ollama'
-import { OllamaAdapter } from './adapters/ollama'
 import {
   OPENAI_COMPATIBLE_TEST_PROMPT,
   OpenAICompatibleAdapter
 } from './adapters/openai-compatible'
 import { GatewayKeyVault } from './key-vault'
 import {
-  GEMINI_CHAT_PARAMS_SCHEMA,
   GatewayPipeline,
   GatewayPipelineError,
+  GEMINI_CHAT_PARAMS_SCHEMA,
   OPENAI_COMPATIBLE_CHAT_PARAMS_SCHEMA,
-  type GatewayToolOptions,
-  OLLAMA_CHAT_PARAMS_SCHEMA
+  type GatewayToolOptions
 } from './pipeline'
 import type { GatewayStreamEvent } from '../../shared/gateway'
 import { GatewayProviderError } from './provider'
 import type { ToolPluginLoader } from '../tools/tool-runtime'
+import type { StructuredTextModel } from '../brain/structured-model'
+import type { StructuredRequestContext } from '../brain/structured-model'
+import type { UntrustedContentSource } from '../../shared/untrusted-content'
 
-export class GatewayService {
+export class GatewayService implements StructuredTextModel {
   private readonly pipeline: GatewayPipeline
+  private readonly internalRequests = new Set<AbortController>()
+  private readonly activeRequests = new Set<AbortController>()
 
   constructor(
     private readonly store: LocalStore,
     private readonly vault: GatewayKeyVault,
     private readonly policy: PolicyEngine,
     private readonly gemini: GeminiAdapter,
-    private readonly ollama: OllamaAdapter,
     private readonly onRequestLogged: (requestId: string) => void = () => {},
     private readonly now: () => Date = () => new Date(),
-    private readonly tools?: ToolPluginLoader,
-    private readonly compatible: OpenAICompatibleAdapter = new OpenAICompatibleAdapter()
+    _tools?: ToolPluginLoader,
+    private readonly compatible: OpenAICompatibleAdapter = new OpenAICompatibleAdapter(),
+    private readonly killSwitch: KillSwitch = new KillSwitch()
   ) {
+    this.killSwitch.subscribe((enabled) => {
+      if (!enabled) return
+      for (const controller of this.activeRequests) {
+        controller.abort(new GatewayPipelineError('kill_switch', 'The kill switch is engaged.'))
+      }
+    })
     this.pipeline = new GatewayPipeline(
       store,
       vault,
-      { gemini, ollama, openaiCompatible: compatible },
+      { gemini, openaiCompatible: compatible },
       onRequestLogged,
       { nowDate: now }
     )
@@ -62,67 +76,41 @@ export class GatewayService {
     dailyStart.setUTCHours(0, 0, 0, 0)
     const costs = this.store.getGatewayCostGroups(monthStart)
 
-    let ollamaHealth: GatewayDashboard['ollamaHealth'] = 'available'
-    try {
-      await this.ollama.validate()
-    } catch {
-      ollamaHealth = 'unavailable'
-    }
-
     return {
       keys: this.vault.listKeys(),
       requests: this.store.listGatewayRequests(),
       dailyCosts: this.store.listGatewayDailyCosts(dailyStart.toISOString()),
       costByProvider: costs.byProvider,
       costByTool: costs.byTool,
-      costByKey: costs.byKey,
-      ollamaHealth
+      costByKey: costs.byKey
     }
   }
 
   async getModels(): Promise<GatewayModel[]> {
     const models: GatewayModel[] = []
-    try {
-      await this.ollama.validate()
-      models.push(
-        GatewayModelSchema.parse({
-          id: 'ollama',
-          provider: 'ollama',
-          model: this.ollama.model,
-          keyIds: [],
-          localOnly: true,
-          requiresApproval: false
-        })
-      )
-    } catch (error) {
-      if (!(error instanceof GatewayProviderError)) throw error
-    }
-
-    const readyKeyIds = this.vault
+    const geminiKeyIds = this.vault
       .listKeys()
       .filter(
-        (key) => key.provider === 'gemini' && key.status === 'enabled' && key.health === 'healthy'
+        (key) =>
+          key.provider === 'gemini' &&
+          key.status === 'enabled' &&
+          key.health === 'healthy' &&
+          key.monthlyBudgetNanoUsd > 0
       )
       .map((key) => key.id)
-    if (readyKeyIds.length > 0) {
+    if (geminiKeyIds.length > 0) {
       models.push(
         GatewayModelSchema.parse({
-          id: 'gemini',
+          id: `gemini:${this.gemini.model}`,
           provider: 'gemini',
           model: this.gemini.model,
-          keyIds: readyKeyIds,
-          localOnly: false,
-          requiresApproval: true
+          keyIds: geminiKeyIds
         })
       )
     }
+
     const compatibleConfig = this.store.getOpenAICompatibleConfig()
-    if (
-      compatibleConfig &&
-      (compatibleConfig.freeNotBilled ||
-        (compatibleConfig.inputPriceNanoUsdPerMillion !== null &&
-          compatibleConfig.outputPriceNanoUsdPerMillion !== null))
-    ) {
+    if (compatibleConfig) {
       const compatibleKeyIds = this.vault
         .listKeys()
         .filter(
@@ -131,7 +119,10 @@ export class GatewayService {
             key.origin === compatibleConfig.origin &&
             key.status === 'enabled' &&
             key.health === 'healthy' &&
-            (key.monthlyBudgetNanoUsd > 0 || compatibleConfig.freeNotBilled)
+            (compatibleConfig.freeNotBilled || key.monthlyBudgetNanoUsd > 0) &&
+            (compatibleConfig.freeNotBilled ||
+              (compatibleConfig.inputPriceNanoUsdPerMillion !== null &&
+                compatibleConfig.outputPriceNanoUsdPerMillion !== null))
         )
         .map((key) => key.id)
       if (compatibleKeyIds.length > 0) {
@@ -140,14 +131,69 @@ export class GatewayService {
             id: `openai-compatible:${compatibleConfig.modelId}`,
             provider: 'openai-compatible',
             model: compatibleConfig.modelId,
-            keyIds: compatibleKeyIds,
-            localOnly: false,
-            requiresApproval: true
+            keyIds: compatibleKeyIds
           })
         )
       }
     }
     return models
+  }
+
+  getProviderConsents(): GatewayProviderConsentStatus[] {
+    const compatibleConfig = this.store.getOpenAICompatibleConfig()
+    const destinations = [
+      {
+        provider: 'gemini' as const,
+        origin: 'https://generativelanguage.googleapis.com',
+        modelId: this.gemini.model
+      },
+      ...(compatibleConfig
+        ? [
+            {
+              provider: 'openai-compatible' as const,
+              origin: compatibleConfig.origin,
+              modelId: compatibleConfig.modelId
+            }
+          ]
+        : [])
+    ]
+    return destinations.map((destination) => this.consentStatus(destination))
+  }
+
+  grantProviderConsent(rawInput: unknown): GatewayProviderConsentStatus {
+    const input = GatewayProviderConsentInputSchema.parse(rawInput)
+    const destination = this.resolveConsentDestination(input)
+    const grantedAt = this.now()
+    const expiresAt = new Date(grantedAt.getTime() + 30 * 24 * 60 * 60 * 1000)
+    this.store.grantGatewayProviderConsent({
+      ...destination,
+      grantedAt: grantedAt.toISOString(),
+      expiresAt: expiresAt.toISOString()
+    })
+    this.store.appendAuditEntry('gateway.provider_consent_granted', {
+      provider: input.provider,
+      origin: destination.origin,
+      modelId: input.modelId,
+      expiresAt: expiresAt.toISOString()
+    })
+    return this.consentStatus(destination)
+  }
+
+  revokeProviderConsent(rawInput: unknown): GatewayProviderConsentStatus {
+    const input = GatewayProviderConsentInputSchema.parse(rawInput)
+    const destination = this.resolveConsentDestination(input)
+    this.store.revokeGatewayProviderConsent(
+      input.provider,
+      destination.origin,
+      input.modelId,
+      this.now().toISOString()
+    )
+    this.store.appendAuditEntry('gateway.provider_consent_revoked', {
+      provider: input.provider,
+      origin: destination.origin,
+      modelId: input.modelId
+    })
+    return this.consentStatus(destination)
   }
 
   getCompatibleEndpoint(): ReturnType<typeof OpenAICompatibleEndpointViewSchema.parse> | null {
@@ -182,10 +228,13 @@ export class GatewayService {
 
   addCompatibleKey(rawInput: unknown): GatewayKey {
     const input = AddCompatibleGatewayKeySchema.parse(rawInput)
+    if (!this.store.getOpenAICompatibleConfig())
+      throw new GatewayPipelineError('provider_not_configured', 'Configure the provider first.')
     return this.vault.addCompatibleKey(input)
   }
 
   async listCompatibleModels(keyId: string): Promise<{ models: string[] }> {
+    this.assertKillSwitchOff()
     const config = this.store.getOpenAICompatibleConfig()
     if (!config)
       throw new GatewayPipelineError('provider_not_configured', 'Configure the provider first.')
@@ -194,6 +243,12 @@ export class GatewayService {
       throw new GatewayPipelineError(
         'key_origin_mismatch',
         'The selected key is bound to another provider origin.'
+      )
+    }
+    if (!this.hasValidProviderConsent('openai-compatible', config.origin, config.modelId)) {
+      throw new GatewayPipelineError(
+        'consent_required',
+        'Grant consent for this provider origin and model before loading its model list.'
       )
     }
     const secret = this.vault.getSecretForValidation(keyId, config.origin)
@@ -208,6 +263,7 @@ export class GatewayService {
     modelId: string
     mayCountAgainstUsage: true
   }> {
+    this.assertKillSwitchOff()
     const config = this.store.getOpenAICompatibleConfig()
     if (!config)
       throw new GatewayPipelineError('provider_not_configured', 'Configure the provider first.')
@@ -235,11 +291,11 @@ export class GatewayService {
       },
       { allowTools: false, source: 'test', signal: options.signal }
     )
-    if (options.signal?.aborted) {
-      throw options.signal.reason ?? new Error('The test connection was cancelled.')
-    }
     if (failure.value) {
       throw new GatewayPipelineError(failure.value.code, failure.value.message)
+    }
+    if (options.signal?.aborted) {
+      throw options.signal.reason ?? new Error('The test connection was cancelled.')
     }
     return {
       host: new URL(config.endpointUrl).hostname,
@@ -249,17 +305,50 @@ export class GatewayService {
   }
 
   addKey(input: unknown): GatewayKey {
-    return this.vault.addKey(input)
+    return this.vault.addKey(AddGatewayKeySchema.parse(input))
   }
 
   async validateKey(keyId: string): Promise<GatewayKey> {
+    this.assertKillSwitchOff()
     const key = this.vault.getKey(keyId)
+    if (key.provider === 'gemini') {
+      if (
+        !this.hasValidProviderConsent(
+          'gemini',
+          'https://generativelanguage.googleapis.com',
+          this.gemini.model
+        )
+      ) {
+        throw new GatewayPipelineError(
+          'consent_required',
+          'Grant consent for Google Gemini and this model before validating its key.'
+        )
+      }
+      const secret = this.vault.getSecretForValidation(keyId)
+      try {
+        await this.gemini.validate(secret)
+        return this.vault.setHealth(keyId, 'healthy', true)
+      } catch (error) {
+        const health =
+          error instanceof GatewayProviderError && error.code === 'invalid_key'
+            ? 'invalid'
+            : 'unavailable'
+        this.vault.setHealth(keyId, health, true)
+        throw error
+      }
+    }
     if (key.provider === 'openai-compatible') {
       const config = this.store.getOpenAICompatibleConfig()
       if (!config || key.origin !== config.origin) {
         throw new GatewayPipelineError(
           'key_origin_mismatch',
           'The key is bound to a different provider origin.'
+        )
+      }
+      if (!this.hasValidProviderConsent('openai-compatible', config.origin, config.modelId)) {
+        throw new GatewayPipelineError(
+          'consent_required',
+          'Grant consent for this provider origin and model before validating its key.'
         )
       }
       const secret = this.vault.getSecretForValidation(keyId, config.origin)
@@ -275,18 +364,7 @@ export class GatewayService {
         throw error
       }
     }
-    const secret = this.vault.getSecretForValidation(keyId)
-    try {
-      await this.gemini.validate(secret)
-      return this.vault.setHealth(keyId, 'healthy', true)
-    } catch (error) {
-      const health =
-        error instanceof GatewayProviderError && error.code === 'invalid_key'
-          ? 'invalid'
-          : 'unavailable'
-      this.vault.setHealth(keyId, health, true)
-      throw error
-    }
+    throw new GatewayPipelineError('provider_disabled', 'The selected provider is unavailable.')
   }
 
   rotateKey(keyId: string, secret: string): GatewayKey {
@@ -313,54 +391,31 @@ export class GatewayService {
       signal?: AbortSignal
       onStart?: () => void
       source?: 'typed' | 'voice' | 'test'
+      contentApproval?: {
+        sourceTypes: import('../../shared/untrusted-content').UntrustedContentSource[]
+      }
     } = {}
   ): Promise<void> {
     const request = GatewayChatRequestSchema.parse(rawRequest)
+    const requestController = new AbortController()
+    const abortFromCaller = (): void => {
+      requestController.abort(options.signal?.reason)
+    }
+    if (options.signal?.aborted) {
+      abortFromCaller()
+    } else {
+      options.signal?.addEventListener('abort', abortFromCaller, { once: true })
+    }
+    this.activeRequests.add(requestController)
     try {
-      if (request.provider === 'openai-compatible' && options.source === 'voice') {
+      this.assertKillSwitchOff()
+      if (options.source === 'voice') {
         throw new GatewayPipelineError(
           'voice_not_allowed',
-          'Voice-originated requests cannot be sent to a cloud-compatible provider.'
+          'Voice-originated requests cannot be sent to an online provider.'
         )
       }
-      if (request.provider === 'gemini') {
-        await this.policy.execute({
-          toolId: 'gateway',
-          actionId: 'gemini-chat',
-          taskId: request.taskId,
-          params: { keyId: request.keyId, prompt: request.prompt },
-          approvalDetails: request.prompt,
-          isCancelled: () => options.signal?.aborted === true,
-          execute: async (params) => {
-            const validated = GEMINI_CHAT_PARAMS_SCHEMA.parse(params)
-            options.onStart?.()
-            await this.pipeline.run(
-              { ...request, keyId: validated.keyId, prompt: validated.prompt },
-              emit,
-              options.allowTools === false ? undefined : this.toolOptions(request.taskId, 'gemini'),
-              options.signal
-            )
-          }
-        })
-      } else if (request.provider === 'ollama') {
-        await this.policy.execute({
-          toolId: 'gateway',
-          actionId: 'ollama-chat',
-          taskId: request.taskId,
-          params: { prompt: request.prompt },
-          isCancelled: () => options.signal?.aborted === true,
-          execute: async (params) => {
-            const validated = OLLAMA_CHAT_PARAMS_SCHEMA.parse(params)
-            options.onStart?.()
-            await this.pipeline.run(
-              { ...request, prompt: validated.prompt },
-              emit,
-              options.allowTools === false ? undefined : this.toolOptions(request.taskId, 'ollama'),
-              options.signal
-            )
-          }
-        })
-      } else {
+      if (request.provider === 'openai-compatible') {
         const config = this.store.getOpenAICompatibleConfig()
         if (!config) {
           throw new GatewayPipelineError(
@@ -374,100 +429,262 @@ export class GatewayService {
             'The configured model changed. Refresh the model list and try again.'
           )
         }
-        const approvalDetails = [
-          'Provider: OpenAI-compatible',
-          `Host: ${new URL(config.endpointUrl).hostname}`,
-          `Model ID: ${config.modelId}`,
-          '',
-          request.prompt
-        ].join('\n')
+      }
+      const config =
+        request.provider === 'openai-compatible'
+          ? this.store.getOpenAICompatibleConfig()
+          : undefined
+      const providerName =
+        request.provider === 'gemini' ? 'Google Gemini' : 'OpenAI-compatible provider'
+      const host = config
+        ? new URL(config.endpointUrl).hostname
+        : 'generativelanguage.googleapis.com'
+      const modelId = request.provider === 'gemini' ? this.gemini.model : request.modelId
+      const origin = config?.origin ?? 'https://generativelanguage.googleapis.com'
+      if (!this.hasValidProviderConsent(request.provider, origin, modelId)) {
+        this.store.recordGatewayRequest({
+          id: randomUUID(),
+          createdAt: this.now().toISOString(),
+          provider: request.provider,
+          model: modelId,
+          keyId: null,
+          tool: 'chat',
+          inputTokens: 0,
+          outputTokens: 0,
+          costNanoUsd: 0,
+          latencyMs: 0,
+          status: 'blocked',
+          errorCode: 'consent_required'
+        })
+        this.onRequestLogged(request.requestId)
+        throw new GatewayPipelineError(
+          'consent_required',
+          `Consent is required for ${providerName} at ${host} using model ${modelId}. Review it in Gateway.`
+        )
+      }
+      this.store.appendAuditEntry('gateway.provider_request', {
+        provider: request.provider,
+        origin,
+        modelId,
+        taskId: request.taskId
+      })
+      const execute = async (): Promise<void> => {
+        options.onStart?.()
+        await this.pipeline.run(request, emit, undefined, requestController.signal)
+      }
+      if (options.contentApproval?.sourceTypes.length) {
+        const sourceNames = options.contentApproval.sourceTypes
+          .map(sourceApprovalLabel)
+          .join(', ')
+        const params =
+          request.provider === 'gemini'
+            ? GEMINI_CHAT_PARAMS_SCHEMA.parse({ keyId: request.keyId, prompt: request.prompt })
+            : OPENAI_COMPATIBLE_CHAT_PARAMS_SCHEMA.parse({
+                keyId: request.keyId,
+                modelId: request.modelId,
+                prompt: request.prompt
+              })
         await this.policy.execute({
           toolId: 'gateway',
-          actionId: 'openai-compatible-chat',
+          actionId: request.provider === 'gemini' ? 'gemini-chat' : 'openai-compatible-chat',
           taskId: request.taskId,
-          params: {
-            keyId: request.keyId,
-            modelId: request.modelId,
-            prompt: request.prompt
-          },
-          approvalDetails,
-          isCancelled: () => options.signal?.aborted === true,
-          execute: async (params) => {
-            const validated = OPENAI_COMPATIBLE_CHAT_PARAMS_SCHEMA.parse(params)
-            options.onStart?.()
-            await this.pipeline.run(
-              { ...request, ...validated, provider: 'openai-compatible' },
-              emit,
-              undefined,
-              options.signal
-            )
-          }
+          params,
+          approvalDetails: [
+            `Source type: ${sourceNames}`,
+            `Provider: ${providerName}`,
+            `Host: ${host}`,
+            `Model ID: ${modelId}`,
+            '',
+            'Exact outbound text:',
+            request.prompt
+          ].join('\n'),
+          isCancelled: () => requestController.signal.aborted,
+          execute
         })
+      } else {
+        await execute()
       }
-
-      if (!options.signal?.aborted) emit({ requestId: request.requestId, type: 'done' })
+      if (!requestController.signal.aborted) emit({ requestId: request.requestId, type: 'done' })
     } catch (error) {
-      if (options.signal?.aborted) return
+      if (options.signal?.aborted && !this.killSwitch.isEnabled) return
       const code =
         error instanceof PolicyDeniedError
           ? error.reason
           : error instanceof GatewayPipelineError
             ? error.code
             : 'gateway_error'
-      if (error instanceof PolicyDeniedError) {
-        const model =
-          request.provider === 'gemini'
-            ? GEMINI_MODEL
-            : request.provider === 'ollama'
-              ? OLLAMA_MODEL
-              : request.modelId
-        this.store.recordGatewayRequest({
-          id: randomUUID(),
-          createdAt: this.now().toISOString(),
-          provider: request.provider,
-          model,
-          keyId: null,
-          tool: 'chat',
-          inputTokens: 0,
-          outputTokens: 0,
-          notBilledByProvider:
-            request.provider === 'openai-compatible' &&
-            this.store.getOpenAICompatibleConfig()?.freeNotBilled === true,
-          costNanoUsd: 0,
-          latencyMs: 0,
-          status: 'blocked',
-          errorCode: code
-        })
-        this.onRequestLogged(request.requestId)
-      }
       emit({
         requestId: request.requestId,
         type: 'error',
         code,
         message:
-          request.provider === 'openai-compatible'
-            ? redactGatewaySecrets(
-                error instanceof Error ? error.message : 'The compatible provider request failed.'
+          code === 'kill_switch'
+            ? 'The kill switch is engaged.'
+            : redactGatewaySecrets(
+                error instanceof Error
+                  ? error.message
+                  : 'The compatible provider request failed.'
               )
-            : error instanceof Error
-              ? error.message
-              : 'Orbit could not complete the request.',
-        ...(request.provider === 'openai-compatible' &&
-        code !== 'approval_rejected' &&
-        code !== 'cancelled' &&
-        code !== 'voice_not_allowed'
-          ? { switchToLocalAvailable: true }
-          : {})
       })
+    } finally {
+      this.activeRequests.delete(requestController)
+      options.signal?.removeEventListener('abort', abortFromCaller)
     }
   }
 
-  private toolOptions(
-    taskId: string,
-    provider: 'gemini' | 'ollama'
-  ): GatewayToolOptions | undefined {
-    if (!this.tools) return undefined
-    return createGatewayToolOptions(this.tools, taskId, provider)
+  async structuredChat(
+    prompt: string,
+    schema: Record<string, unknown>,
+    context: StructuredRequestContext = {}
+  ): Promise<string> {
+    const models = await this.getModels()
+    const model = models.find((candidate) => candidate.keyIds.length > 0)
+    const keyId = model?.keyIds[0]
+    if (!model || !keyId) {
+      throw new GatewayPipelineError(
+        'provider_unavailable',
+        'Connect, validate, and enable a healthy cloud model first.'
+      )
+    }
+    const outboundText = [
+      'Return only a JSON value matching this JSON Schema. Do not include Markdown fences.',
+      JSON.stringify(schema),
+      'Request:',
+      prompt
+    ].join('\n\n')
+
+    const controller = new AbortController()
+    this.internalRequests.add(controller)
+    const timeout = setTimeout(
+      () => controller.abort(new GatewayPipelineError('timeout', 'The request timed out.')),
+      90_000
+    )
+    timeout.unref?.()
+    let response = ''
+    const failure: { value: Extract<GatewayStreamEvent, { type: 'error' }> | null } = {
+      value: null
+    }
+    try {
+      await this.streamChat(
+        structuredRequest(model, keyId, outboundText, context.taskId),
+        (event) => {
+          if (event.type === 'delta') response += event.text
+          else if (event.type === 'error') failure.value = event
+        },
+        {
+          allowTools: false,
+          signal: controller.signal,
+          source: 'typed',
+          ...(context.untrustedSources?.length
+            ? { contentApproval: { sourceTypes: context.untrustedSources } }
+            : {})
+        }
+      )
+      if (controller.signal.aborted) throw controller.signal.reason
+      if (failure.value) {
+        throw new GatewayPipelineError(failure.value.code, failure.value.message)
+      }
+      if (!response.trim()) {
+        throw new GatewayPipelineError(
+          'empty_response',
+          'The configured provider returned an empty response.'
+        )
+      }
+      return response
+    } finally {
+      clearTimeout(timeout)
+      this.internalRequests.delete(controller)
+    }
+  }
+
+  abortInternalRequests(): void {
+    for (const controller of this.internalRequests) {
+      controller.abort(new GatewayPipelineError('cancelled', 'The request was stopped.'))
+    }
+  }
+
+  private assertKillSwitchOff(): void {
+    if (this.killSwitch.isEnabled) {
+      throw new GatewayPipelineError('kill_switch', 'The kill switch is engaged.')
+    }
+  }
+
+  private resolveConsentDestination(
+    input: GatewayProviderConsentInput
+  ): Pick<GatewayProviderConsentStatus, 'provider' | 'origin' | 'modelId'> {
+    if (input.provider === 'gemini') {
+      if (input.modelId !== this.gemini.model) {
+        throw new GatewayPipelineError('model_changed', 'The Gemini model is not active.')
+      }
+      return {
+        provider: input.provider,
+        origin: 'https://generativelanguage.googleapis.com',
+        modelId: input.modelId
+      }
+    }
+    const config = this.store.getOpenAICompatibleConfig()
+    if (!config || config.modelId !== input.modelId) {
+      throw new GatewayPipelineError(
+        'model_changed',
+        'The configured compatible-provider model is not active.'
+      )
+    }
+    return { provider: input.provider, origin: config.origin, modelId: input.modelId }
+  }
+
+  private consentStatus(
+    destination: Pick<GatewayProviderConsentStatus, 'provider' | 'origin' | 'modelId'>
+  ): GatewayProviderConsentStatus {
+    const stored = this.store.getGatewayProviderConsent(
+      destination.provider,
+      destination.origin,
+      destination.modelId
+    )
+    const consented =
+      stored !== undefined &&
+      stored.revokedAt === null &&
+      new Date(stored.expiresAt).getTime() > this.now().getTime()
+    return GatewayProviderConsentStatusSchema.parse({
+      ...destination,
+      grantedAt: stored?.grantedAt ?? null,
+      expiresAt: stored?.expiresAt ?? null,
+      consented
+    })
+  }
+
+  private hasValidProviderConsent(
+    provider: 'gemini' | 'openai-compatible',
+    origin: string,
+    modelId: string
+  ): boolean {
+    const stored = this.store.getGatewayProviderConsent(provider, origin, modelId)
+    return (
+      stored !== undefined &&
+      stored.revokedAt === null &&
+      new Date(stored.expiresAt).getTime() > this.now().getTime()
+    )
+  }
+
+}
+
+function sourceApprovalLabel(source: UntrustedContentSource): string {
+  switch (source) {
+    case 'file_content':
+      return 'file content'
+    case 'clipboard_string':
+      return 'clipboard'
+    case 'filename':
+      return 'filename'
+    case 'tool_output':
+      return 'tool output'
+    case 'cli_output':
+      return 'CLI output'
+    case 'screenshot':
+      return 'screenshot'
+    case 'memory':
+      return 'memory'
+    case 'web':
+      return 'web text'
   }
 }
 
@@ -484,18 +701,36 @@ function redactGatewaySecrets(value: string): string {
 
 export function createGatewayToolOptions(
   tools: ToolPluginLoader,
-  taskId: string,
-  provider: 'gemini' | 'ollama'
+  taskId: string
 ): GatewayToolOptions {
-  const definitions = tools.definitions({ includeLocalOnly: provider === 'ollama' })
+  const definitions = tools.definitions({ includeLocalOnly: false })
   const allowedNames = new Set(definitions.map((tool) => tool.name))
   return {
     tools: definitions,
     execute: (name, argumentsValue) => {
       if (!allowedNames.has(name)) {
-        throw new Error('This tool is only available to local providers.')
+        throw new Error('This tool is unavailable to cloud providers.')
       }
       return tools.call(taskId, name, argumentsValue)
     }
   }
+}
+
+function structuredRequest(
+  model: GatewayModel,
+  keyId: string,
+  prompt: string,
+  taskId?: string
+): GatewayChatRequest {
+  const common = {
+    requestId: randomUUID(),
+    taskId: taskId ?? randomUUID(),
+    keyId,
+    prompt
+  }
+  if (model.provider === 'gemini') return { ...common, provider: 'gemini' }
+  if (model.provider === 'openai-compatible') {
+    return { ...common, provider: 'openai-compatible', modelId: model.model }
+  }
+  throw new GatewayPipelineError('provider_unavailable', 'No active cloud model is available.')
 }

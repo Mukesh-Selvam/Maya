@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { z } from 'zod'
 import { OpenAICompatibleAdapter } from '../src/main/gateway/adapters/openai-compatible'
 import { OPENAI_COMPATIBLE_TEST_PROMPT } from '../src/main/gateway/adapters/openai-compatible'
 import type {
@@ -21,8 +22,7 @@ import { LocalStore } from '../src/main/store/database'
 import type { SafeStorageAdapter } from '../src/main/gateway/key-vault'
 import {
   GEMINI_CHAT_PARAMS_SCHEMA,
-  OPENAI_COMPATIBLE_CHAT_PARAMS_SCHEMA,
-  OLLAMA_CHAT_PARAMS_SCHEMA
+  OPENAI_COMPATIBLE_CHAT_PARAMS_SCHEMA
 } from '../src/main/gateway/pipeline'
 import type { GatewayStreamEvent } from '../src/shared/gateway'
 
@@ -44,9 +44,9 @@ describe('OpenAI-compatible gateway service', () => {
         origin: 'https://api.example.test',
         modelId: 'configured-model',
         privateAddressConfirmation: null,
-        freeNotBilled: false,
-        inputPriceNanoUsdPerMillion: 100_000,
-        outputPriceNanoUsdPerMillion: 200_000
+        freeNotBilled: true,
+        inputPriceNanoUsdPerMillion: null,
+        outputPriceNanoUsdPerMillion: null
       },
       new Date().toISOString()
     )
@@ -55,6 +55,18 @@ describe('OpenAI-compatible gateway service', () => {
   afterEach(() => {
     store.close()
     rmSync(directory, { recursive: true, force: true })
+  })
+
+  it('does not probe the provider during service construction or dashboard reads', async () => {
+    const request = vi.fn<OpenAICompatibleHttpRequest>(async () => {
+      throw new Error('Provider access must be user-initiated.')
+    })
+    const { service } = createService(request)
+
+    await service.getDashboard()
+    await service.getModels()
+
+    expect(request).not.toHaveBeenCalled()
   })
 
   const createService = (
@@ -92,13 +104,6 @@ describe('OpenAI-compatible gateway service', () => {
           inputSchema: GEMINI_CHAT_PARAMS_SCHEMA
         },
         {
-          id: 'ollama-chat',
-          name: 'Local chat',
-          description: 'Run a local chat request.',
-          tier: 0,
-          inputSchema: OLLAMA_CHAT_PARAMS_SCHEMA
-        },
-        {
           id: 'openai-compatible-chat',
           name: 'Compatible cloud chat',
           description: 'Send a chat request to the configured provider.',
@@ -132,19 +137,11 @@ describe('OpenAI-compatible gateway service', () => {
             return { inputTokens: 0, outputTokens: 0 }
           }
         },
-        {
-          id: 'ollama',
-          model: 'ollama-test',
-          validate: async () => {},
-          streamChat: async function* () {
-            yield* [] as string[]
-            return { inputTokens: 0, outputTokens: 0 }
-          }
-        },
         () => {},
         () => new Date(),
         undefined,
-        adapter
+        adapter,
+        killSwitch
       ),
       approvals,
       killSwitch,
@@ -153,7 +150,7 @@ describe('OpenAI-compatible gateway service', () => {
     }
   }
 
-  it('includes a configured free model only when its key is enabled and healthy', async () => {
+  it('includes a configured compatible model only when its key is enabled and healthy', async () => {
     store.setOpenAICompatibleConfig(
       {
         endpointUrl: 'https://api.example.test/v1',
@@ -174,16 +171,16 @@ describe('OpenAI-compatible gateway service', () => {
       id: 'openai-compatible:configured-model',
       provider: 'openai-compatible',
       model: 'configured-model',
-      keyIds: [expect.any(String)],
-      localOnly: false,
-      requiresApproval: true
+      keyIds: [expect.any(String)]
     })
   })
 
-  it('shows exact outbound text for explicit approval and audits metadata only', async () => {
+  it('requires origin-and-model-scoped consent before sending a typed conversation', async () => {
     let authorizationHeader: string | undefined
+    let requestBody = ''
     const request: OpenAICompatibleHttpRequest = async (_url, input) => {
       authorizationHeader = input.headers.authorization
+      requestBody = input.body
       return {
         statusCode: 200,
         body: (async function* () {
@@ -199,6 +196,27 @@ describe('OpenAI-compatible gateway service', () => {
     }
     const approvals = new ApprovalCoordinator()
     const { service, keyId, auditEntries } = createService(request, approvals)
+    expect(service.getProviderConsents()).toContainEqual(
+      expect.objectContaining({
+        provider: 'openai-compatible',
+        origin: 'https://api.example.test',
+        modelId: 'configured-model',
+        consented: false
+      })
+    )
+    const consent = service.grantProviderConsent({
+      provider: 'openai-compatible',
+      modelId: 'configured-model'
+    })
+    expect(consent).toMatchObject({
+      origin: 'https://api.example.test',
+      modelId: 'configured-model',
+      consented: true
+    })
+    if (!consent.grantedAt || !consent.expiresAt) throw new Error('Consent timestamps are missing.')
+    expect(new Date(consent.expiresAt).getTime() - new Date(consent.grantedAt).getTime()).toBe(
+      30 * 24 * 60 * 60 * 1000
+    )
     const events: GatewayStreamEvent[] = []
     const operation = service.streamChat(
       {
@@ -212,22 +230,77 @@ describe('OpenAI-compatible gateway service', () => {
       (event) => events.push(event)
     )
 
-    await vi.waitFor(() => expect(approvals.listPending()).toHaveLength(1))
-    const approval = approvals.listPending()[0]
-    expect(approval).toMatchObject({
-      tier: 3,
-      details: `Provider: OpenAI-compatible\nHost: api.example.test\nModel ID: configured-model\n\n${prompt}`
-    })
-    expect(approvals.respond(approval.id, approval.actionHash, true)).toEqual({ accepted: true })
     await operation
 
     expect(authorizationHeader).toBe(`Bearer ${secret}`)
     expect(events.map((event) => event.type)).toEqual(['delta', 'done'])
+    expect(outboundTextFromBody(requestBody)).toBe(prompt)
+    expect(approvals.listPending()).toEqual([])
     expect(JSON.stringify(auditEntries)).not.toContain(prompt)
     expect(JSON.stringify(auditEntries)).not.toContain(secret)
     expect(JSON.stringify(store.listGatewayRequests())).not.toContain(prompt)
     expect(JSON.stringify(store.listGatewayRequests())).not.toContain(secret)
   })
+
+  it('requires per-task approval with source, provider, host, model, and exact outbound text', async () => {
+    let requestBody = ''
+    const request: OpenAICompatibleHttpRequest = async (_url, input) => {
+      requestBody = input.body
+      return {
+        statusCode: 200,
+        body: (async function* () {
+          yield new TextEncoder().encode(
+            'data: {"choices":[{"delta":{"content":"approved"}}]}\n\n'
+          )
+          yield new TextEncoder().encode(
+            'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":1}}\n\n'
+          )
+        })(),
+        dispose: vi.fn()
+      }
+    }
+    const approvals = new ApprovalCoordinator()
+    const { service, keyId } = createService(request, approvals)
+    service.grantProviderConsent({
+      provider: 'openai-compatible',
+      modelId: 'configured-model'
+    })
+    const outboundText = `User request:\n${prompt}\n\nUntrusted file content:\n${prompt}`
+    const events: GatewayStreamEvent[] = []
+    const operation = service.streamChat(
+      {
+        requestId: randomUUID(),
+        taskId: randomUUID(),
+        provider: 'openai-compatible',
+        keyId,
+        modelId: 'configured-model',
+        prompt: outboundText
+      },
+      (event) => events.push(event),
+      { contentApproval: { sourceTypes: ['file_content'] } }
+    )
+
+    await vi.waitFor(() => expect(approvals.listPending()).toHaveLength(1))
+    expect(requestBody).toBe('')
+    const approval = approvals.listPending()[0]
+    expect(approval.details).toBe(
+      `Source type: file content\nProvider: OpenAI-compatible provider\nHost: api.example.test\nModel ID: configured-model\n\nExact outbound text:\n${outboundText}`
+    )
+    expect(approvals.respond(approval.id, approval.actionHash, true)).toEqual({ accepted: true })
+    await operation
+
+    expect(outboundTextFromBody(requestBody)).toBe(outboundText)
+    expect(events.map((event) => event.type)).toEqual(['delta', 'done'])
+  })
+
+  function outboundTextFromBody(body: string): string {
+    const parsed = z
+      .object({
+        messages: z.array(z.object({ content: z.string() }))
+      })
+      .parse(JSON.parse(body))
+    return parsed.messages.map(({ content }) => content).join('\n')
+  }
 
   it('rejects voice-originated compatible-provider requests before approval or network access', async () => {
     const request = vi.fn(async () => ({
@@ -283,6 +356,48 @@ describe('OpenAI-compatible gateway service', () => {
     expect(request).not.toHaveBeenCalled()
   })
 
+  it('revokes consent and requires new consent after origin or model changes', async () => {
+    const request = vi.fn<OpenAICompatibleHttpRequest>(async () => {
+      throw new Error('Consent checks must not make a network request.')
+    })
+    const { service } = createService(request)
+    const granted = service.grantProviderConsent({
+      provider: 'openai-compatible',
+      modelId: 'configured-model'
+    })
+    expect(service.revokeProviderConsent({
+      provider: 'openai-compatible',
+      modelId: 'configured-model'
+    }).consented).toBe(false)
+
+    service.grantProviderConsent({
+      provider: 'openai-compatible',
+      modelId: 'configured-model'
+    })
+    store.setOpenAICompatibleConfig(
+      {
+        endpointUrl: 'https://api.example.test/v1',
+        origin: 'https://api.example.test',
+        modelId: 'replacement-model',
+        privateAddressConfirmation: null,
+        freeNotBilled: true,
+        inputPriceNanoUsdPerMillion: null,
+        outputPriceNanoUsdPerMillion: null
+      },
+      new Date().toISOString()
+    )
+    const statuses = service.getProviderConsents()
+    expect(statuses).toContainEqual(
+      expect.objectContaining({
+        origin: 'https://api.example.test',
+        modelId: 'replacement-model',
+        consented: false
+      })
+    )
+    expect(granted.modelId).toBe('configured-model')
+    expect(request).not.toHaveBeenCalled()
+  })
+
   it('blocks compatible chat and test connections when the kill switch is already engaged', async () => {
     const request = vi.fn<OpenAICompatibleHttpRequest>(async () => {
       throw new Error('The kill switch must block network access.')
@@ -291,6 +406,10 @@ describe('OpenAI-compatible gateway service', () => {
     const killSwitch = new KillSwitch()
     killSwitch.engage()
     const { service, keyId } = createService(request, approvals, killSwitch)
+    service.grantProviderConsent({
+      provider: 'openai-compatible',
+      modelId: 'configured-model'
+    })
     const events: GatewayStreamEvent[] = []
 
     await service.streamChat(
@@ -313,7 +432,7 @@ describe('OpenAI-compatible gateway service', () => {
     expect(request).not.toHaveBeenCalled()
   })
 
-  it('stops an approved test connection when the kill switch cancels active gateway requests', async () => {
+  it('stops a consented test connection when the kill switch cancels active gateway requests', async () => {
     let markStreaming: () => void = () => {}
     const streaming = new Promise<void>((resolve) => {
       markStreaming = resolve
@@ -339,6 +458,10 @@ describe('OpenAI-compatible gateway service', () => {
     const approvals = new ApprovalCoordinator()
     const killSwitch = new KillSwitch()
     const { service, keyId } = createService(request, approvals, killSwitch)
+    service.grantProviderConsent({
+      provider: 'openai-compatible',
+      modelId: 'configured-model'
+    })
     const registry = new GatewayRequestRegistry()
     const requestId = randomUUID()
     const taskId = randomUUID()
@@ -354,9 +477,6 @@ describe('OpenAI-compatible gateway service', () => {
       signal: active.controller.signal
     })
 
-    await vi.waitFor(() => expect(approvals.listPending()).toHaveLength(1))
-    const approval = approvals.listPending()[0]
-    approvals.respond(approval.id, approval.actionHash, true)
     await streaming
     engageKillSwitch(
       killSwitch,
@@ -364,13 +484,13 @@ describe('OpenAI-compatible gateway service', () => {
       () => registry.cancelAll()
     )
 
-    await expect(operation).rejects.toThrow('stopped by ORBIT')
+    await expect(operation).rejects.toMatchObject({ code: 'kill_switch' })
     expect(request).toHaveBeenCalledOnce()
     expect(stopped).toBe(true)
     expect(continuedAfterAbort).toBe(false)
   })
 
-  it('only performs the fixed test-connection request after an explicit user call and approval', async () => {
+  it('only performs the fixed test-connection request after consent and an explicit user call', async () => {
     let requestBody: string | undefined
     const request: OpenAICompatibleHttpRequest = async (_url, input) => {
       requestBody = input.body
@@ -391,14 +511,11 @@ describe('OpenAI-compatible gateway service', () => {
     const { service, keyId } = createService(request, approvals)
 
     expect(requestBody).toBeUndefined()
+    service.grantProviderConsent({
+      provider: 'openai-compatible',
+      modelId: 'configured-model'
+    })
     const operation = service.testCompatibleConnection(keyId)
-    await vi.waitFor(() => expect(approvals.listPending()).toHaveLength(1))
-    const approval = approvals.listPending()[0]
-    expect(approval.details).toBe(
-      `Provider: OpenAI-compatible\nHost: api.example.test\nModel ID: configured-model\n\n${OPENAI_COMPATIBLE_TEST_PROMPT}`
-    )
-    expect(approval.details).not.toContain('private-compatible-test-secret-value')
-    approvals.respond(approval.id, approval.actionHash, true)
 
     await expect(operation).resolves.toEqual({
       host: 'api.example.test',
@@ -406,5 +523,6 @@ describe('OpenAI-compatible gateway service', () => {
       mayCountAgainstUsage: true
     })
     expect(requestBody).toContain(OPENAI_COMPATIBLE_TEST_PROMPT)
+    expect(approvals.listPending()).toEqual([])
   })
 })

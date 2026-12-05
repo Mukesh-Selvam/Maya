@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import ChatView from '../src/renderer/src/components/ChatView'
 
@@ -10,7 +10,7 @@ afterEach(() => {
 })
 
 describe('Chat provider default', () => {
-  it('preselects local Ollama on a fresh conversation', async () => {
+  it('directs a fresh conversation to Gateway when no provider is configured', async () => {
     const conversation = {
       id: '98b8892e-fae1-4512-9999-747bd306f50a',
       title: 'A conversation',
@@ -25,16 +25,7 @@ describe('Chat provider default', () => {
       configurable: true,
       value: {
         gateway: {
-          getModels: vi.fn(async () => [
-            {
-              id: 'ollama',
-              provider: 'ollama',
-              model: 'qwen2.5:7b',
-              keyIds: [],
-              localOnly: true,
-              requiresApproval: false
-            }
-          ]),
+          getModels: vi.fn(async () => []),
           getCompatibleEndpoint: vi.fn(async () => null),
           getDashboard: vi.fn(async () => ({
             keys: [],
@@ -42,8 +33,7 @@ describe('Chat provider default', () => {
             dailyCosts: [],
             costByProvider: [],
             costByTool: [],
-            costByKey: [],
-            ollamaHealth: 'available'
+            costByKey: []
           })),
           onRequestLogged: vi.fn(() => () => undefined)
         },
@@ -61,6 +51,7 @@ describe('Chat provider default', () => {
       }
     })
 
+    const onScreenChange = vi.fn()
     render(
       <ChatView
         isActive
@@ -68,11 +59,12 @@ describe('Chat provider default', () => {
         conversation={conversation}
         onConversationSelect={vi.fn()}
         onConversationListChanged={vi.fn()}
-        onScreenChange={vi.fn()}
+        onScreenChange={onScreenChange}
       />
     )
-    await waitFor(() => {
-      expect((screen.getByLabelText('Model') as HTMLSelectElement).value).toBe('ollama')
-    })
+    expect(await screen.findByText('Add a model provider to start')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Open Gateway' }))
+    expect(onScreenChange).toHaveBeenCalledWith('gateway')
+    expect(screen.queryByLabelText('Model')).toBeNull()
   })
 })
