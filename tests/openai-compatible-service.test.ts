@@ -24,7 +24,7 @@ import {
   GEMINI_CHAT_PARAMS_SCHEMA,
   OPENAI_COMPATIBLE_CHAT_PARAMS_SCHEMA
 } from '../src/main/gateway/pipeline'
-import type { GatewayStreamEvent } from '../src/shared/gateway'
+import type { GatewayChatRequest, GatewayStreamEvent } from '../src/shared/gateway'
 
 const secret = 'private-compatible-test-secret-value'
 const prompt = 'Conversation history:\nUser: hello\n\nCurrent request:\nHow are you?'
@@ -53,6 +53,7 @@ describe('OpenAI-compatible gateway service', () => {
   })
 
   afterEach(() => {
+    vi.useRealTimers()
     store.close()
     rmSync(directory, { recursive: true, force: true })
   })
@@ -73,12 +74,16 @@ describe('OpenAI-compatible gateway service', () => {
     request: OpenAICompatibleHttpRequest,
     approvals = new ApprovalCoordinator(),
     killSwitch = new KillSwitch(),
-    resolveHost: OpenAICompatibleHostResolver = resolver
+    resolveHost: OpenAICompatibleHostResolver = resolver,
+    now: () => Date = () => new Date(),
+    monotonicNow: () => number = () => performance.now()
   ): {
     service: GatewayService
     approvals: ApprovalCoordinator
     killSwitch: KillSwitch
     keyId: string
+    geminiKeyId: string
+    geminiCallCount: () => number
     auditEntries: unknown[]
   } => {
     const safeStorage: SafeStorageAdapter = {
@@ -91,6 +96,13 @@ describe('OpenAI-compatible gateway service', () => {
     vault.setHealth(key.id, 'healthy', true)
     vault.setMonthlyBudget({ keyId: key.id, monthlyBudgetNanoUsd: 1_000_000_000 })
     vault.setEnabled(key.id, true)
+    const geminiKey = vault.addKey({
+      label: 'Gemini test key',
+      secret: 'private-gemini-test-secret-value'
+    })
+    vault.setHealth(geminiKey.id, 'healthy', true)
+    vault.setMonthlyBudget({ keyId: geminiKey.id, monthlyBudgetNanoUsd: 1_000_000_000 })
+    vault.setEnabled(geminiKey.id, true)
 
     const manifests = new ToolManifestRegistry()
     manifests.register({
@@ -114,6 +126,7 @@ describe('OpenAI-compatible gateway service', () => {
     })
     manifests.seal()
     const auditEntries: unknown[] = []
+    let geminiCallCount = 0
     const policy = new PolicyEngine({
       approvals,
       audit: { record: (entry) => auditEntries.push(entry) },
@@ -133,19 +146,23 @@ describe('OpenAI-compatible gateway service', () => {
           model: 'gemini-test',
           validate: async () => {},
           streamChat: async function* () {
+            geminiCallCount += 1
             yield* [] as string[]
             return { inputTokens: 0, outputTokens: 0 }
           }
         },
         () => {},
-        () => new Date(),
+        now,
         undefined,
         adapter,
-        killSwitch
+        killSwitch,
+        monotonicNow
       ),
       approvals,
       killSwitch,
       keyId: key.id,
+      geminiKeyId: geminiKey.id,
+      geminiCallCount: () => geminiCallCount,
       auditEntries
     }
   }
@@ -242,30 +259,84 @@ describe('OpenAI-compatible gateway service', () => {
     expect(JSON.stringify(store.listGatewayRequests())).not.toContain(secret)
   })
 
-  it('requires per-task approval with source, provider, host, model, and exact outbound text', async () => {
-    let requestBody = ''
-    const request: OpenAICompatibleHttpRequest = async (_url, input) => {
-      requestBody = input.body
-      return {
-        statusCode: 200,
-        body: (async function* () {
-          yield new TextEncoder().encode(
-            'data: {"choices":[{"delta":{"content":"approved"}}]}\n\n'
-          )
-          yield new TextEncoder().encode(
-            'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":1}}\n\n'
-          )
-        })(),
-        dispose: vi.fn()
+  it.each([
+    ['file_content', 'file content'],
+    ['clipboard_string', 'clipboard'],
+    ['screenshot', 'screenshot'],
+    ['web', 'web text'],
+    ['cli_output', 'CLI output'],
+    ['tool_output', 'tool output']
+  ])(
+    'requires per-task approval for %s with provider, host, model, and exact outbound text',
+    async (sourceType, sourceLabel) => {
+      let requestBody = ''
+      const request: OpenAICompatibleHttpRequest = async (_url, input) => {
+        requestBody = input.body
+        return {
+          statusCode: 200,
+          body: (async function* () {
+            yield new TextEncoder().encode(
+              'data: {"choices":[{"delta":{"content":"approved"}}]}\n\n'
+            )
+            yield new TextEncoder().encode(
+              'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":1}}\n\n'
+            )
+          })(),
+          dispose: vi.fn()
+        }
       }
+      const approvals = new ApprovalCoordinator()
+      const { service, keyId } = createService(request, approvals)
+      service.grantProviderConsent({
+        provider: 'openai-compatible',
+        modelId: 'configured-model'
+      })
+      const outboundText = `User request:\n${prompt}\n\nUntrusted file content:\n${prompt}`
+      const events: GatewayStreamEvent[] = []
+      const operation = service.streamChat(
+        {
+          requestId: randomUUID(),
+          taskId: randomUUID(),
+          provider: 'openai-compatible',
+          keyId,
+          modelId: 'configured-model',
+          prompt: outboundText
+        },
+        (event) => events.push(event),
+        { contentApproval: { sourceTypes: [sourceType] } }
+      )
+
+      await vi.waitFor(() => expect(approvals.listPending()).toHaveLength(1))
+      expect(requestBody).toBe('')
+      const approval = approvals.listPending()[0]
+      expect(approval.details).toBe(
+        `Source type: ${sourceLabel}\nProvider: OpenAI-compatible provider\nHost: api.example.test\nModel ID: configured-model\n\nExact outbound text:\n${outboundText}`
+      )
+      expect(approvals.respond(approval.id, approval.actionHash, true)).toEqual({ accepted: true })
+      await operation
+
+      expect(outboundTextFromBody(requestBody)).toBe(outboundText)
+      expect(events.map((event) => event.type)).toEqual(['delta', 'done'])
     }
+  )
+
+  it.each([
+    ['file_content', 'file content'],
+    ['clipboard_string', 'clipboard'],
+    ['screenshot', 'screenshot'],
+    ['web', 'web text'],
+    ['cli_output', 'CLI output'],
+    ['tool_output', 'tool output']
+  ])('blocks %s content when its approval is denied', async (sourceType) => {
+    const request = vi.fn<OpenAICompatibleHttpRequest>(async () => {
+      throw new Error('A denied content approval must not send a request.')
+    })
     const approvals = new ApprovalCoordinator()
     const { service, keyId } = createService(request, approvals)
     service.grantProviderConsent({
       provider: 'openai-compatible',
       modelId: 'configured-model'
     })
-    const outboundText = `User request:\n${prompt}\n\nUntrusted file content:\n${prompt}`
     const events: GatewayStreamEvent[] = []
     const operation = service.streamChat(
       {
@@ -274,23 +345,142 @@ describe('OpenAI-compatible gateway service', () => {
         provider: 'openai-compatible',
         keyId,
         modelId: 'configured-model',
-        prompt: outboundText
+        prompt
       },
       (event) => events.push(event),
-      { contentApproval: { sourceTypes: ['file_content'] } }
+      { contentApproval: { sourceTypes: [sourceType] } }
     )
 
     await vi.waitFor(() => expect(approvals.listPending()).toHaveLength(1))
-    expect(requestBody).toBe('')
     const approval = approvals.listPending()[0]
-    expect(approval.details).toBe(
-      `Source type: file content\nProvider: OpenAI-compatible provider\nHost: api.example.test\nModel ID: configured-model\n\nExact outbound text:\n${outboundText}`
-    )
-    expect(approvals.respond(approval.id, approval.actionHash, true)).toEqual({ accepted: true })
+    expect(approvals.respond(approval.id, approval.actionHash, false)).toEqual({
+      accepted: true
+    })
     await operation
 
-    expect(outboundTextFromBody(requestBody)).toBe(outboundText)
-    expect(events.map((event) => event.type)).toEqual(['delta', 'done'])
+    expect(request).not.toHaveBeenCalled()
+    expect(events).toMatchObject([{ type: 'error', code: 'approval_denied' }])
+  })
+
+  it('does not let an approval for another source, task, provider, or model authorize a request', async () => {
+    const request = vi.fn<OpenAICompatibleHttpRequest>(async () => {
+      throw new Error('These requests are all denied before reaching a provider.')
+    })
+    const approvals = new ApprovalCoordinator()
+    const { service, keyId, geminiKeyId, geminiCallCount } = createService(request, approvals)
+    service.grantProviderConsent({
+      provider: 'openai-compatible',
+      modelId: 'configured-model'
+    })
+    service.grantProviderConsent({ provider: 'gemini', modelId: 'gemini-test' })
+
+    const taskId = randomUUID()
+    const operations: Promise<void>[] = []
+    const start = (
+      provider: 'gemini' | 'openai-compatible',
+      sourceType: string,
+      requestTaskId: string,
+      modelId = 'configured-model'
+    ): void => {
+      const requestInput =
+        provider === 'gemini'
+          ? {
+              requestId: randomUUID(),
+              taskId: requestTaskId,
+              provider,
+              keyId: geminiKeyId,
+              prompt
+            }
+          : {
+              requestId: randomUUID(),
+              taskId: requestTaskId,
+              provider,
+              keyId,
+              modelId,
+              prompt
+            }
+      operations.push(
+        service.streamChat(requestInput, () => {}, {
+          contentApproval: { sourceTypes: [sourceType] }
+        })
+      )
+    }
+
+    start('openai-compatible', 'file_content', taskId)
+    await vi.waitFor(() => expect(approvals.listPending()).toHaveLength(1))
+    start('openai-compatible', 'clipboard_string', taskId)
+    await vi.waitFor(() => expect(approvals.listPending()).toHaveLength(2))
+    start('openai-compatible', 'file_content', randomUUID())
+    await vi.waitFor(() => expect(approvals.listPending()).toHaveLength(3))
+    start('gemini', 'file_content', taskId)
+    await vi.waitFor(() => expect(approvals.listPending()).toHaveLength(4))
+
+    store.setOpenAICompatibleConfig(
+      {
+        endpointUrl: 'https://api.example.test/v1',
+        origin: 'https://api.example.test',
+        modelId: 'replacement-model',
+        privateAddressConfirmation: null,
+        freeNotBilled: true,
+        inputPriceNanoUsdPerMillion: null,
+        outputPriceNanoUsdPerMillion: null
+      },
+      new Date().toISOString()
+    )
+    service.grantProviderConsent({
+      provider: 'openai-compatible',
+      modelId: 'replacement-model'
+    })
+    start('openai-compatible', 'file_content', taskId, 'replacement-model')
+    await vi.waitFor(() => expect(approvals.listPending()).toHaveLength(5))
+
+    const pending = approvals.listPending()
+    const original = pending[0]
+    for (const otherApproval of pending.slice(1)) {
+      expect(approvals.respond(original.id, otherApproval.actionHash, true)).toEqual({
+        accepted: false,
+        reason: 'hash_mismatch'
+      })
+    }
+
+    for (const approval of pending) {
+      expect(approvals.respond(approval.id, approval.actionHash, false)).toEqual({
+        accepted: true
+      })
+    }
+    await Promise.all(operations)
+
+    expect(request).not.toHaveBeenCalled()
+    expect(geminiCallCount()).toBe(0)
+  })
+
+  it('blocks an unknown untrusted-content source by default', async () => {
+    const request = vi.fn<OpenAICompatibleHttpRequest>(async () => {
+      throw new Error('An unknown source must be rejected before the request.')
+    })
+    const { service, keyId, approvals } = createService(request)
+    service.grantProviderConsent({
+      provider: 'openai-compatible',
+      modelId: 'configured-model'
+    })
+    const events: GatewayStreamEvent[] = []
+
+    await service.streamChat(
+      {
+        requestId: randomUUID(),
+        taskId: randomUUID(),
+        provider: 'openai-compatible',
+        keyId,
+        modelId: 'configured-model',
+        prompt
+      },
+      (event) => events.push(event),
+      { contentApproval: { sourceTypes: ['unrecognized_source'] } }
+    )
+
+    expect(events).toMatchObject([{ type: 'error', code: 'content_source_invalid' }])
+    expect(approvals.listPending()).toEqual([])
+    expect(request).not.toHaveBeenCalled()
   })
 
   function outboundTextFromBody(body: string): string {
@@ -301,6 +491,131 @@ describe('OpenAI-compatible gateway service', () => {
       .parse(JSON.parse(body))
     return parsed.messages.map(({ content }) => content).join('\n')
   }
+
+  it('allows a send just before consent expires and blocks it at the 30-day boundary', async () => {
+    vi.useFakeTimers()
+    const grantedAt = new Date('2025-01-01T00:00:00.000Z')
+    vi.setSystemTime(grantedAt)
+    const request = vi.fn<OpenAICompatibleHttpRequest>(async () => ({
+      statusCode: 200,
+      body: (async function* () {
+        yield new TextEncoder().encode('data: {"choices":[{"delta":{"content":"ok"}}]}\n\n')
+      })(),
+      dispose: vi.fn()
+    }))
+    const { service, keyId } = createService(request)
+    service.grantProviderConsent({
+      provider: 'openai-compatible',
+      modelId: 'configured-model'
+    })
+    const makeRequest = (): Extract<GatewayChatRequest, { provider: 'openai-compatible' }> => ({
+      requestId: randomUUID(),
+      taskId: randomUUID(),
+      provider: 'openai-compatible' as const,
+      keyId,
+      modelId: 'configured-model',
+      prompt
+    })
+    const justBeforeExpiry: GatewayStreamEvent[] = []
+    vi.setSystemTime(grantedAt.getTime() + 30 * 24 * 60 * 60 * 1000 - 1)
+    await service.streamChat(makeRequest(), (event) => justBeforeExpiry.push(event))
+    expect(justBeforeExpiry).toMatchObject([{ type: 'delta', text: 'ok' }, { type: 'done' }])
+    expect(request).toHaveBeenCalledOnce()
+
+    const atExpiry: GatewayStreamEvent[] = []
+    vi.setSystemTime(grantedAt.getTime() + 30 * 24 * 60 * 60 * 1000)
+    await service.streamChat(makeRequest(), (event) => atExpiry.push(event))
+
+    expect(atExpiry).toMatchObject([
+      {
+        type: 'error',
+        code: 'consent_required',
+        message: expect.stringContaining('Review it in Gateway')
+      }
+    ])
+    expect(request).toHaveBeenCalledOnce()
+  })
+
+  it('does not extend consent when the system clock moves backwards', async () => {
+    vi.useFakeTimers()
+    const grantedAt = new Date('2025-01-01T00:00:00.000Z')
+    vi.setSystemTime(grantedAt)
+    const request = vi.fn<OpenAICompatibleHttpRequest>(async () => {
+      throw new Error('A clock rollback must not permit a request.')
+    })
+    const { service, keyId } = createService(request)
+    service.grantProviderConsent({
+      provider: 'openai-compatible',
+      modelId: 'configured-model'
+    })
+
+    vi.setSystemTime(grantedAt.getTime() + 30 * 24 * 60 * 60 * 1000)
+    expect(
+      service.getProviderConsents().find((consent) => consent.provider === 'openai-compatible')
+        ?.consented
+    ).toBe(false)
+    vi.setSystemTime(grantedAt.getTime() + 5 * 24 * 60 * 60 * 1000)
+
+    const events: GatewayStreamEvent[] = []
+    await service.streamChat(
+      {
+        requestId: randomUUID(),
+        taskId: randomUUID(),
+        provider: 'openai-compatible',
+        keyId,
+        modelId: 'configured-model',
+        prompt
+      },
+      (event) => events.push(event)
+    )
+
+    expect(events).toMatchObject([{ type: 'error', code: 'consent_required' }])
+    expect(request).not.toHaveBeenCalled()
+    expect(
+      service.getProviderConsents().find((consent) => consent.provider === 'openai-compatible')
+        ?.consented
+    ).toBe(false)
+  })
+
+  it('uses a monotonic deadline when the wall clock moves backwards before expiry is observed', async () => {
+    vi.useFakeTimers()
+    const grantedAt = new Date('2025-01-01T00:00:00.000Z')
+    vi.setSystemTime(grantedAt)
+    let monotonicNow = 0
+    const request = vi.fn<OpenAICompatibleHttpRequest>(async () => {
+      throw new Error('An expired consent must not permit a request.')
+    })
+    const { service, keyId } = createService(
+      request,
+      new ApprovalCoordinator(),
+      new KillSwitch(),
+      resolver,
+      () => new Date(),
+      () => monotonicNow
+    )
+    service.grantProviderConsent({
+      provider: 'openai-compatible',
+      modelId: 'configured-model'
+    })
+
+    monotonicNow += 30 * 24 * 60 * 60 * 1000
+    vi.setSystemTime(grantedAt.getTime() + 5 * 24 * 60 * 60 * 1000)
+    const events: GatewayStreamEvent[] = []
+    await service.streamChat(
+      {
+        requestId: randomUUID(),
+        taskId: randomUUID(),
+        provider: 'openai-compatible',
+        keyId,
+        modelId: 'configured-model',
+        prompt
+      },
+      (event) => events.push(event)
+    )
+
+    expect(events).toMatchObject([{ type: 'error', code: 'consent_required' }])
+    expect(request).not.toHaveBeenCalled()
+  })
 
   it('rejects voice-originated compatible-provider requests before approval or network access', async () => {
     const request = vi.fn(async () => ({
@@ -365,10 +680,12 @@ describe('OpenAI-compatible gateway service', () => {
       provider: 'openai-compatible',
       modelId: 'configured-model'
     })
-    expect(service.revokeProviderConsent({
-      provider: 'openai-compatible',
-      modelId: 'configured-model'
-    }).consented).toBe(false)
+    expect(
+      service.revokeProviderConsent({
+        provider: 'openai-compatible',
+        modelId: 'configured-model'
+      }).consented
+    ).toBe(false)
 
     service.grantProviderConsent({
       provider: 'openai-compatible',

@@ -76,9 +76,13 @@ const validator: PlanValidationAdapter = {
 describe('routing evaluator instrumentation', () => {
   it('handles the same known plan identically through provider-neutral model implementations', async () => {
     const modelConfigurations = ['gemini', 'openai-compatible']
-    const traces: Array<{ rawOutput: string; diagnostics: EvaluationDiagnostics }> = []
+    const traces: Array<{
+      provider: string
+      rawOutput: string
+      diagnostics: EvaluationDiagnostics
+    }> = []
 
-    for (const _provider of modelConfigurations) {
+    for (const provider of modelConfigurations) {
       const adapter = new InstrumentedStructuredTextModel({
         structuredChat: async () => planOutput
       })
@@ -89,10 +93,12 @@ describe('routing evaluator instrumentation', () => {
         context,
         validator
       )
-      traces.push({ rawOutput, diagnostics })
+      traces.push({ provider, rawOutput, diagnostics })
     }
 
-    expect(traces[0]).toEqual(traces[1])
+    expect(traces.map(({ provider }) => provider)).toEqual(modelConfigurations)
+    expect(traces[0]?.rawOutput).toBe(traces[1]?.rawOutput)
+    expect(traces[0]?.diagnostics).toEqual(traces[1]?.diagnostics)
     expect(
       traces[0]?.diagnostics.plannerAttempts[0]?.stages.map((stage) => [stage.stage, stage.valid])
     ).toEqual([

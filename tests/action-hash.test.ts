@@ -34,6 +34,21 @@ describe('action hash', () => {
     )
   })
 
+  it('binds approval details to the action hash', () => {
+    const fileApproval = createActionHash({
+      ...action,
+      params: { prompt: 'send this text' },
+      approvalDetails: 'Source type: file content'
+    })
+    const clipboardApproval = createActionHash({
+      ...action,
+      params: { prompt: 'send this text' },
+      approvalDetails: 'Source type: clipboard'
+    })
+
+    expect(clipboardApproval).not.toBe(fileApproval)
+  })
+
   it('rejects non-JSON parameters and malformed hashes', () => {
     expect(() =>
       createActionHash({ ...action, params: { value: Number.POSITIVE_INFINITY } })

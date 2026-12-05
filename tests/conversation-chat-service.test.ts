@@ -2,10 +2,9 @@ import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { ConversationChatService } from '../src/main/conversation/chat-service'
 import { GeminiAdapter } from '../src/main/gateway/adapters/gemini'
-import { OpenAICompatibleAdapter } from '../src/main/gateway/adapters/openai-compatible'
 import { GatewayKeyVault } from '../src/main/gateway/key-vault'
 import { GatewayService } from '../src/main/gateway/service'
 import { GatewayRequestRegistry } from '../src/main/gateway/request-registry'
@@ -285,7 +284,10 @@ describe('ConversationChatService', () => {
 
   it('supports Gemini conversation sends alongside the compatible provider', async () => {
     const conversation = store.createConversation(randomUUID())
-    const geminiKey = vault.addKey({ label: 'Gemini test key', secret: 'private-gemini-test-secret' })
+    const geminiKey = vault.addKey({
+      label: 'Gemini test key',
+      secret: 'private-gemini-test-secret'
+    })
     const chat = new ConversationChatService(store, gateway, randomUUID)
     const events: ConversationStreamEvent[] = []
     await chat.sendMessage(
@@ -459,13 +461,7 @@ describe('ConversationChatService', () => {
       manifests,
       createId: randomUUID
     })
-    return new RecordingGatewayService(
-      store,
-      vault,
-      policy,
-      new GeminiAdapter(),
-      options
-    )
+    return new RecordingGatewayService(store, vault, policy, new GeminiAdapter(), options)
   }
 })
 
@@ -485,7 +481,14 @@ class RecordingGatewayService extends GatewayService {
     gemini: GeminiAdapter,
     options: { waitForCancel?: boolean; responseText?: string }
   ) {
-    super(store, vault, policy, gemini, () => {}, () => new Date())
+    super(
+      store,
+      vault,
+      policy,
+      gemini,
+      () => {},
+      () => new Date()
+    )
     this.waitForCancel = options.waitForCancel ?? false
     this.responseText = options.responseText ?? 'Free compatible answer'
   }
