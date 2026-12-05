@@ -1,11 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { IpcRendererEvent } from 'electron'
 import { z } from 'zod'
-import {
-  AuditVerificationSchema,
-  SettingsSchema,
-  type OrbitApi
-} from '../shared/settings'
+import { AuditVerificationSchema, SettingsSchema, type OrbitApi } from '../shared/settings'
 import {
   CodeAgentOutputBatchSchema,
   CodeAgentFakeModeSchema,
@@ -53,6 +49,7 @@ import {
   ConversationListQuerySchema,
   ConversationMessageSchema,
   ConversationMessagesQuerySchema,
+  ConversationPinnedSchema,
   ConversationRenameSchema,
   ConversationSearchSchema,
   ConversationStreamEventSchema,
@@ -361,6 +358,11 @@ const orbitApi: OrbitApi = {
       const input = ConversationIdSchema.parse({ conversationId })
       const result: unknown = await ipcRenderer.invoke('conversations:restore', input)
       return z.undefined().parse(result)
+    },
+    setPinned: async (conversationId, pinned) => {
+      const input = ConversationPinnedSchema.parse({ conversationId, pinned })
+      const result: unknown = await ipcRenderer.invoke('conversations:set-pinned', input)
+      return ConversationSummarySchema.parse(result)
     },
     delete: async (conversationId) => {
       const input = ConversationIdSchema.parse({ conversationId })

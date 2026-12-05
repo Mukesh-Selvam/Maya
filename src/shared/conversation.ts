@@ -36,6 +36,7 @@ export const ConversationSummarySchema = z
     createdAt: z.string().datetime(),
     updatedAt: z.string().datetime(),
     archivedAt: z.string().datetime().nullable(),
+    pinned: z.boolean(),
     messageCount: z.number().int().min(0).max(CONVERSATION_LIMITS.maxMessagesPerConversation)
   })
   .strict()
@@ -63,6 +64,9 @@ export const ConversationSearchSchema = z
   .strict()
 
 export const ConversationIdSchema = z.object({ conversationId: z.string().uuid() }).strict()
+export const ConversationPinnedSchema = ConversationIdSchema.extend({
+  pinned: z.boolean()
+}).strict()
 export const ConversationRenameSchema = z
   .object({
     conversationId: z.string().uuid(),
@@ -137,6 +141,7 @@ export interface ConversationApi {
   ): Promise<ConversationMessage[]>
   archive(conversationId: string): Promise<void>
   restore(conversationId: string): Promise<void>
+  setPinned(conversationId: string, pinned: boolean): Promise<ConversationSummary>
   delete(conversationId: string): Promise<void>
   clearAll(): Promise<void>
 }

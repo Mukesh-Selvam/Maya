@@ -416,6 +416,7 @@ describe('ConversationChatService', () => {
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         archivedAt: null,
+        pinned: false,
         messageCount: 0
       })
     ).toThrow()

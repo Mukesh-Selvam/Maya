@@ -550,6 +550,19 @@ const migrations = [
         SET last_observed_at = granted_at
         WHERE last_observed_at = '';
     `
+  },
+  {
+    version: 16,
+    sql: `
+      CREATE TABLE IF NOT EXISTS conversation_pins (
+        conversation_id TEXT PRIMARY KEY NOT NULL
+          REFERENCES conversations(id) ON DELETE CASCADE,
+        pinned_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS conversation_pins_pinned_at
+        ON conversation_pins(pinned_at DESC);
+    `
   }
 ] as const
 
@@ -773,6 +786,7 @@ interface ConversationRow {
   created_at: string
   updated_at: string
   archived_at: string | null
+  pinned: number
   message_count: number
 }
 
@@ -1194,6 +1208,7 @@ export class LocalStore {
     const row = this.database
       .prepare(
         `SELECT c.id, c.title, c.created_at, c.updated_at, c.archived_at,
+                CASE WHEN cp.conversation_id IS NULL THEN 0 ELSE 1 END AS pinned,
                 count(m.id) AS message_count,
                 (SELECT preview_message.content
                  FROM messages preview_message
@@ -1203,6 +1218,7 @@ export class LocalStore {
                  ORDER BY preview_message.created_at DESC, preview_message.id DESC
                  LIMIT 1) AS preview
          FROM conversations c
+         LEFT JOIN conversation_pins cp ON cp.conversation_id = c.id
          LEFT JOIN messages m ON m.conversation_id = c.id
          WHERE c.id = ?
          GROUP BY c.id`
@@ -1215,6 +1231,7 @@ export class LocalStore {
     const rows = this.database
       .prepare(
         `SELECT c.id, c.title, c.created_at, c.updated_at, c.archived_at,
+                CASE WHEN cp.conversation_id IS NULL THEN 0 ELSE 1 END AS pinned,
                 count(m.id) AS message_count,
                 (SELECT preview_message.content
                  FROM messages preview_message
@@ -1224,10 +1241,12 @@ export class LocalStore {
                  ORDER BY preview_message.created_at DESC, preview_message.id DESC
                  LIMIT 1) AS preview
          FROM conversations c
+         LEFT JOIN conversation_pins cp ON cp.conversation_id = c.id
          LEFT JOIN messages m ON m.conversation_id = c.id
          ${includeArchived ? '' : 'WHERE c.archived_at IS NULL'}
          GROUP BY c.id
-         ORDER BY c.updated_at DESC, c.id DESC
+         ORDER BY CASE WHEN cp.conversation_id IS NULL THEN 1 ELSE 0 END,
+                  cp.pinned_at DESC, c.updated_at DESC, c.id DESC
          LIMIT ?`
       )
       .all(CONVERSATION_LIMITS.maxConversations) as ConversationRow[]
@@ -1239,6 +1258,7 @@ export class LocalStore {
     const rows = this.database
       .prepare(
         `SELECT c.id, c.title, c.created_at, c.updated_at, c.archived_at,
+                CASE WHEN cp.conversation_id IS NULL THEN 0 ELSE 1 END AS pinned,
                 count(m.id) AS message_count,
                 (SELECT preview_message.content
                  FROM messages preview_message
@@ -1248,6 +1268,7 @@ export class LocalStore {
                  ORDER BY preview_message.created_at DESC, preview_message.id DESC
                  LIMIT 1) AS preview
          FROM conversations c
+         LEFT JOIN conversation_pins cp ON cp.conversation_id = c.id
          LEFT JOIN messages m ON m.conversation_id = c.id
          WHERE c.archived_at IS NULL
            AND (
@@ -1260,7 +1281,8 @@ export class LocalStore {
              )
            )
          GROUP BY c.id
-         ORDER BY c.updated_at DESC, c.id DESC
+         ORDER BY CASE WHEN cp.conversation_id IS NULL THEN 1 ELSE 0 END,
+                  cp.pinned_at DESC, c.updated_at DESC, c.id DESC
          LIMIT ?`
       )
       .all(term, term, CONVERSATION_LIMITS.maxConversations) as ConversationRow[]
@@ -1513,6 +1535,35 @@ export class LocalStore {
       .run(new Date().toISOString(), id)
     if (result.changes === 0) throw new Error('The archived conversation was not found.')
     appendAuditEntry(this.database, 'conversation.restored', { conversationId: id })
+  }
+
+  setConversationPinned(conversationId: string, pinned: boolean): ConversationSummary {
+    const id = z.string().uuid().parse(conversationId)
+    const shouldPin = z.boolean().parse(pinned)
+    this.database.transaction(() => {
+      const exists = this.database.prepare('SELECT 1 FROM conversations WHERE id = ?').get(id)
+      if (!exists) throw new Error('The conversation was not found.')
+
+      const currentPin = this.database
+        .prepare('SELECT 1 FROM conversation_pins WHERE conversation_id = ?')
+        .get(id)
+      if (Boolean(currentPin) === shouldPin) return
+
+      if (shouldPin) {
+        this.database
+          .prepare('INSERT INTO conversation_pins (conversation_id, pinned_at) VALUES (?, ?)')
+          .run(id, new Date().toISOString())
+      } else {
+        this.database.prepare('DELETE FROM conversation_pins WHERE conversation_id = ?').run(id)
+      }
+      appendAuditEntry(this.database, shouldPin ? 'conversation.pinned' : 'conversation.unpinned', {
+        conversationId: id
+      })
+    })()
+
+    const conversation = this.getConversation(id)
+    if (!conversation) throw new Error('The updated conversation could not be loaded.')
+    return conversation
   }
 
   deleteConversation(conversationId: string): void {
@@ -2246,6 +2297,7 @@ export class LocalStore {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       archivedAt: row.archived_at,
+      pinned: row.pinned === 1,
       messageCount: row.message_count
     })
   }

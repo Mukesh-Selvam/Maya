@@ -13,7 +13,6 @@ import ChatMarkdown from './ChatMarkdown'
 import { makeChatTextVisible } from './chat-markdown'
 
 const MESSAGE_COLLAPSE_THRESHOLD = 2_000
-const COUNTER_WARNING_THRESHOLD = 5_000
 const ASSISTANT_ROLE = 'assistant'
 
 interface ChatViewProps {
@@ -194,7 +193,6 @@ function ChatView({
 
   const selectedModel = models.find(({ id }) => id === selectedModelId) ?? null
   const title = titleOverride || conversation?.title || 'Conversation'
-  const remainingCharacters = CONVERSATION_LIMITS.composerChars - draft.length
   const matchingKeys = selectedModel
     ? keys.filter(
         (key) =>
@@ -887,6 +885,16 @@ function ChatView({
         ) : (
           <>
             <div className="chat-provider-row">
+              {selectedModel && (
+                <div
+                  className="chat-selected-model-chip"
+                  role="group"
+                  aria-label="Selected provider and model"
+                >
+                  <span>{providerLabel(selectedModel)}</span>
+                  <span>{normalizeProviderText(selectedModel.model, 128)}</span>
+                </div>
+              )}
               <label className="chat-model-picker">
                 Model
                 <select
@@ -914,9 +922,8 @@ function ChatView({
                       : 'generativelanguage.googleapis.com'}
                   </span>
                   <span>Model ID: {normalizeProviderText(selectedModel.model, 128)}</span>
-                  <span>
-                    Prompts and conversation history are sent to the provider. Free tiers may log or
-                    use prompts.
+                  <span className="chat-privacy-note">
+                    Prompts are sent to the selected provider. Free tiers may log or train on them.
                   </span>
                   <button
                     className="secondary-button"
@@ -969,11 +976,23 @@ function ChatView({
               />
               <div className="chat-composer-footer">
                 <p id="chat-composer-hint" className="chat-composer-hint">
-                  {remainingCharacters <= COUNTER_WARNING_THRESHOLD
-                    ? `${draft.length.toLocaleString()} / ${CONVERSATION_LIMITS.composerChars.toLocaleString()} characters`
-                    : 'Ctrl+Enter to send'}
+                  <span>Ctrl+Enter to send</span>
+                  <span aria-label="Character count">
+                    {draft.length.toLocaleString('en-US')} /{' '}
+                    {CONVERSATION_LIMITS.composerChars.toLocaleString('en-US')} characters
+                  </span>
                 </p>
                 <div className="chat-composer-actions">
+                  <button
+                    className="chat-attach-button"
+                    type="button"
+                    aria-label="Attach, Soon"
+                    title="Soon"
+                    disabled
+                  >
+                    <span>Attach</span>
+                    <span className="chat-attach-soon">Soon</span>
+                  </button>
                   {isSending ? (
                     <button
                       className="danger-button"

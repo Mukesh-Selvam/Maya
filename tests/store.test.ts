@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
@@ -140,6 +140,75 @@ describe('LocalStore', () => {
     expect(store.listConversations().map(({ id }) => id)).toContain(first.id)
 
     store.close()
+  })
+
+  it('migrates a copy of the pre-pin schema transactionally and idempotently', () => {
+    const originalStore = new LocalStore(databasePath)
+    const originalConversation = originalStore.createConversation(randomUUID())
+    originalStore.close()
+
+    const legacyPath = join(directory, 'orbit-v15-copy.sqlite')
+    copyFileSync(databasePath, legacyPath)
+    const legacyDatabase = new Database(legacyPath)
+    legacyDatabase.exec(`
+      DROP TABLE conversation_pins;
+      DELETE FROM schema_migrations WHERE version = 16;
+    `)
+    expect(
+      legacyDatabase.prepare('SELECT max(version) AS version FROM schema_migrations').get()
+    ).toEqual({
+      version: 15
+    })
+    legacyDatabase.close()
+
+    const upgradedStore = new LocalStore(legacyPath)
+    expect(upgradedStore.getConversation(originalConversation.id)?.pinned).toBe(false)
+    expect(upgradedStore.setConversationPinned(originalConversation.id, true).pinned).toBe(true)
+    upgradedStore.close()
+
+    const reopenedStore = new LocalStore(legacyPath)
+    expect(reopenedStore.getConversation(originalConversation.id)?.pinned).toBe(true)
+    const database = new Database(legacyPath)
+    expect(database.pragma('integrity_check')).toEqual([{ integrity_check: 'ok' }])
+    expect(
+      database.prepare('SELECT count(*) AS count FROM schema_migrations WHERE version = 16').get()
+    ).toEqual({ count: 1 })
+    database.close()
+    reopenedStore.close()
+  })
+
+  it('pins idempotently without changing archive, restore, or delete behavior', () => {
+    const store = new LocalStore(databasePath)
+    const pinned = store.createConversation(randomUUID())
+    const unpinned = store.createConversation(randomUUID())
+
+    expect(store.setConversationPinned(pinned.id, true).pinned).toBe(true)
+    expect(store.setConversationPinned(pinned.id, true).pinned).toBe(true)
+    expect(store.listConversations().map(({ id }) => id)).toEqual([pinned.id, unpinned.id])
+    expect(
+      store.listAuditEntries().filter(({ action }) => action === 'conversation.pinned')
+    ).toHaveLength(1)
+
+    store.archiveConversation(pinned.id)
+    expect(store.getConversation(pinned.id)).toMatchObject({
+      archivedAt: expect.any(String),
+      pinned: true
+    })
+    expect(store.listConversations().map(({ id }) => id)).toEqual([unpinned.id])
+    expect(store.listConversations(true).find(({ id }) => id === pinned.id)?.pinned).toBe(true)
+
+    store.restoreConversation(pinned.id)
+    expect(store.listConversations()[0]?.id).toBe(pinned.id)
+    store.deleteConversation(pinned.id)
+    expect(store.getConversation(pinned.id)).toBeUndefined()
+    expect(store.listConversations().map(({ id }) => id)).toEqual([unpinned.id])
+    store.close()
+    const database = new Database(databasePath)
+    expect(database.prepare('SELECT count(*) AS count FROM conversation_pins').get()).toEqual({
+      count: 0
+    })
+    expect(database.pragma('foreign_key_check')).toEqual([])
+    database.close()
   })
 
   it('renames conversations while keeping the audit entry free of title text', () => {

@@ -20,6 +20,7 @@ const conversation: ConversationSummary = {
   createdAt: '2026-01-01T00:00:00.000Z',
   updatedAt: '2026-01-01T00:00:00.000Z',
   archivedAt: null,
+  pinned: false,
   messageCount: 0
 }
 
@@ -240,7 +241,27 @@ describe('ChatView', () => {
   it('defaults to the configured free compatible model and streams a completed response', async () => {
     const { sendMessage } = renderChat()
     const composer = await screen.findByRole('textbox', { name: 'Message' })
+    expect(screen.getByLabelText('Character count').textContent).toBe('0 / 100,000 characters')
+    const modelChip = screen.getByRole('group', { name: 'Selected provider and model' })
+    expect(modelChip.textContent).toContain('OpenAI-compatible')
+    expect(modelChip.textContent).toContain('configured-model')
+
+    const privacyNote = screen.getByText(
+      'Prompts are sent to the selected provider. Free tiers may log or train on them.'
+    )
+    expect(privacyNote.textContent).not.toMatch(/private|secure/i)
+    const sendButton = screen.getByRole('button', { name: 'Send' })
+    expect(
+      privacyNote.compareDocumentPosition(sendButton) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy()
+
+    const attachButton = screen.getByRole('button', { name: 'Attach, Soon' })
+    expect(attachButton.hasAttribute('disabled')).toBe(true)
+    fireEvent.click(attachButton)
+    expect(sendMessage).not.toHaveBeenCalled()
+
     fireEvent.change(composer, { target: { value: 'A free-model question' } })
+    expect(screen.getByLabelText('Character count').textContent).toBe('21 / 100,000 characters')
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
 
     expect(await screen.findByText('Assistant answer')).toBeTruthy()

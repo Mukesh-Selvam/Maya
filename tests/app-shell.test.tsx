@@ -16,6 +16,7 @@ const firstConversation: ConversationSummary = {
   createdAt: '2026-01-01T00:00:00.000Z',
   updatedAt: '2026-01-01T00:00:00.000Z',
   archivedAt: null,
+  pinned: false,
   messageCount: 2
 }
 
@@ -50,26 +51,58 @@ function renderShell({
   policy = initialPolicy,
   orbitalStatus = initialOrbitalStatus,
   orbitalStatusUnavailable = false,
-  activeScreen = 'gateway'
+  activeScreen = 'gateway',
+  listPending = false,
+  listError = null,
+  searchError = null,
+  searchResult
 }: {
   conversations?: ConversationSummary[]
   policy?: PolicyState
   orbitalStatus?: OrbitalStatusSnapshot
   orbitalStatusUnavailable?: boolean
   activeScreen?: AppScreen
+  listPending?: boolean
+  listError?: Error | null
+  searchError?: Error | null
+  searchResult?: ConversationSummary[]
 } = {}): {
   onScreenChange: ReturnType<typeof vi.fn>
   setKillSwitch: ReturnType<typeof vi.fn>
   list: ReturnType<typeof vi.fn>
   search: ReturnType<typeof vi.fn>
   create: ReturnType<typeof vi.fn>
+  setPinned: ReturnType<typeof vi.fn>
   dismissOrbitalError: ReturnType<typeof vi.fn>
   emitStatus: (snapshot: OrbitalStatusSnapshot) => void
+  resolveList: (items: ConversationSummary[]) => void
   getRenderCount: () => number
 } {
-  const list = vi.fn(async () => conversations)
-  const search = vi.fn(async () => conversations)
+  let conversationState = [...conversations]
+  let resolveList: (items: ConversationSummary[]) => void = () => undefined
+  const list = vi.fn(() => {
+    if (listError) return Promise.reject(listError)
+    if (listPending) {
+      return new Promise<ConversationSummary[]>((resolve) => {
+        resolveList = resolve
+      })
+    }
+    return Promise.resolve(conversationState)
+  })
+  const search = vi.fn(async () => {
+    if (searchError) throw searchError
+    return searchResult ?? conversationState
+  })
   const create = vi.fn(async () => firstConversation)
+  const setPinned = vi.fn(async (conversationId: string, pinned: boolean) => {
+    const conversation = conversationState.find(({ id }) => id === conversationId)
+    if (!conversation) throw new Error('Conversation not found')
+    const updated = { ...conversation, pinned }
+    conversationState = conversationState.map((item) =>
+      item.id === conversationId ? updated : item
+    )
+    return updated
+  })
   const setKillSwitch = vi.fn(async (enabled: boolean) => ({
     ...policy,
     killSwitchEnabled: enabled
@@ -83,7 +116,7 @@ function renderShell({
   Object.defineProperty(window, 'orbit', {
     configurable: true,
     value: {
-      conversations: { list, search, create },
+      conversations: { list, search, create, setPinned },
       policy: {
         getState: vi.fn(async () => policy),
         setKillSwitch,
@@ -126,8 +159,10 @@ function renderShell({
     list,
     search,
     create,
+    setPinned,
     dismissOrbitalError,
     emitStatus: (snapshot) => statusListener?.(snapshot),
+    resolveList: (items) => resolveList(items),
     getRenderCount: () => renderCount
   }
 }
@@ -147,7 +182,7 @@ describe('ORBIT application shell', () => {
     expect(await screen.findByText('Build desktop shell')).toBeTruthy()
     expect(screen.getByText('Wire the trusted conversation list')).toBeTruthy()
     expect(
-      screen.getByRole('button', { name: /Build desktop shell/ }).getAttribute('aria-current')
+      document.querySelector('.conversation-row[aria-current="true"]')?.getAttribute('aria-current')
     ).toBe('true')
     expect(list).toHaveBeenCalledOnce()
 
@@ -172,6 +207,113 @@ describe('ORBIT application shell', () => {
     expect(await screen.findByText('Build desktop shell')).toBeTruthy()
   })
 
+  it('pins conversations from the sidebar and moves them ahead of unpinned rows', async () => {
+    const { setPinned } = renderShell({ conversations: [firstConversation, secondConversation] })
+    const pinButton = await screen.findByRole('button', { name: 'Pin Review policy' })
+
+    fireEvent.click(pinButton)
+
+    await waitFor(() => expect(setPinned).toHaveBeenCalledWith(secondConversation.id, true))
+    expect(
+      screen.getByRole('button', { name: 'Unpin Review policy' }).getAttribute('aria-pressed')
+    ).toBe('true')
+    expect(
+      Array.from(document.querySelectorAll('.conversation-list-item .conversation-row-title')).map(
+        (node) => node.textContent
+      )
+    ).toEqual(['Review policy', 'Build desktop shell'])
+  })
+
+  it('opens a keyboard-accessible palette with only navigation, New chat, and Search actions', async () => {
+    const { onScreenChange } = renderShell()
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true })
+
+    const dialog = await screen.findByRole('dialog', { name: 'Command palette' })
+    const input = within(dialog).getByRole('searchbox', { name: 'Filter commands' })
+    expect(document.activeElement).toBe(input)
+
+    const commandButtons = within(dialog).getAllByRole('button')
+    const commandIds = commandButtons
+      .map((button) => button.getAttribute('data-command-id'))
+      .filter((id): id is string => id !== null)
+    expect(commandIds).toEqual([
+      'navigate-home',
+      'navigate-chat',
+      'navigate-gateway',
+      'navigate-brain',
+      'navigate-memory',
+      'navigate-tools',
+      'navigate-code-agent',
+      'navigate-timeline',
+      'navigate-settings',
+      'new-chat',
+      'search-conversations'
+    ])
+    expect(onScreenChange).not.toHaveBeenCalled()
+
+    const searchCommand = within(dialog).getByRole('button', { name: /Search conversations/ })
+    searchCommand.focus()
+    fireEvent.keyDown(searchCommand, { key: 'Tab' })
+    expect(document.activeElement).toBe(
+      within(dialog).getByRole('button', { name: 'Close command palette' })
+    )
+
+    fireEvent.keyDown(input, { key: 'Escape' })
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull()
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open command palette' }))
+    const navigationDialog = await screen.findByRole('dialog', { name: 'Command palette' })
+    fireEvent.click(within(navigationDialog).getByRole('button', { name: /^Home/ }))
+    expect(onScreenChange).toHaveBeenCalledWith('home')
+  })
+
+  it('does not open the palette while typing, closes it with Ctrl+K, and leaves Alt+M untouched', async () => {
+    renderShell()
+    const searchInput = screen.getByRole('searchbox', { name: 'Search conversations' })
+    searchInput.focus()
+    fireEvent.keyDown(searchInput, { key: 'k', ctrlKey: true })
+    expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull()
+
+    const opener = screen.getByRole('button', { name: 'Open command palette' })
+    fireEvent.click(opener)
+    const paletteInput = await screen.findByRole('searchbox', { name: 'Filter commands' })
+    fireEvent.keyDown(paletteInput, { key: 'k', ctrlKey: true })
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull()
+    )
+    expect(document.activeElement).toBe(opener)
+
+    const killSwitchEvent = new KeyboardEvent('keydown', {
+      key: 'm',
+      altKey: true,
+      bubbles: true,
+      cancelable: true
+    })
+    window.dispatchEvent(killSwitchEvent)
+    expect(killSwitchEvent.defaultPrevented).toBe(false)
+  })
+
+  it('runs New chat and Search palette commands only through their existing navigation APIs', async () => {
+    const { create, onScreenChange } = renderShell()
+    fireEvent.click(screen.getByRole('button', { name: 'Open command palette' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Command palette' })
+    fireEvent.click(within(dialog).getByRole('button', { name: /^New chat/ }))
+    await waitFor(() => expect(create).toHaveBeenCalledOnce())
+    expect(onScreenChange).toHaveBeenCalledWith('chat')
+    const screenChangeCount = onScreenChange.mock.calls.length
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open command palette' }))
+    const searchDialog = await screen.findByRole('dialog', { name: 'Command palette' })
+    fireEvent.click(within(searchDialog).getByRole('button', { name: /Search conversations/ }))
+    expect(document.activeElement).toBe(
+      screen.getByRole('searchbox', { name: 'Search conversations' })
+    )
+    expect(create).toHaveBeenCalledOnce()
+    expect(onScreenChange).toHaveBeenCalledTimes(screenChangeCount)
+  })
+
   it('searches through the parameterized conversation API', async () => {
     const { search } = renderShell({ conversations: [secondConversation] })
     const searchInput = screen.getByRole('searchbox', { name: 'Search conversations' })
@@ -186,6 +328,27 @@ describe('ORBIT application shell', () => {
   it('shows the empty state when there are no conversations', async () => {
     renderShell()
     expect(await screen.findByText('No conversations yet')).toBeTruthy()
+  })
+
+  it('shows a loading state, a search empty state, and an explicit list error', async () => {
+    const pending = renderShell({ listPending: true })
+    expect(screen.getByText('Loading conversations...')).toBeTruthy()
+    pending.resolveList([])
+    expect(await screen.findByText('No conversations yet')).toBeTruthy()
+
+    cleanup()
+    renderShell({ conversations: [firstConversation], searchResult: [] })
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search conversations' }), {
+      target: { value: 'absent' }
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }))
+    expect(await screen.findByText('No matching conversations.')).toBeTruthy()
+
+    cleanup()
+    renderShell({ listError: new Error('Conversation storage is unavailable.') })
+    expect((await screen.findByRole('alert')).textContent).toBe(
+      'Conversation storage is unavailable.'
+    )
   })
 
   it('shows winning and secondary status, microphone state, and provider details', async () => {

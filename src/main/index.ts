@@ -19,10 +19,7 @@ import { join } from 'path'
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
-import {
-  confirmAndOpenExternalLink,
-  getExternalLinkConfirmationDetails
-} from './external-link'
+import { confirmAndOpenExternalLink, getExternalLinkConfirmationDetails } from './external-link'
 import { ExternalLinkRequestSchema, ExternalLinkResultSchema } from '../shared/external-link'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { z } from 'zod'
@@ -65,6 +62,7 @@ import {
   ConversationListQuerySchema,
   ConversationMessageSchema,
   ConversationMessagesQuerySchema,
+  ConversationPinnedSchema,
   ConversationRenameSchema,
   ConversationSearchSchema,
   ConversationStreamEventSchema,
@@ -216,6 +214,7 @@ const conversationListArgumentsSchema = z.tuple([ConversationListQuerySchema])
 const conversationSearchArgumentsSchema = z.tuple([ConversationSearchSchema])
 const conversationRenameArgumentsSchema = z.tuple([ConversationRenameSchema])
 const conversationMessagesArgumentsSchema = z.tuple([ConversationMessagesQuerySchema])
+const conversationPinnedArgumentsSchema = z.tuple([ConversationPinnedSchema])
 const conversationIdArgumentsSchema = z.tuple([ConversationIdSchema])
 const conversationChatArgumentsSchema = z.tuple([ConversationChatRequestSchema])
 const chatCancelArgumentsSchema = z.tuple([ChatCancelRequestSchema])
@@ -553,6 +552,13 @@ const initializePolicyEngine = (): void => {
   manifests.register({
     id: 'conversations',
     actions: [
+      {
+        id: 'set-pinned',
+        name: 'Pin or unpin conversation',
+        description: 'Change a conversation pin. This action is reversible.',
+        tier: 1,
+        inputSchema: ConversationPinnedSchema
+      },
       {
         id: 'archive',
         name: 'Archive conversation',
@@ -1487,6 +1493,31 @@ const registerConversationIpc = (): void => {
     })
     return z.undefined().parse(undefined)
   })
+
+  ipcMain.handle(
+    'conversations:set-pinned',
+    async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+      requireTrustedMainWindow(event)
+      const [input] = conversationPinnedArgumentsSchema.parse(args)
+      await requirePolicyEngine().execute({
+        toolId: 'conversations',
+        actionId: 'set-pinned',
+        taskId: randomUUID(),
+        params: input,
+        execute: (params) => {
+          const { conversationId, pinned } = ConversationPinnedSchema.parse(params)
+          requireStore().setConversationPinned(conversationId, pinned)
+        },
+        undo: (params) => {
+          const { conversationId, pinned } = ConversationPinnedSchema.parse(params)
+          requireStore().setConversationPinned(conversationId, !pinned)
+        }
+      })
+      const updated = requireStore().getConversation(input.conversationId)
+      if (!updated) throw new Error('The updated conversation could not be loaded.')
+      return ConversationSummarySchema.parse(updated)
+    }
+  )
 
   ipcMain.handle('conversations:delete', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
     requireTrustedMainWindow(event)

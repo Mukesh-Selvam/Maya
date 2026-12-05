@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
-import type { FormEvent, ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { FormEvent, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
 import type { ConversationSummary } from '../../../shared/conversation'
 import type { PolicyState } from '../../../shared/policy'
 import {
@@ -26,6 +26,11 @@ export type AppScreen =
   | 'code-agent'
   | 'timeline'
   | 'settings'
+
+type PaletteAction =
+  | { id: string; label: string; hint: string; kind: 'navigate'; screen: AppScreen }
+  | { id: 'new-chat'; label: string; hint: string; kind: 'new-chat' }
+  | { id: 'search-conversations'; label: string; hint: string; kind: 'search' }
 
 interface AppShellProps {
   activeScreen: AppScreen
@@ -55,6 +60,13 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'The request could not be completed.'
 }
 
+function sortConversations(conversations: ConversationSummary[]): ConversationSummary[] {
+  return [...conversations].sort(
+    (left, right) =>
+      Number(right.pinned) - Number(left.pinned) || right.updatedAt.localeCompare(left.updatedAt)
+  )
+}
+
 function AppShell({
   activeScreen,
   onScreenChange,
@@ -65,6 +77,8 @@ function AppShell({
   children
 }: AppShellProps): React.JSX.Element {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
+  const [commandPaletteQuery, setCommandPaletteQuery] = useState('')
   const [conversations, setConversations] = useState<ConversationSummary[]>([])
   const [searchText, setSearchText] = useState('')
   const [searchActive, setSearchActive] = useState(false)
@@ -82,11 +96,82 @@ function AppShell({
   const activeConversationIdRef = useRef(activeConversationId)
   const onConversationSelectRef = useRef(onConversationSelect)
   const createdDuringInitialLoadRef = useRef(new Map<string, ConversationSummary>())
+  const commandPaletteInputRef = useRef<HTMLInputElement>(null)
+  const commandPaletteDialogRef = useRef<HTMLElement>(null)
+  const commandPaletteReturnFocusRef = useRef<HTMLElement | null>(null)
+  const conversationSearchInputRef = useRef<HTMLInputElement>(null)
+  const focusSearchWhenExpandedRef = useRef(false)
+
+  const closeCommandPalette = useCallback((restoreFocus = true): void => {
+    setCommandPaletteOpen(false)
+    setCommandPaletteQuery('')
+    if (restoreFocus) commandPaletteReturnFocusRef.current?.focus()
+  }, [])
+
+  const openCommandPalette = useCallback((returnFocus: HTMLElement | null): void => {
+    commandPaletteReturnFocusRef.current = returnFocus
+    setCommandPaletteQuery('')
+    setCommandPaletteOpen(true)
+  }, [])
 
   useEffect(() => {
     activeConversationIdRef.current = activeConversationId
     onConversationSelectRef.current = onConversationSelect
   }, [activeConversationId, onConversationSelect])
+
+  useEffect(() => {
+    if (commandPaletteOpen) commandPaletteInputRef.current?.focus()
+  }, [commandPaletteOpen])
+
+  useEffect(() => {
+    if (!sidebarCollapsed && focusSearchWhenExpandedRef.current) {
+      focusSearchWhenExpandedRef.current = false
+      conversationSearchInputRef.current?.focus()
+    }
+  }, [sidebarCollapsed])
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (commandPaletteOpen && event.key === 'Escape') {
+        event.preventDefault()
+        closeCommandPalette()
+        return
+      }
+
+      if (
+        event.key.toLowerCase() !== 'k' ||
+        !event.ctrlKey ||
+        event.altKey ||
+        event.metaKey ||
+        event.shiftKey
+      ) {
+        return
+      }
+
+      if (commandPaletteOpen) {
+        event.preventDefault()
+        closeCommandPalette()
+        return
+      }
+
+      const target = event.target
+      if (
+        target instanceof HTMLElement &&
+        (target.isContentEditable ||
+          target.closest('input, textarea, select, [contenteditable="true"], [role="textbox"]'))
+      ) {
+        return
+      }
+
+      event.preventDefault()
+      openCommandPalette(
+        document.activeElement instanceof HTMLElement ? document.activeElement : null
+      )
+    }
+
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [closeCommandPalette, commandPaletteOpen, openCommandPalette])
 
   useEffect(() => {
     let isMounted = true
@@ -161,13 +246,12 @@ function AppShell({
           ...[...createdDuringInitialLoadRef.current.values()].filter(
             ({ id }) => !current.some((conversation) => conversation.id === id)
           )
-        ]
-          .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
-          .slice(0, 500)
+        ].slice(0, 500)
+        const sorted = sortConversations(merged).slice(0, 500)
         createdDuringInitialLoadRef.current.clear()
-        setConversations(merged)
-        if (!merged.some(({ id }) => id === activeConversationIdRef.current)) {
-          onConversationSelectRef.current(merged[0] ?? null)
+        setConversations(sorted)
+        if (!sorted.some(({ id }) => id === activeConversationIdRef.current)) {
+          onConversationSelectRef.current(sorted[0] ?? null)
         }
       })
       .catch((error: unknown) => {
@@ -193,7 +277,7 @@ function AppShell({
       onConversationSelect(created)
       onScreenChange('chat')
       setConversations((current) =>
-        [created, ...current.filter(({ id }) => id !== created.id)].slice(0, 500)
+        sortConversations([created, ...current.filter(({ id }) => id !== created.id)]).slice(0, 500)
       )
     } catch (error: unknown) {
       setConversationError(errorMessage(error))
@@ -220,6 +304,89 @@ function AppShell({
       setConversationError(errorMessage(error))
     } finally {
       setIsLoadingConversations(false)
+    }
+  }
+
+  const setConversationPinned = async (
+    conversation: ConversationSummary,
+    pinned: boolean
+  ): Promise<void> => {
+    setConversationError('')
+    try {
+      const updated = await window.orbit.conversations.setPinned(conversation.id, pinned)
+      setConversations((current) =>
+        sortConversations(current.map((item) => (item.id === updated.id ? updated : item)))
+      )
+      if (activeConversationIdRef.current === updated.id) {
+        onConversationSelectRef.current(updated)
+      }
+    } catch (error: unknown) {
+      setConversationError(errorMessage(error))
+    }
+  }
+
+  const focusConversationSearch = (): void => {
+    closeCommandPalette(false)
+    if (sidebarCollapsed) {
+      focusSearchWhenExpandedRef.current = true
+      setSidebarCollapsed(false)
+    } else {
+      conversationSearchInputRef.current?.focus()
+    }
+  }
+
+  const commandPaletteActions: PaletteAction[] = [
+    ...availableScreens.map(({ id, label }) => ({
+      id: `navigate-${id}`,
+      label,
+      hint: `Go to ${label}`,
+      kind: 'navigate' as const,
+      screen: id
+    })),
+    {
+      id: 'new-chat',
+      label: 'New chat',
+      hint: 'Create a conversation',
+      kind: 'new-chat'
+    },
+    {
+      id: 'search-conversations',
+      label: 'Search conversations',
+      hint: 'Find conversation history',
+      kind: 'search'
+    }
+  ]
+  const filteredPaletteActions = commandPaletteActions.filter(({ label, hint }) => {
+    const query = commandPaletteQuery.trim().toLowerCase()
+    return !query || `${label} ${hint}`.toLowerCase().includes(query)
+  })
+
+  const runCommandPaletteAction = (action: PaletteAction): void => {
+    if (action.kind === 'navigate') {
+      closeCommandPalette()
+      onScreenChange(action.screen)
+    } else if (action.kind === 'new-chat') {
+      closeCommandPalette()
+      void createConversation()
+    } else {
+      focusConversationSearch()
+    }
+  }
+
+  const trapCommandPaletteTab = (event: ReactKeyboardEvent<HTMLElement>): void => {
+    if (event.key !== 'Tab') return
+    const controls = commandPaletteDialogRef.current?.querySelectorAll<HTMLElement>(
+      'button:not(:disabled), input:not(:disabled)'
+    )
+    if (!controls || controls.length === 0) return
+    const first = controls[0]
+    const last = controls[controls.length - 1]
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault()
+      last?.focus()
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault()
+      first?.focus()
     }
   }
 
@@ -291,6 +458,7 @@ function AppShell({
             <div className="conversation-search-control">
               <input
                 id="conversation-search"
+                ref={conversationSearchInputRef}
                 type="search"
                 value={searchText}
                 maxLength={128}
@@ -343,17 +511,24 @@ function AppShell({
               <h2 id="conversation-heading">{searchActive ? 'Search results' : 'Conversations'}</h2>
             </div>
             {isLoadingConversations ? (
-              <p className="sidebar-empty-state">Loading conversations...</p>
+              <p className="sidebar-empty-state" aria-live="polite">
+                Loading conversations...
+              </p>
             ) : conversationError ? (
-              <p className="sidebar-error">{conversationError}</p>
+              <p className="sidebar-error" role="alert">
+                {conversationError}
+              </p>
             ) : conversations.length === 0 ? (
-              <p className="sidebar-empty-state">
+              <p className="sidebar-empty-state" aria-live="polite">
                 {searchActive ? 'No matching conversations.' : 'No conversations yet'}
               </p>
             ) : (
               <ul className="conversation-list">
                 {conversations.map((conversation) => (
-                  <li key={conversation.id}>
+                  <li
+                    className={`conversation-list-item${conversation.pinned ? ' is-pinned' : ''}`}
+                    key={conversation.id}
+                  >
                     <button
                       type="button"
                       className="conversation-row"
@@ -370,6 +545,15 @@ function AppShell({
                         {conversation.preview || 'No messages yet'}
                       </span>
                     </button>
+                    <button
+                      type="button"
+                      className="conversation-pin-button"
+                      aria-label={`${conversation.pinned ? 'Unpin' : 'Pin'} ${conversation.title}`}
+                      aria-pressed={conversation.pinned}
+                      onClick={() => void setConversationPinned(conversation, !conversation.pinned)}
+                    >
+                      {conversation.pinned ? 'Pinned' : 'Pin'}
+                    </button>
                   </li>
                 ))}
               </ul>
@@ -380,7 +564,19 @@ function AppShell({
 
       <div className="app-main">
         <header className="app-topbar" aria-label="Persistent application controls">
-          <div className="app-topbar-actions">{actions}</div>
+          <div className="app-topbar-actions">
+            {actions}
+            <button
+              type="button"
+              className="command-palette-trigger"
+              aria-label="Open command palette"
+              aria-keyshortcuts="Control+K"
+              title="Ctrl+K"
+              onClick={(event) => openCommandPalette(event.currentTarget)}
+            >
+              Commands <kbd>Ctrl+K</kbd>
+            </button>
+          </div>
           <div className="kill-switch-control">
             <span
               className={`kill-switch-state${isKillSwitchEnabled ? ' engaged' : ''}`}
@@ -456,6 +652,64 @@ function AppShell({
           )}
         </div>
       </div>
+      {commandPaletteOpen && (
+        <div
+          className="command-palette-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) closeCommandPalette()
+          }}
+        >
+          <section
+            ref={commandPaletteDialogRef}
+            className="command-palette-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Command palette"
+            onKeyDown={trapCommandPaletteTab}
+          >
+            <header className="command-palette-header">
+              <h2>Command palette</h2>
+              <button
+                type="button"
+                className="command-palette-close"
+                aria-label="Close command palette"
+                onClick={() => closeCommandPalette()}
+              >
+                Close
+              </button>
+            </header>
+            <label htmlFor="command-palette-search">Filter commands</label>
+            <input
+              ref={commandPaletteInputRef}
+              id="command-palette-search"
+              type="search"
+              autoComplete="off"
+              value={commandPaletteQuery}
+              onChange={(event) => setCommandPaletteQuery(event.currentTarget.value)}
+            />
+            {filteredPaletteActions.length > 0 ? (
+              <ul className="command-palette-list" aria-label="Available commands">
+                {filteredPaletteActions.map((action) => (
+                  <li key={action.id}>
+                    <button
+                      type="button"
+                      data-command-id={action.id}
+                      onClick={() => runCommandPaletteAction(action)}
+                    >
+                      <span>{action.label}</span>
+                      <small>{action.hint}</small>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="command-palette-empty" role="status">
+                No commands match this search.
+              </p>
+            )}
+          </section>
+        </div>
+      )}
     </div>
   )
 }
