@@ -187,15 +187,15 @@ function Brain(): React.JSX.Element {
         <span className="eyebrow">ORBIT / BRAIN</span>
         <h1>What can I help with?</h1>
         <p className="page-description">
-          ORBIT routes requests locally. Tool plans are shown before running, and every step still
-          passes through the permission policy.
+          Typed requests use a configured online provider. Tool plans are shown before running, and
+          every step still passes through the permission policy.
         </p>
       </header>
 
       <section className="brain-conversation" aria-label="Conversation">
         {messages.length === 0 ? (
           <div className="brain-empty">
-            <span className="eyebrow">LOCAL-FIRST ASSISTANT</span>
+            <span className="eyebrow">ONLINE MODEL</span>
             <p>
               Ask a question, request a tool action, or describe a goal that needs several steps.
             </p>
@@ -205,7 +205,7 @@ function Brain(): React.JSX.Element {
             <article className={`brain-message ${message.role}`} key={message.id}>
               <span className="eyebrow">{message.role === 'user' ? 'YOU' : 'ORBIT'}</span>
               <p aria-live={message.role === 'assistant' && !busy ? 'polite' : 'off'}>
-                {message.text || (busy ? 'Thinking locally…' : '')}
+                {message.text || (busy ? 'Thinking…' : '')}
               </p>
             </article>
           ))
@@ -349,7 +349,10 @@ function Brain(): React.JSX.Element {
           onChange={(event) => setPrompt(event.target.value)}
         />
         <div className="brain-composer-footer">
-          <span className="setting-description">Routing and planning use local Ollama.</span>
+          <span className="setting-description">
+            Brain uses the configured free / not billed online provider. Requests require on-screen
+            approval.
+          </span>
           <button type="submit" className="primary-button" disabled={busy || !prompt.trim()}>
             {busy ? 'Working…' : 'Send'}
           </button>

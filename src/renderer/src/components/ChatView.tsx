@@ -1,7 +1,11 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import type { ClipboardEvent, FormEvent, KeyboardEvent } from 'react'
 import { CONVERSATION_LIMITS } from '../../../shared/conversation'
-import type { ConversationMessage, ConversationSummary } from '../../../shared/conversation'
+import type {
+  ConversationChatRequest,
+  ConversationMessage,
+  ConversationSummary
+} from '../../../shared/conversation'
 import type { GatewayModel, OpenAICompatibleEndpointView } from '../../../shared/gateway'
 import type { ApprovalRequest, PolicyState } from '../../../shared/policy'
 import ApprovalCard from './ApprovalCard'
@@ -16,7 +20,7 @@ interface ChatViewProps {
   conversation: ConversationSummary | null
   onConversationSelect: (conversation: ConversationSummary | null) => void
   onConversationListChanged: () => void
-  onScreenChange: (screen: 'brain') => void
+  onScreenChange: (screen: 'brain' | 'gateway') => void
 }
 
 interface ActiveRequest {
@@ -29,9 +33,7 @@ interface ActiveRequest {
 }
 
 function providerLabel(model: GatewayModel): string {
-  if (model.provider === 'ollama') return 'local Ollama'
-  if (model.provider === 'gemini') return 'Google Gemini'
-  return 'OpenAI-compatible provider'
+  return model.provider === 'openai-compatible' ? 'OpenAI-compatible provider' : 'Google Gemini'
 }
 
 function normalizeTextForDisplay(value: string): string {
@@ -144,6 +146,7 @@ function ChatView({
   const [isLoadingModels, setIsLoadingModels] = useState(true)
   const [selectedModelId, setSelectedModelId] = useState('')
   const [selectedKeyId, setSelectedKeyId] = useState('')
+  const [clipboardPasted, setClipboardPasted] = useState(false)
   const [keys, setKeys] = useState<
     Array<{
       id: string
@@ -213,9 +216,7 @@ function ChatView({
         setModels(availableModels)
         setSelectedModelId((current) => {
           if (current && availableModels.some(({ id }) => id === current)) return current
-          return (
-            availableModels.find(({ localOnly }) => localOnly)?.id ?? availableModels[0]?.id ?? ''
-          )
+          return availableModels[0]?.id ?? ''
         })
       })
       .catch((modelLoadError: unknown) => {
@@ -413,19 +414,16 @@ function ChatView({
     event.preventDefault()
     const userMessage = draft.trim()
     if (!conversationId || !userMessage || !selectedModel || isSending) return
-    if (selectedModel.provider !== 'ollama' && !selectedKey) {
-      setError(
-        selectedModel.provider === 'gemini'
-          ? 'Select a configured Gemini key in Gateway before sending.'
-          : 'Select a configured compatible-provider key in Gateway before sending.'
-      )
+    if (!selectedKey) {
+      setError('Select a configured provider key in Gateway.')
       return
     }
 
-    const compatibleDestination =
-      selectedModel.provider === 'openai-compatible' && compatibleEndpoint
-        ? ` at ${normalizeProviderText(compatibleEndpoint.host, 255)} (model ${normalizeProviderText(selectedModel.model, 128)})`
-        : ''
+    const host =
+      selectedModel.provider === 'openai-compatible'
+        ? (compatibleEndpoint?.host ?? 'Loading endpoint')
+        : 'generativelanguage.googleapis.com'
+    const compatibleDestination = ` at ${normalizeProviderText(host, 255)} (model ${normalizeProviderText(selectedModel.model, 128)})`
     const activeRequest: ActiveRequest = {
       requestId: crypto.randomUUID(),
       messageId: crypto.randomUUID(),
@@ -435,6 +433,10 @@ function ChatView({
       terminal: false
     }
     const taskId = crypto.randomUUID()
+    const untrustedSources: ConversationChatRequest['untrustedSources'] = clipboardPasted
+      ? ['clipboard_string']
+      : []
+    setClipboardPasted(false)
     activeRequestRef.current = activeRequest
     setDraft('')
     setError('')
@@ -468,28 +470,25 @@ function ChatView({
         conversationId,
         requestId: activeRequest.requestId,
         taskId,
-        userMessage
+        userMessage,
+        untrustedSources
       }
-      if (selectedModel.provider === 'gemini' && selectedKey) {
-        await window.orbit.chat.sendMessage(
-          { ...base, provider: 'gemini', keyId: selectedKey.id },
-          (streamEvent) => handleStreamEvent(activeRequest, streamEvent)
-        )
-      } else if (selectedModel.provider === 'openai-compatible' && selectedKey) {
-        await window.orbit.chat.sendMessage(
-          {
-            ...base,
-            provider: 'openai-compatible',
-            keyId: selectedKey.id,
-            modelId: selectedModel.model
-          },
-          (streamEvent) => handleStreamEvent(activeRequest, streamEvent)
-        )
-      } else {
-        await window.orbit.chat.sendMessage({ ...base, provider: 'ollama' }, (streamEvent) =>
-          handleStreamEvent(activeRequest, streamEvent)
-        )
-      }
+      const request: ConversationChatRequest =
+        selectedModel.provider === 'gemini'
+          ? {
+              ...base,
+              provider: 'gemini',
+              keyId: selectedKey.id
+            }
+          : {
+              ...base,
+              provider: 'openai-compatible',
+              keyId: selectedKey.id,
+              modelId: selectedModel.model
+            }
+      await window.orbit.chat.sendMessage(request, (streamEvent) =>
+        handleStreamEvent(activeRequest, streamEvent)
+      )
       await refreshSelectedConversation()
     } catch (sendError: unknown) {
       setError(errorMessage(sendError))
@@ -631,7 +630,7 @@ function ChatView({
     const next = models.find(({ id }) => id === modelId)
     setSelectedModelId(modelId)
     setLastSentProvider('')
-    if (next?.provider === 'gemini' || next?.provider === 'openai-compatible') {
+    if (next) {
       setSelectedKeyId(next.keyIds[0] ?? '')
     }
   }
@@ -648,6 +647,7 @@ function ChatView({
     const start = textarea.selectionStart ?? draft.length
     const end = textarea.selectionEnd ?? start
     const pastedText = event.clipboardData.getData('text')
+    if (pastedText) setClipboardPasted(true)
     const nextDraft = `${draft.slice(0, start)}${pastedText}${draft.slice(end)}`
     setDraft(safeTextPrefix(nextDraft, CONVERSATION_LIMITS.composerChars))
   }
@@ -665,6 +665,14 @@ function ChatView({
       setBusyApprovalId(null)
     }
   }
+
+  const seenMessageKeys = new Set<string>()
+  const messageRenderKeys = messages.map((message, index) => {
+    const baseKey = `${message.id}:${message.role}`
+    const key = seenMessageKeys.has(baseKey) ? `${baseKey}:${index}` : baseKey
+    seenMessageKeys.add(key)
+    return key
+  })
 
   return (
     <main className="settings-page conversation-chat-page">
@@ -826,9 +834,9 @@ function ChatView({
                 {isLoadingEarlier ? 'Loading earlier messages...' : 'Load earlier messages'}
               </button>
             )}
-            {messages.map((message) => (
+            {messages.map((message, index) => (
               <MemoizedConversationMessage
-                key={message.id}
+                key={messageRenderKeys[index]}
                 message={message}
                 onCopy={copyMessage}
               />
@@ -842,7 +850,16 @@ function ChatView({
         {isLoadingModels ? (
           <p className="chat-model-empty">Loading configured models...</p>
         ) : models.length === 0 ? (
-          <p className="chat-model-empty">No model connected</p>
+          <div className="chat-model-empty">
+            <p>Add a model provider to start</p>
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => onScreenChange('gateway')}
+            >
+              Open Gateway
+            </button>
+          </div>
         ) : (
           <>
             <div className="chat-provider-row">
@@ -864,45 +881,31 @@ function ChatView({
               {selectedModel && (
                 <div className="chat-provider-indicator">
                   <span>Provider: {providerLabel(selectedModel)}</span>
-                  {selectedModel.provider === 'gemini' && (
-                    <span>Approval required before sending to Google Gemini.</span>
-                  )}
-                  {selectedModel.provider === 'openai-compatible' && (
-                    <>
-                      <span>
-                        Host:{' '}
-                        {compatibleEndpoint
-                          ? normalizeProviderText(compatibleEndpoint.host, 255)
-                          : 'Loading endpoint'}
-                      </span>
-                      <span>Model ID: {normalizeProviderText(selectedModel.model, 128)}</span>
-                      <span>
-                        Approval required. The exact conversation text and destination appear on the
-                        approval card.
-                      </span>
-                    </>
-                  )}
-                  {selectedModel.provider === 'gemini' && matchingKeys.length > 1 && (
+                  <span>
+                    Host:{' '}
+                    {selectedModel.provider === 'openai-compatible'
+                      ? compatibleEndpoint
+                        ? normalizeProviderText(compatibleEndpoint.host, 255)
+                        : 'Loading endpoint'
+                      : 'generativelanguage.googleapis.com'}
+                  </span>
+                  <span>Model ID: {normalizeProviderText(selectedModel.model, 128)}</span>
+                  <span>
+                    Prompts and conversation history are sent to the provider. Free tiers may log or
+                    use prompts.
+                  </span>
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    onClick={() => onScreenChange('gateway')}
+                  >
+                    Review provider consent
+                  </button>
+                  {matchingKeys.length > 1 && (
                     <label className="chat-key-picker">
-                      Gemini key
+                      {providerLabel(selectedModel)} key
                       <select
-                        aria-label="Gemini key"
-                        value={selectedKey?.id ?? ''}
-                        onChange={(event) => setSelectedKeyId(event.currentTarget.value)}
-                      >
-                        {matchingKeys.map((key) => (
-                          <option key={key.id} value={key.id}>
-                            {key.label} · {key.maskedKey}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  )}
-                  {selectedModel.provider === 'openai-compatible' && matchingKeys.length > 1 && (
-                    <label className="chat-key-picker">
-                      Compatible-provider key
-                      <select
-                        aria-label="Compatible-provider key"
+                        aria-label={`${providerLabel(selectedModel)} key`}
                         value={selectedKey?.id ?? ''}
                         onChange={(event) => setSelectedKeyId(event.currentTarget.value)}
                       >
@@ -965,7 +968,7 @@ function ChatView({
                         isLoadingMessages ||
                         !draft.trim() ||
                         !selectedModel ||
-                        (selectedModel.provider !== 'ollama' && !selectedKey) ||
+                        !selectedKey ||
                         busyAction !== ''
                       }
                     >

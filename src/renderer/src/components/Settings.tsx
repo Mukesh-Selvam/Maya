@@ -18,6 +18,8 @@ function Settings(): React.JSX.Element {
   const [isSaving, setIsSaving] = useState(false)
   const [isVerifying, setIsVerifying] = useState(false)
   const [isRunningDiagnostics, setIsRunningDiagnostics] = useState(false)
+  const [isTransferringSettings, setIsTransferringSettings] = useState(false)
+  const [settingsTransferMessage, setSettingsTransferMessage] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [auditMessage, setAuditMessage] = useState('Log has not been verified yet.')
   const [diagnostics, setDiagnostics] = useState<SystemDiagnostics | null>(null)
@@ -118,6 +120,41 @@ function Settings(): React.JSX.Element {
       setError(errorMessage(saveError))
     } finally {
       setIsSaving(false)
+    }
+  }
+
+  const exportPortableSettings = async (): Promise<void> => {
+    setIsTransferringSettings(true)
+    setSettingsTransferMessage('')
+    try {
+      const exported = await window.orbit.settings.exportPortable()
+      if (exported) {
+        setSettingsTransferMessage(
+          'Settings exported. API keys and microphone selection are not included.'
+        )
+      }
+    } catch (exportError: unknown) {
+      setError(errorMessage(exportError))
+    } finally {
+      setIsTransferringSettings(false)
+    }
+  }
+
+  const importPortableSettings = async (): Promise<void> => {
+    setIsTransferringSettings(true)
+    setSettingsTransferMessage('')
+    try {
+      const imported = await window.orbit.settings.importPortable()
+      if (imported) {
+        setSettings(imported)
+        setSettingsTransferMessage(
+          'Settings imported. API keys were not included and must be entered on this device.'
+        )
+      }
+    } catch (importError: unknown) {
+      setError(errorMessage(importError))
+    } finally {
+      setIsTransferringSettings(false)
     }
   }
 
@@ -259,6 +296,42 @@ function Settings(): React.JSX.Element {
         </label>
       </section>
 
+      <section className="settings-section" aria-labelledby="transfer-heading">
+        <div className="section-heading">
+          <div>
+            <p className="eyebrow">PORTABILITY</p>
+            <h2 id="transfer-heading">Settings transfer</h2>
+          </div>
+        </div>
+        <p className="setting-description">
+          Export or import preferences without API keys or machine-specific microphone selection.
+          Keys are encrypted for this device and must be entered again on each machine.
+        </p>
+        <div className="key-actions">
+          <button
+            className="secondary-button"
+            type="button"
+            disabled={isTransferringSettings}
+            onClick={() => void exportPortableSettings()}
+          >
+            Export settings
+          </button>
+          <button
+            className="secondary-button"
+            type="button"
+            disabled={isTransferringSettings}
+            onClick={() => void importPortableSettings()}
+          >
+            Import settings
+          </button>
+        </div>
+        {settingsTransferMessage && (
+          <p className="setting-description" role="status">
+            {settingsTransferMessage}
+          </p>
+        )}
+      </section>
+
       <section className="settings-section" aria-labelledby="about-heading">
         <div className="section-heading">
           <div>
@@ -270,6 +343,11 @@ function Settings(): React.JSX.Element {
         <p className="setting-description" data-testid="chat-history-storage-note">
           Chat history is stored locally on this device and is not encrypted. Voice transcripts are
           saved only when “Remember voice chat in memory” is enabled.
+        </p>
+        <p className="setting-description">
+          Typed prompts are sent to the selected online provider after consent and per-send
+          approval. Providers may log or train on prompts, including free tiers. Audio stays on this
+          device.
         </p>
       </section>
 
