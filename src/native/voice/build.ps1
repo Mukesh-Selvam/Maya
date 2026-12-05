@@ -1,6 +1,24 @@
+param(
+    [switch]$NativeHelperLockAlreadyHeld
+)
+
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+$nativeHelperMutex = $null
+$ownsNativeHelperMutex = $false
+if (-not $NativeHelperLockAlreadyHeld) {
+    $nativeHelperMutex = [System.Threading.Mutex]::new($false, 'Local\ORBITNativeHelpersBuild')
+    try {
+        $null = $nativeHelperMutex.WaitOne()
+        $ownsNativeHelperMutex = $true
+    }
+    catch [System.Threading.AbandonedMutexException] {
+        $ownsNativeHelperMutex = $true
+    }
+}
+
+try {
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $source = Join-Path $PSScriptRoot 'OrbitVoiceCapture.cs'
 $outputDirectory = Join-Path (Get-Location) 'build\native'
@@ -99,3 +117,12 @@ if ($hash -ne $pinnedHash) {
 }
 Write-Output "Built $output"
 Write-Output "SHA-256 $hash"
+}
+finally {
+    if ($ownsNativeHelperMutex) {
+        $nativeHelperMutex.ReleaseMutex()
+    }
+    if ($nativeHelperMutex) {
+        $nativeHelperMutex.Dispose()
+    }
+}

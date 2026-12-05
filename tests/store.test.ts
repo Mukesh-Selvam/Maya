@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { LocalStore } from '../src/main/store/database'
 import type { CodeAgentTask } from '../src/shared/code-agent'
 import { CONVERSATION_LIMITS } from '../src/shared/conversation'
@@ -18,6 +18,7 @@ describe('LocalStore', () => {
   })
 
   afterEach(() => {
+    vi.useRealTimers()
     rmSync(directory, { recursive: true, force: true })
   })
 
@@ -80,6 +81,8 @@ describe('LocalStore', () => {
   })
 
   it('stores bounded conversation history, searches with parameters, and supports archive undo', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'))
     const store = new LocalStore(databasePath)
     store.initializeSettings({ startWithWindows: false })
     const first = store.createConversation(randomUUID())
@@ -93,6 +96,7 @@ describe('LocalStore', () => {
     expect(store.getConversation(first.id)?.title).toBe('Find the percent % marker safely')
     expect(store.getConversation(first.id)?.preview).toBe('Find the percent % marker safely')
 
+    vi.setSystemTime(new Date('2026-01-01T00:00:00.001Z'))
     const assistant = store.startConversationAssistantMessage({
       id: randomUUID(),
       conversationId: first.id,
@@ -109,6 +113,7 @@ describe('LocalStore', () => {
       content: 'An unrelated message',
       source: 'typed'
     })
+    vi.setSystemTime(new Date('2026-01-01T00:00:00.002Z'))
     store.appendConversationUserMessage({
       id: randomUUID(),
       conversationId: second.id,
