@@ -540,6 +540,16 @@ const migrations = [
         PRIMARY KEY (provider, origin, model_id)
       );
     `
+  },
+  {
+    version: 15,
+    sql: `
+      ALTER TABLE gateway_provider_consents
+        ADD COLUMN last_observed_at TEXT NOT NULL DEFAULT '';
+      UPDATE gateway_provider_consents
+        SET last_observed_at = granted_at
+        WHERE last_observed_at = '';
+    `
   }
 ] as const
 
@@ -600,6 +610,7 @@ export interface StoredGatewayProviderConsent {
   modelId: string
   grantedAt: string
   expiresAt: string
+  lastObservedAt: string
   revokedAt: string | null
 }
 
@@ -1589,7 +1600,7 @@ export class LocalStore {
   ): StoredGatewayProviderConsent | undefined {
     const row = this.database
       .prepare(
-        `SELECT provider, origin, model_id, granted_at, expires_at, revoked_at
+        `SELECT provider, origin, model_id, granted_at, expires_at, last_observed_at, revoked_at
          FROM gateway_provider_consents
          WHERE provider = ? AND origin = ? AND model_id = ?`
       )
@@ -1600,6 +1611,7 @@ export class LocalStore {
           model_id: string
           granted_at: string
           expires_at: string
+          last_observed_at: string
           revoked_at: string | null
         }
       | undefined
@@ -1610,25 +1622,41 @@ export class LocalStore {
           modelId: row.model_id,
           grantedAt: row.granted_at,
           expiresAt: row.expires_at,
+          lastObservedAt: row.last_observed_at,
           revokedAt: row.revoked_at
         }
       : undefined
   }
 
   grantGatewayProviderConsent(
-    input: Omit<StoredGatewayProviderConsent, 'revokedAt'>
+    input: Omit<StoredGatewayProviderConsent, 'lastObservedAt' | 'revokedAt'>
   ): void {
     this.database
       .prepare(
         `INSERT INTO gateway_provider_consents
-          (provider, origin, model_id, granted_at, expires_at, revoked_at)
-         VALUES (@provider, @origin, @modelId, @grantedAt, @expiresAt, NULL)
+          (provider, origin, model_id, granted_at, expires_at, last_observed_at, revoked_at)
+         VALUES (@provider, @origin, @modelId, @grantedAt, @expiresAt, @grantedAt, NULL)
          ON CONFLICT(provider, origin, model_id) DO UPDATE SET
            granted_at = excluded.granted_at,
            expires_at = excluded.expires_at,
+           last_observed_at = excluded.last_observed_at,
            revoked_at = NULL`
       )
       .run(input)
+  }
+
+  observeGatewayProviderConsentClock(
+    provider: StoredGatewayProviderConsent['provider'],
+    origin: string,
+    modelId: string,
+    observedAt: string
+  ): void {
+    this.database
+      .prepare(
+        `UPDATE gateway_provider_consents SET last_observed_at = ?
+         WHERE provider = ? AND origin = ? AND model_id = ? AND revoked_at IS NULL`
+      )
+      .run(observedAt, provider, origin, modelId)
   }
 
   revokeGatewayProviderConsent(

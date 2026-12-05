@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { z } from 'zod'
 import {
   AddGatewayKeySchema,
   AddCompatibleGatewayKeySchema,
@@ -36,12 +37,20 @@ import { GatewayProviderError } from './provider'
 import type { ToolPluginLoader } from '../tools/tool-runtime'
 import type { StructuredTextModel } from '../brain/structured-model'
 import type { StructuredRequestContext } from '../brain/structured-model'
-import type { UntrustedContentSource } from '../../shared/untrusted-content'
+import {
+  UntrustedContentSourceSchema,
+  type UntrustedContentSource
+} from '../../shared/untrusted-content'
+
+const ContentApprovalOptionsSchema = z
+  .object({ sourceTypes: z.array(UntrustedContentSourceSchema).max(8) })
+  .strict()
 
 export class GatewayService implements StructuredTextModel {
   private readonly pipeline: GatewayPipeline
   private readonly internalRequests = new Set<AbortController>()
   private readonly activeRequests = new Set<AbortController>()
+  private readonly consentMonotonicDeadlines = new Map<string, number>()
 
   constructor(
     private readonly store: LocalStore,
@@ -52,7 +61,8 @@ export class GatewayService implements StructuredTextModel {
     private readonly now: () => Date = () => new Date(),
     _tools?: ToolPluginLoader,
     private readonly compatible: OpenAICompatibleAdapter = new OpenAICompatibleAdapter(),
-    private readonly killSwitch: KillSwitch = new KillSwitch()
+    private readonly killSwitch: KillSwitch = new KillSwitch(),
+    private readonly monotonicNow: () => number = () => performance.now()
   ) {
     this.killSwitch.subscribe((enabled) => {
       if (!enabled) return
@@ -165,6 +175,10 @@ export class GatewayService implements StructuredTextModel {
     const destination = this.resolveConsentDestination(input)
     const grantedAt = this.now()
     const expiresAt = new Date(grantedAt.getTime() + 30 * 24 * 60 * 60 * 1000)
+    this.consentMonotonicDeadlines.set(
+      consentKey(destination),
+      this.monotonicNow() + expiresAt.getTime() - grantedAt.getTime()
+    )
     this.store.grantGatewayProviderConsent({
       ...destination,
       grantedAt: grantedAt.toISOString(),
@@ -188,6 +202,7 @@ export class GatewayService implements StructuredTextModel {
       input.modelId,
       this.now().toISOString()
     )
+    this.consentMonotonicDeadlines.delete(consentKey(destination))
     this.store.appendAuditEntry('gateway.provider_consent_revoked', {
       provider: input.provider,
       origin: destination.origin,
@@ -391,9 +406,7 @@ export class GatewayService implements StructuredTextModel {
       signal?: AbortSignal
       onStart?: () => void
       source?: 'typed' | 'voice' | 'test'
-      contentApproval?: {
-        sourceTypes: import('../../shared/untrusted-content').UntrustedContentSource[]
-      }
+      contentApproval?: unknown
     } = {}
   ): Promise<void> {
     const request = GatewayChatRequestSchema.parse(rawRequest)
@@ -409,6 +422,16 @@ export class GatewayService implements StructuredTextModel {
     this.activeRequests.add(requestController)
     try {
       this.assertKillSwitchOff()
+      const contentApproval =
+        options.contentApproval === undefined
+          ? undefined
+          : ContentApprovalOptionsSchema.safeParse(options.contentApproval)
+      if (contentApproval && !contentApproval.success) {
+        throw new GatewayPipelineError(
+          'content_source_invalid',
+          'An unrecognized content source was blocked.'
+        )
+      }
       if (options.source === 'voice') {
         throw new GatewayPipelineError(
           'voice_not_allowed',
@@ -472,10 +495,8 @@ export class GatewayService implements StructuredTextModel {
         options.onStart?.()
         await this.pipeline.run(request, emit, undefined, requestController.signal)
       }
-      if (options.contentApproval?.sourceTypes.length) {
-        const sourceNames = options.contentApproval.sourceTypes
-          .map(sourceApprovalLabel)
-          .join(', ')
+      if (contentApproval?.success && contentApproval.data.sourceTypes.length) {
+        const sourceNames = contentApproval.data.sourceTypes.map(sourceApprovalLabel).join(', ')
         const params =
           request.provider === 'gemini'
             ? GEMINI_CHAT_PARAMS_SCHEMA.parse({ keyId: request.keyId, prompt: request.prompt })
@@ -521,9 +542,7 @@ export class GatewayService implements StructuredTextModel {
           code === 'kill_switch'
             ? 'The kill switch is engaged.'
             : redactGatewaySecrets(
-                error instanceof Error
-                  ? error.message
-                  : 'The compatible provider request failed.'
+                error instanceof Error ? error.message : 'The compatible provider request failed.'
               )
       })
     } finally {
@@ -640,10 +659,7 @@ export class GatewayService implements StructuredTextModel {
       destination.origin,
       destination.modelId
     )
-    const consented =
-      stored !== undefined &&
-      stored.revokedAt === null &&
-      new Date(stored.expiresAt).getTime() > this.now().getTime()
+    const consented = stored !== undefined && this.isConsentValid(stored)
     return GatewayProviderConsentStatusSchema.parse({
       ...destination,
       grantedAt: stored?.grantedAt ?? null,
@@ -658,13 +674,57 @@ export class GatewayService implements StructuredTextModel {
     modelId: string
   ): boolean {
     const stored = this.store.getGatewayProviderConsent(provider, origin, modelId)
-    return (
-      stored !== undefined &&
-      stored.revokedAt === null &&
-      new Date(stored.expiresAt).getTime() > this.now().getTime()
-    )
+    return stored !== undefined && this.isConsentValid(stored)
   }
 
+  private isConsentValid(
+    stored: NonNullable<ReturnType<LocalStore['getGatewayProviderConsent']>>
+  ): boolean {
+    if (stored.revokedAt !== null) return false
+
+    const now = this.now()
+    const nowMs = now.getTime()
+    const grantedAtMs = new Date(stored.grantedAt).getTime()
+    const expiresAtMs = new Date(stored.expiresAt).getTime()
+    const lastObservedAtMs = new Date(stored.lastObservedAt).getTime()
+    const key = consentKey(stored)
+    const monotonicNow = this.monotonicNow()
+    let monotonicDeadline = this.consentMonotonicDeadlines.get(key)
+    if (monotonicDeadline === undefined) {
+      monotonicDeadline = monotonicNow + Math.max(0, expiresAtMs - nowMs)
+      this.consentMonotonicDeadlines.set(key, monotonicDeadline)
+    }
+    if (
+      !Number.isFinite(nowMs) ||
+      !Number.isFinite(grantedAtMs) ||
+      !Number.isFinite(expiresAtMs) ||
+      !Number.isFinite(lastObservedAtMs) ||
+      !Number.isFinite(monotonicNow) ||
+      nowMs < grantedAtMs ||
+      nowMs < lastObservedAtMs ||
+      monotonicNow >= monotonicDeadline
+    ) {
+      this.store.revokeGatewayProviderConsent(
+        stored.provider,
+        stored.origin,
+        stored.modelId,
+        monotonicNow >= monotonicDeadline ? stored.expiresAt : stored.lastObservedAt
+      )
+      return false
+    }
+
+    this.store.observeGatewayProviderConsentClock(
+      stored.provider,
+      stored.origin,
+      stored.modelId,
+      now.toISOString()
+    )
+    return nowMs < expiresAtMs
+  }
+}
+
+function consentKey(input: { provider: string; origin: string; modelId: string }): string {
+  return JSON.stringify([input.provider, input.origin, input.modelId])
 }
 
 function sourceApprovalLabel(source: UntrustedContentSource): string {

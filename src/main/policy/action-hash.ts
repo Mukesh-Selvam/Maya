@@ -5,6 +5,7 @@ export interface ActionHashInput {
   actionId: string
   taskId: string
   params: unknown
+  approvalDetails?: string
 }
 
 function canonicalize(value: unknown, ancestors = new Set<object>()): string {
@@ -61,7 +62,8 @@ export function createActionHash(input: ActionHashInput): string {
     actionId: input.actionId,
     params: input.params,
     taskId: input.taskId,
-    toolId: input.toolId
+    toolId: input.toolId,
+    ...(input.approvalDetails === undefined ? {} : { approvalDetails: input.approvalDetails })
   })
 
   return createHash('sha256').update(canonicalInput, 'utf8').digest('hex')
