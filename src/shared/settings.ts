@@ -8,6 +8,7 @@ import type { CodeAgentApi } from './code-agent'
 import type { VoiceApi } from './voice'
 import type { ChatApi, ConversationApi } from './conversation'
 import type { OrbitalStatusApi } from './orbital-status'
+import type { ExternalLinkResult } from './external-link'
 
 export const HOTKEY_ACCELERATORS = [
   'Alt+M',
@@ -99,4 +100,7 @@ export interface OrbitApi {
   codeAgent: CodeAgentApi
   voice: VoiceApi
   orbital: OrbitalStatusApi
+  links: {
+    openExternal(url: string, linkText: string): Promise<ExternalLinkResult>
+  }
 }

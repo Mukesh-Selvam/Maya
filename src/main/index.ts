@@ -19,6 +19,11 @@ import { join } from 'path'
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
+import {
+  confirmAndOpenExternalLink,
+  getExternalLinkConfirmationDetails
+} from './external-link'
+import { ExternalLinkRequestSchema, ExternalLinkResultSchema } from '../shared/external-link'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { z } from 'zod'
 import icon from '../../resources/icon.png?asset'
@@ -1539,6 +1544,39 @@ const registerConversationIpc = (): void => {
   )
 }
 
+const registerExternalLinkIpc = (): void => {
+  ipcMain.handle('links:open-external', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [request] = args
+    const input = ExternalLinkRequestSchema.parse(request)
+    const parent = mainWindow
+    if (!parent || parent.isDestroyed()) {
+      throw new Error('The ORBIT window is unavailable for link confirmation.')
+    }
+
+    const result = await confirmAndOpenExternalLink(
+      input,
+      async (target) => {
+        const confirmation = await dialog.showMessageBox(parent, {
+          type: 'warning',
+          title: 'Open external link?',
+          message: 'A conversation contains a link that will leave ORBIT.',
+          detail: getExternalLinkConfirmationDetails(target),
+          buttons: [target.protocol === 'http:' ? 'Open insecure link' : 'Open link', 'Cancel'],
+          defaultId: 1,
+          cancelId: 1,
+          noLink: true
+        })
+        return confirmation.response === 0
+      },
+      async (href) => {
+        await shell.openExternal(href)
+      }
+    )
+    return ExternalLinkResultSchema.parse(result)
+  })
+}
+
 const registerChatIpc = (): void => {
   ipcMain.handle('chat:cancel', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
     requireTrustedMainWindow(event)
@@ -2045,10 +2083,8 @@ function createWindow(): void {
     }
   })
 
-  window.webContents.setWindowOpenHandler((details) => {
-    shell.openExternal(details.url)
-    return { action: 'deny' }
-  })
+  window.webContents.on('will-navigate', (event) => event.preventDefault())
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
 
   // HMR for renderer based on electron-vite cli.
   if (rendererUrl) {
@@ -2091,6 +2127,7 @@ if (!hasSingleInstanceLock) {
       registerCodeAgentIpc()
       registerGatewayIpc()
       registerConversationIpc()
+      registerExternalLinkIpc()
       registerChatIpc()
       registerBrainIpc()
       registerVoiceIpc()

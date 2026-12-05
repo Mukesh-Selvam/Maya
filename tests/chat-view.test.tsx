@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import ChatView from '../src/renderer/src/components/ChatView'
 import type {
@@ -107,15 +107,18 @@ function renderChat({
   messages = [],
   summaries = [conversation],
   endpoint = compatibleEndpoint,
-  policyState = emptyPolicy
+  policyState = emptyPolicy,
+  sendMessageImpl
 }: {
   models?: GatewayModel[]
   messages?: ConversationMessage[]
   summaries?: ConversationSummary[]
   endpoint?: typeof compatibleEndpoint | null
   policyState?: PolicyState
+  sendMessageImpl?: ChatApi['sendMessage']
 } = {}): {
   sendMessage: ReturnType<typeof vi.fn<ChatApi['sendMessage']>>
+  openExternal: ReturnType<typeof vi.fn>
   cancel: ReturnType<typeof vi.fn<ChatApi['cancel']>>
   rename: ReturnType<typeof vi.fn<ConversationApi['rename']>>
   list: ReturnType<typeof vi.fn<ConversationApi['list']>>
@@ -128,10 +131,14 @@ function renderChat({
   onScreenChange: ReturnType<typeof vi.fn>
   container: HTMLElement
 } {
-  const sendMessage = vi.fn<ChatApi['sendMessage']>(async (request, onEvent) => {
-    onEvent({ requestId: request.requestId, type: 'delta', text: 'Assistant answer' })
-    onEvent({ requestId: request.requestId, type: 'done' })
-  })
+  const sendMessage = vi.fn<ChatApi['sendMessage']>(
+    sendMessageImpl ??
+      (async (request, onEvent) => {
+        onEvent({ requestId: request.requestId, type: 'delta', text: 'Assistant answer' })
+        onEvent({ requestId: request.requestId, type: 'done' })
+      })
+  )
+  const openExternal = vi.fn(async () => 'cancelled' as const)
   const cancel = vi.fn<ChatApi['cancel']>(async () => true)
   const rename = vi.fn<ConversationApi['rename']>(async (id, title) => ({
     ...conversation,
@@ -189,6 +196,7 @@ function renderChat({
       conversations,
       gateway,
       policy,
+      links: { openExternal },
       chat: { sendMessage, cancel }
     }
   })
@@ -206,6 +214,7 @@ function renderChat({
 
   return {
     sendMessage,
+    openExternal,
     cancel,
     rename,
     list,
@@ -223,6 +232,7 @@ function renderChat({
 afterEach(() => {
   cleanup()
   Reflect.deleteProperty(window, 'orbit')
+  Reflect.deleteProperty(navigator, 'clipboard')
   vi.restoreAllMocks()
 })
 
@@ -371,13 +381,15 @@ describe('ChatView', () => {
   })
 
   it('renders hostile content as plain text and escapes bidi controls visibly', async () => {
-    const hostile = '<script>alert(1)</script> [link](https://bad.invalid) \u202e'
+    const hostile = '<script>alert(1)</script> [link](https://bad.invalid) \u202e\u200b'
     const { container } = renderChat({ messages: [makeMessage(hostile)] })
     const content = await screen.findByText(/<script>alert\(1\)<\/script>/)
 
     expect(content.textContent).toContain('\\u202e')
+    expect(content.textContent).toContain('\\u200b')
     expect(container.querySelector('script')).toBeNull()
     expect(container.querySelector('a')).toBeNull()
+    expect(container.querySelector('img')).toBeNull()
   })
 
   it('announces only completed assistant messages with aria-live', async () => {
@@ -389,10 +401,100 @@ describe('ChatView', () => {
     })
     renderChat({ messages: [userMessage, completed, streaming] })
 
-    await screen.findByText('Finished response')
-    expect(screen.getByText('Finished response').getAttribute('aria-live')).toBe('polite')
-    expect(screen.getByText('Question').hasAttribute('aria-live')).toBe(false)
-    expect(screen.getByText('Partial response').hasAttribute('aria-live')).toBe(false)
+    const finishedText = await screen.findByText('Finished response')
+    expect(finishedText.closest('[aria-live="polite"]')).not.toBeNull()
+    expect(screen.getByText('Question').closest('[aria-live]')).toBeNull()
+    expect(screen.getByText('Partial response').closest('[aria-live]')).toBeNull()
+  })
+
+  it('formats completed Markdown, keeps images inert, and copies only a clicked code block', async () => {
+    const code = 'const answer = 42'
+    const writeText = vi.fn(async () => undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText }
+    })
+    const { container, openExternal } = renderChat({
+      messages: [
+        makeMessage(
+          `\`\`\`ts\n${code}\n\`\`\`\n\n![chart](https://images.example.test/chart.png)\n\n[Read](https://example.test/article)`
+        )
+      ]
+    })
+
+    expect(await screen.findByRole('button', { name: 'Copy code' })).toBeTruthy()
+    const codeBlock = container.querySelector('pre')
+    expect(codeBlock?.textContent).toContain(code)
+    expect(codeBlock?.tabIndex).toBe(0)
+    const messageCard = container.querySelector<HTMLElement>('.chat-message-card')
+    expect(messageCard).not.toBeNull()
+    if (!messageCard) throw new Error('Expected the message card to be rendered')
+    expect(within(messageCard).queryByRole('button', { name: /run/i })).toBeNull()
+    expect(container.querySelector('img')).toBeNull()
+    expect(screen.getByText('[Image: chart] https://images.example.test/chart.png')).toBeTruthy()
+    expect(screen.getByText('Link text differs from destination')).toBeTruthy()
+    expect(writeText).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Copy code' }))
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(code))
+    fireEvent.click(screen.getByRole('button', { name: 'Read' }))
+    await waitFor(() =>
+      expect(openExternal).toHaveBeenCalledWith('https://example.test/article', 'Read')
+    )
+  })
+
+  it('blocks unsupported Markdown link schemes before offering an open action', async () => {
+    renderChat({ messages: [makeMessage('[Run](javascript:alert(1))')] })
+    expect(await screen.findByText(/Blocked link: javascript:/)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Run' })).toBeNull()
+  })
+
+  it('silently renders an over-limit expanded message as plain text', async () => {
+    const { container } = renderChat({
+      messages: [makeMessage(`# Header\n${'x'.repeat(100_001)}`)]
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Show full message' }))
+    await waitFor(() => {
+      expect(container.querySelector('.chat-markdown-fallback')?.textContent).toContain('# Header')
+    })
+    expect(container.querySelector('.chat-message-card h1')).toBeNull()
+  })
+
+  it('keeps split code fences plain while streaming, then formats the completed response', async () => {
+    let sendEvents: ((event: ConversationStreamEvent) => void) | null = null
+    let finishTransport: (() => void) | null = null
+    let activeRequestId = ''
+    const controlledSend: ChatApi['sendMessage'] = async (request, onEvent) => {
+      activeRequestId = request.requestId
+      sendEvents = onEvent
+      await new Promise<void>((resolve) => {
+        finishTransport = resolve
+      })
+    }
+    const { container } = renderChat({ sendMessageImpl: controlledSend })
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Message' }), {
+      target: { value: 'Show code' }
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(sendEvents).not.toBeNull())
+
+    await act(async () => {
+      sendEvents?.({ requestId: activeRequestId, type: 'delta', text: '```ts\nconst ' })
+    })
+    expect(container.querySelector('pre')).toBeNull()
+    expect(screen.getByText(/```ts/)).toBeTruthy()
+
+    await act(async () => {
+      sendEvents?.({ requestId: activeRequestId, type: 'delta', text: 'answer = 42\n```' })
+    })
+    expect(container.querySelector('pre')).toBeNull()
+
+    await act(async () => {
+      sendEvents?.({ requestId: activeRequestId, type: 'done' })
+    })
+    expect(await screen.findByRole('button', { name: 'Copy code' })).toBeTruthy()
+    expect(container.querySelector('pre')?.textContent).toContain('const answer = 42')
+    finishTransport?.()
   })
 
   it('caps a 5 MB paste at 100,000 characters and shows the counter', async () => {

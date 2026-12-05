@@ -96,6 +96,7 @@ import {
   VoiceTranscriptSchema
 } from '../shared/voice'
 import { OrbitalStatusSnapshotSchema } from '../shared/orbital-status'
+import { ExternalLinkRequestSchema, ExternalLinkResultSchema } from '../shared/external-link'
 
 function streamBrain(
   channel: 'brain:chat' | 'brain:run-plan',
@@ -685,6 +686,13 @@ const orbitApi: OrbitApi = {
     dismissError: async () => {
       const result: unknown = await ipcRenderer.invoke('orbital:dismiss-error')
       z.undefined().parse(result)
+    }
+  },
+  links: {
+    openExternal: async (url, linkText) => {
+      const request = ExternalLinkRequestSchema.parse({ url, linkText })
+      const result: unknown = await ipcRenderer.invoke('links:open-external', request)
+      return ExternalLinkResultSchema.parse(result)
     }
   }
 }

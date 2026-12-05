@@ -9,6 +9,8 @@ import type {
 import type { GatewayModel, OpenAICompatibleEndpointView } from '../../../shared/gateway'
 import type { ApprovalRequest, PolicyState } from '../../../shared/policy'
 import ApprovalCard from './ApprovalCard'
+import ChatMarkdown from './ChatMarkdown'
+import { makeChatTextVisible } from './chat-markdown'
 
 const MESSAGE_COLLAPSE_THRESHOLD = 2_000
 const COUNTER_WARNING_THRESHOLD = 5_000
@@ -34,13 +36,6 @@ interface ActiveRequest {
 
 function providerLabel(model: GatewayModel): string {
   return model.provider === 'openai-compatible' ? 'OpenAI-compatible provider' : 'Google Gemini'
-}
-
-function normalizeTextForDisplay(value: string): string {
-  return value.replace(
-    /[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g,
-    (character) => `\\u${(character.codePointAt(0) ?? 0).toString(16).padStart(4, '0')}`
-  )
 }
 
 function safeTextPrefix(value: string, maximum: number): string {
@@ -71,10 +66,14 @@ function errorMessage(error: unknown): string {
 
 function ConversationMessageView({
   message,
-  onCopy
+  onCopy,
+  onCopyCode,
+  onOpenLink
 }: {
   message: ConversationMessage
   onCopy: (message: ConversationMessage) => void
+  onCopyCode: (code: string) => void
+  onOpenLink: (url: string, linkText: string) => void
 }): React.JSX.Element {
   const [expanded, setExpanded] = useState(false)
   const isLong = message.content.length > MESSAGE_COLLAPSE_THRESHOLD
@@ -82,6 +81,7 @@ function ConversationMessageView({
     isLong && !expanded
       ? `${message.content.slice(0, MESSAGE_COLLAPSE_THRESHOLD)}\n...`
       : message.content
+  const shouldFormat = message.completion === 'complete' && (!isLong || expanded)
   const completionLabel =
     message.completion === 'stopped'
       ? 'Stopped'
@@ -105,14 +105,18 @@ function ConversationMessageView({
           </button>
         </div>
       </header>
-      <p
+      <div
         className="chat-message-content"
         {...(message.role === ASSISTANT_ROLE && message.completion === 'complete'
           ? { 'aria-live': 'polite' as const }
           : {})}
       >
-        {normalizeTextForDisplay(content)}
-      </p>
+        {shouldFormat ? (
+          <ChatMarkdown value={content} onCopyCode={onCopyCode} onOpenLink={onOpenLink} />
+        ) : (
+          makeChatTextVisible(content)
+        )}
+      </div>
       {isLong && (
         <button
           type="button"
@@ -335,6 +339,24 @@ function ChatView({
       await navigator.clipboard.writeText(message.content)
     } catch (copyFailure: unknown) {
       setCopyError(errorMessage(copyFailure))
+    }
+  }, [])
+
+  const copyCodeBlock = useCallback(async (code: string): Promise<void> => {
+    setCopyError('')
+    try {
+      await navigator.clipboard.writeText(code)
+    } catch (copyFailure: unknown) {
+      setCopyError(errorMessage(copyFailure))
+    }
+  }, [])
+
+  const openExternalLink = useCallback(async (url: string, linkText: string): Promise<void> => {
+    setError('')
+    try {
+      await window.orbit.links.openExternal(url, linkText)
+    } catch (linkFailure: unknown) {
+      setError(errorMessage(linkFailure))
     }
   }, [])
 
@@ -839,6 +861,8 @@ function ChatView({
                 key={messageRenderKeys[index]}
                 message={message}
                 onCopy={copyMessage}
+                onCopyCode={copyCodeBlock}
+                onOpenLink={openExternalLink}
               />
             ))}
             {isSending && <p className="chat-stream-status">Generating response...</p>}
