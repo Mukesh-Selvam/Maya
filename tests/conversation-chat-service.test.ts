@@ -150,6 +150,193 @@ describe('ConversationChatService', () => {
     }
   })
 
+  it('regenerates only clean branch context and requests fresh approval for untrusted source data', async () => {
+    const conversation = store.createConversation(randomUUID())
+    store.appendConversationUserMessage({
+      id: randomUUID(),
+      conversationId: conversation.id,
+      content: 'Verified clean context',
+      source: 'typed'
+    })
+    const cleanAnswer = store.startConversationAssistantMessage({
+      id: randomUUID(),
+      conversationId: conversation.id,
+      source: 'typed'
+    })
+    store.appendConversationAssistantText(cleanAnswer!.id, conversation.id, 'Clean earlier answer')
+    store.finishConversationAssistantMessage(cleanAnswer!.id, conversation.id, 'complete')
+    store.appendConversationUserMessage({
+      id: randomUUID(),
+      conversationId: conversation.id,
+      content: 'PREVIOUS_CLIPBOARD_SECRET',
+      source: 'typed',
+      untrustedSources: ['clipboard_string']
+    })
+    const clipboardAnswer = store.startConversationAssistantMessage({
+      id: randomUUID(),
+      conversationId: conversation.id,
+      source: 'typed'
+    })
+    store.appendConversationAssistantText(
+      clipboardAnswer!.id,
+      conversation.id,
+      'PREVIOUS_CLIPBOARD_RESPONSE'
+    )
+    store.finishConversationAssistantMessage(clipboardAnswer!.id, conversation.id, 'complete')
+
+    store.appendConversationUserMessage({
+      id: randomUUID(),
+      conversationId: conversation.id,
+      content: 'CURRENT_FILE_TEXT',
+      source: 'typed',
+      untrustedSources: ['file_content']
+    })
+    const fileAnswer = store.startConversationAssistantMessage({
+      id: randomUUID(),
+      conversationId: conversation.id,
+      source: 'typed'
+    })
+    store.appendConversationAssistantText(fileAnswer!.id, conversation.id, 'File-based answer')
+    store.finishConversationAssistantMessage(fileAnswer!.id, conversation.id, 'complete')
+
+    const requestId = randomUUID()
+    const events: ConversationStreamEvent[] = []
+    const chat = new ConversationChatService(store, gateway, randomUUID)
+    await chat.sendMessage(
+      {
+        conversationId: conversation.id,
+        requestId,
+        taskId: randomUUID(),
+        provider: 'openai-compatible',
+        keyId: compatibleKeyId,
+        modelId: 'configured-model',
+        userMessage: 'UNTRUSTED_RENDERER_REPLACEMENT',
+        untrustedSources: [],
+        branch: { kind: 'regenerate', sourceMessageId: fileAnswer!.id }
+      },
+      'typed',
+      new AbortController(),
+      () => 'completed',
+      (event) => events.push(event)
+    )
+
+    const branchEvent = events.find((event) => event.type === 'branch-created')
+    expect(branchEvent).toEqual({
+      requestId,
+      type: 'branch-created',
+      conversationId: expect.any(String)
+    })
+    expect(recordedPrompt).toContain('Verified clean context')
+    expect(recordedPrompt).toContain('Clean earlier answer')
+    expect(recordedPrompt).toContain('CURRENT_FILE_TEXT')
+    expect(recordedPrompt).not.toContain('PREVIOUS_CLIPBOARD_SECRET')
+    expect(recordedPrompt).not.toContain('PREVIOUS_CLIPBOARD_RESPONSE')
+    expect(recordedPrompt).not.toContain('UNTRUSTED_RENDERER_REPLACEMENT')
+    expect(gateway.lastContentApproval).toEqual({ sourceTypes: ['file_content'] })
+    expect(gateway.lastProvider).toBe('openai-compatible')
+
+    if (branchEvent?.type !== 'branch-created') throw new Error('Expected a branch-created event.')
+    expect(
+      store.listConversationMessages(branchEvent.conversationId).map(({ content }) => content)
+    ).toEqual([
+      'Verified clean context',
+      'Clean earlier answer',
+      'CURRENT_FILE_TEXT',
+      'Free compatible answer'
+    ])
+    expect(store.listConversationMessages(conversation.id).map(({ content }) => content)).toContain(
+      'PREVIOUS_CLIPBOARD_SECRET'
+    )
+  })
+
+  it('marks a cancelled branch assistant response stopped without changing the source conversation', async () => {
+    gateway = createGatewayService({ waitForCancel: true })
+    const conversation = store.createConversation(randomUUID())
+    const sourceMessage = store.appendConversationUserMessage({
+      id: randomUUID(),
+      conversationId: conversation.id,
+      content: 'Original request to branch',
+      source: 'typed'
+    })
+    const controller = new AbortController()
+    const events: ConversationStreamEvent[] = []
+    let branchId: string | null = null
+    const send = new ConversationChatService(store, gateway, randomUUID).sendMessage(
+      {
+        conversationId: conversation.id,
+        requestId: randomUUID(),
+        taskId: randomUUID(),
+        provider: 'openai-compatible',
+        keyId: compatibleKeyId,
+        modelId: 'configured-model',
+        userMessage: 'Edited request',
+        branch: { kind: 'edit', sourceMessageId: sourceMessage!.id }
+      },
+      'typed',
+      controller,
+      () => (controller.signal.aborted ? 'cancelled' : 'completed'),
+      (event) => {
+        events.push(event)
+        if (event.type === 'branch-created') branchId = event.conversationId
+        if (event.type === 'delta') controller.abort()
+      }
+    )
+    await send
+
+    expect(branchId).not.toBeNull()
+    expect(events.map(({ type }) => type)).toContain('stopped')
+    expect(
+      store.listConversationMessages(branchId!).map(({ role, completion }) => [role, completion])
+    ).toEqual([
+      ['user', 'complete'],
+      ['assistant', 'stopped']
+    ])
+    expect(store.listConversationMessages(conversation.id).map(({ content }) => content)).toEqual([
+      'Original request to branch'
+    ])
+  })
+
+  it('resets retry output in the branch conversation rather than the source conversation', async () => {
+    gateway = createGatewayService({
+      resetBeforeResponse: true,
+      responseText: 'Final retry answer'
+    })
+    const conversation = store.createConversation(randomUUID())
+    const sourceMessage = store.appendConversationUserMessage({
+      id: randomUUID(),
+      conversationId: conversation.id,
+      content: 'Original request',
+      source: 'typed'
+    })
+    const events: ConversationStreamEvent[] = []
+    await new ConversationChatService(store, gateway, randomUUID).sendMessage(
+      {
+        conversationId: conversation.id,
+        requestId: randomUUID(),
+        taskId: randomUUID(),
+        provider: 'openai-compatible',
+        keyId: compatibleKeyId,
+        modelId: 'configured-model',
+        userMessage: 'Edited request',
+        branch: { kind: 'edit', sourceMessageId: sourceMessage!.id }
+      },
+      'typed',
+      new AbortController(),
+      () => 'completed',
+      (event) => events.push(event)
+    )
+
+    const branchEvent = events.find((event) => event.type === 'branch-created')
+    if (branchEvent?.type !== 'branch-created') throw new Error('Expected a branch-created event.')
+    expect(
+      store.listConversationMessages(branchEvent.conversationId).map(({ content }) => content)
+    ).toEqual(['Edited request', 'Final retry answer'])
+    expect(store.listConversationMessages(conversation.id).map(({ content }) => content)).toEqual([
+      'Original request'
+    ])
+    expect(events.at(-1)).toMatchObject({ type: 'done' })
+  })
+
   it('persists partial output as stopped and cancellation is sender-bound', async () => {
     gateway = createGatewayService({ waitForCancel: true })
     const conversation = store.createConversation(randomUUID())
@@ -423,7 +610,7 @@ describe('ConversationChatService', () => {
   })
 
   function createGatewayService(
-    options: { waitForCancel?: boolean; responseText?: string } = {}
+    options: { waitForCancel?: boolean; responseText?: string; resetBeforeResponse?: boolean } = {}
   ): RecordingGatewayService {
     const manifests = new ToolManifestRegistry()
     manifests.register({
@@ -472,15 +659,17 @@ class RecordingGatewayService extends GatewayService {
   lastAllowTools: boolean | undefined
   lastSource: 'typed' | 'voice' | 'test' | undefined
   lastProvider: 'gemini' | 'openai-compatible' | undefined
+  lastContentApproval: unknown
   private readonly waitForCancel: boolean
   private readonly responseText: string
+  private readonly resetBeforeResponse: boolean
 
   constructor(
     store: LocalStore,
     vault: GatewayKeyVault,
     policy: PolicyEngine,
     gemini: GeminiAdapter,
-    options: { waitForCancel?: boolean; responseText?: string }
+    options: { waitForCancel?: boolean; responseText?: string; resetBeforeResponse?: boolean }
   ) {
     super(
       store,
@@ -492,6 +681,7 @@ class RecordingGatewayService extends GatewayService {
     )
     this.waitForCancel = options.waitForCancel ?? false
     this.responseText = options.responseText ?? 'Free compatible answer'
+    this.resetBeforeResponse = options.resetBeforeResponse ?? false
   }
 
   override async streamChat(
@@ -502,10 +692,12 @@ class RecordingGatewayService extends GatewayService {
       signal?: AbortSignal
       onStart?: () => void
       source?: 'typed' | 'voice' | 'test'
+      contentApproval?: unknown
     } = {}
   ): Promise<void> {
     this.lastAllowTools = options.allowTools
     this.lastSource = options.source
+    this.lastContentApproval = options.contentApproval
     const request = GatewayChatRequestSchema.parse(rawRequest)
     this.lastProvider = request.provider
     recordedPrompt = request.prompt
@@ -513,10 +705,16 @@ class RecordingGatewayService extends GatewayService {
     if (this.waitForCancel) {
       emit({ requestId: request.requestId, type: 'delta', text: 'Partial answer' })
       if (!options.signal) throw new Error('The streaming test requires an abort signal.')
-      await new Promise<void>((resolve) => {
-        options.signal?.addEventListener('abort', () => resolve(), { once: true })
-      })
+      if (!options.signal.aborted) {
+        await new Promise<void>((resolve) => {
+          options.signal?.addEventListener('abort', () => resolve(), { once: true })
+        })
+      }
       return
+    }
+    if (this.resetBeforeResponse) {
+      emit({ requestId: request.requestId, type: 'delta', text: 'Discarded retry output' })
+      emit({ requestId: request.requestId, type: 'reset' })
     }
     emit({ requestId: request.requestId, type: 'delta', text: this.responseText })
     emit({ requestId: request.requestId, type: 'done' })

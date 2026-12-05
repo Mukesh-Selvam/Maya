@@ -12,6 +12,8 @@ export const CONVERSATION_LIMITS = Object.freeze({
   maxMessagesPerConversation: 500,
   maxStoredChars: 20_000_000,
   maxContextMessages: 50,
+  maxBranchesPerConversation: 20,
+  maxBranchDepth: 5,
   defaultPageSize: 20,
   maxPageSize: 20,
   searchChars: 128
@@ -41,6 +43,29 @@ export const ConversationSummarySchema = z
   })
   .strict()
 export type ConversationSummary = z.infer<typeof ConversationSummarySchema>
+
+export const ConversationBranchKindSchema = z.enum(['edit', 'regenerate'])
+export type ConversationBranchKind = z.infer<typeof ConversationBranchKindSchema>
+
+export const ConversationBranchSchema = z
+  .object({
+    conversation: ConversationSummarySchema,
+    rootConversationId: z.string().uuid(),
+    parentConversationId: z.string().uuid().nullable(),
+    anchorMessageId: z.string().uuid().nullable(),
+    kind: ConversationBranchKindSchema.nullable(),
+    depth: z.number().int().min(0).max(CONVERSATION_LIMITS.maxBranchDepth)
+  })
+  .strict()
+export type ConversationBranch = z.infer<typeof ConversationBranchSchema>
+
+export const ConversationBranchOperationSchema = z
+  .object({
+    kind: ConversationBranchKindSchema,
+    sourceMessageId: z.string().uuid()
+  })
+  .strict()
+export type ConversationBranchOperation = z.infer<typeof ConversationBranchOperationSchema>
 
 export const ConversationMessageSchema = z
   .object({
@@ -99,7 +124,8 @@ const ConversationChatBaseSchema = z.object({
   requestId: z.string().uuid(),
   taskId: z.string().uuid(),
   userMessage: UserMessageSchema,
-  untrustedSources: z.array(UntrustedContentSourceSchema).max(8).default([])
+  untrustedSources: z.array(UntrustedContentSourceSchema).max(8).default([]),
+  branch: ConversationBranchOperationSchema.optional()
 })
 
 export const ConversationChatRequestSchema = z.discriminatedUnion('provider', [
@@ -125,13 +151,21 @@ export const ChatCancelResultSchema = z.object({ cancelled: z.boolean() }).stric
 
 export const ConversationStreamEventSchema = z.union([
   GatewayStreamEventSchema,
-  z.object({ requestId: z.string().uuid(), type: z.literal('stopped') }).strict()
+  z.object({ requestId: z.string().uuid(), type: z.literal('stopped') }).strict(),
+  z
+    .object({
+      requestId: z.string().uuid(),
+      type: z.literal('branch-created'),
+      conversationId: z.string().uuid()
+    })
+    .strict()
 ])
 export type ConversationStreamEvent = z.infer<typeof ConversationStreamEventSchema>
 
 export interface ConversationApi {
   list(includeArchived?: boolean): Promise<ConversationSummary[]>
   search(query: string): Promise<ConversationSummary[]>
+  listBranches(conversationId: string): Promise<ConversationBranch[]>
   create(): Promise<ConversationSummary>
   rename(conversationId: string, title: string): Promise<ConversationSummary>
   loadMessages(

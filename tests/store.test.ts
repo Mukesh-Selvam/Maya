@@ -151,8 +151,12 @@ describe('LocalStore', () => {
     copyFileSync(databasePath, legacyPath)
     const legacyDatabase = new Database(legacyPath)
     legacyDatabase.exec(`
+      DROP TRIGGER delete_conversation_branches_on_anchor_delete;
+      DROP TRIGGER delete_conversation_branches_on_parent_delete;
+      DROP TABLE conversation_branches;
+      DROP TABLE conversation_message_provenance;
       DROP TABLE conversation_pins;
-      DELETE FROM schema_migrations WHERE version = 16;
+      DELETE FROM schema_migrations WHERE version IN (16, 17);
     `)
     expect(
       legacyDatabase.prepare('SELECT max(version) AS version FROM schema_migrations').get()
@@ -209,6 +213,256 @@ describe('LocalStore', () => {
     })
     expect(database.pragma('foreign_key_check')).toEqual([])
     database.close()
+  })
+
+  it('backs up the previous schema before the additive branch migration and preserves its data', () => {
+    const original = new LocalStore(databasePath)
+    const conversation = original.createConversation(randomUUID())
+    const userMessage = original.appendConversationUserMessage({
+      id: randomUUID(),
+      conversationId: conversation.id,
+      content: 'Keep this conversation during migration',
+      source: 'typed'
+    })
+    expect(userMessage).not.toBeNull()
+    original.close()
+
+    const previousSchemaPath = join(directory, 'orbit-v16-with-data.sqlite')
+    copyFileSync(databasePath, previousSchemaPath)
+    const previousDatabase = new Database(previousSchemaPath)
+    previousDatabase.exec(`
+      DROP TRIGGER delete_conversation_branches_on_anchor_delete;
+      DROP TRIGGER delete_conversation_branches_on_parent_delete;
+      DROP TABLE conversation_branches;
+      DROP TABLE conversation_message_provenance;
+      DELETE FROM schema_migrations WHERE version = 17;
+    `)
+    expect(
+      previousDatabase.prepare('SELECT max(version) AS version FROM schema_migrations').get()
+    ).toEqual({ version: 16 })
+    previousDatabase.close()
+
+    const migrated = new LocalStore(previousSchemaPath)
+    expect(migrated.getConversation(conversation.id)).toMatchObject({
+      title: 'Keep this conversation during migration',
+      messageCount: 1
+    })
+    expect(migrated.listConversationMessages(conversation.id)).toMatchObject([
+      { id: userMessage?.id, content: 'Keep this conversation during migration' }
+    ])
+    expect(migrated.getConversationMessageProvenance(userMessage!.id)).toEqual({
+      known: false,
+      sourceTypes: []
+    })
+    migrated.close()
+
+    const backups = readdirSync(directory).filter((file) =>
+      file.startsWith('orbit-v16-with-data.sqlite.pre-v17-')
+    )
+    expect(backups).toHaveLength(1)
+    const backupDatabase = new Database(join(directory, backups[0]!))
+    expect(
+      backupDatabase.prepare('SELECT content FROM messages WHERE id = ?').get(userMessage!.id)
+    ).toEqual({ content: 'Keep this conversation during migration' })
+    expect(
+      backupDatabase.prepare('SELECT max(version) AS version FROM schema_migrations').get()
+    ).toEqual({ version: 16 })
+    expect(
+      backupDatabase
+        .prepare("SELECT count(*) AS count FROM sqlite_master WHERE name = 'conversation_branches'")
+        .get()
+    ).toEqual({ count: 0 })
+    backupDatabase.close()
+
+    const reopened = new LocalStore(previousSchemaPath)
+    expect(reopened.getConversation(conversation.id)?.messageCount).toBe(1)
+    reopened.close()
+    expect(
+      readdirSync(directory).filter((file) =>
+        file.startsWith('orbit-v16-with-data.sqlite.pre-v17-')
+      )
+    ).toHaveLength(1)
+  })
+
+  it('creates persistent branches with parent ancestry and preserves original message history', () => {
+    const store = new LocalStore(databasePath)
+    const root = store.createConversation(randomUUID())
+    const originalUser = store.appendConversationUserMessage({
+      id: randomUUID(),
+      conversationId: root.id,
+      content: 'Original request',
+      source: 'typed'
+    })
+    const originalAssistant = store.startConversationAssistantMessage({
+      id: randomUUID(),
+      conversationId: root.id,
+      source: 'typed'
+    })
+    store.appendConversationAssistantText(originalAssistant!.id, root.id, 'Original answer')
+    store.finishConversationAssistantMessage(originalAssistant!.id, root.id, 'complete')
+
+    const edit = store.createConversationBranch({
+      parentConversationId: root.id,
+      sourceMessageId: originalUser!.id,
+      kind: 'edit'
+    })
+    expect(edit.conversation.id).not.toBe(root.id)
+    expect(edit.untrustedSources).toEqual([])
+    expect(
+      store.appendConversationUserMessage({
+        id: randomUUID(),
+        conversationId: edit.conversation.id,
+        content: 'Edited request',
+        source: 'typed'
+      })?.content
+    ).toBe('Edited request')
+    const editAssistant = store.startConversationAssistantMessage({
+      id: randomUUID(),
+      conversationId: edit.conversation.id,
+      source: 'typed'
+    })
+    store.appendConversationAssistantText(editAssistant!.id, edit.conversation.id, 'Edited answer')
+    store.finishConversationAssistantMessage(editAssistant!.id, edit.conversation.id, 'complete')
+
+    const editBranch = store
+      .listConversationBranches(edit.conversation.id)
+      .find(({ conversation }) => conversation.id === edit.conversation.id)
+    expect(editBranch).toMatchObject({
+      rootConversationId: root.id,
+      parentConversationId: root.id,
+      anchorMessageId: originalUser!.id,
+      kind: 'edit',
+      depth: 1
+    })
+    expect(store.listConversationMessages(root.id).map(({ content }) => content)).toEqual([
+      'Original request',
+      'Original answer'
+    ])
+    expect(
+      store.listConversationMessages(edit.conversation.id).map(({ content }) => content)
+    ).toEqual(['Edited request', 'Edited answer'])
+    store.close()
+
+    const reopened = new LocalStore(databasePath)
+    expect(reopened.listConversationBranches(root.id)).toHaveLength(2)
+    expect(
+      reopened.listConversationMessages(edit.conversation.id).map(({ content }) => content)
+    ).toEqual(['Edited request', 'Edited answer'])
+    reopened.close()
+  })
+
+  it('enforces branch count and ancestry depth caps', () => {
+    const store = new LocalStore(databasePath)
+    const root = store.createConversation(randomUUID())
+    const rootUser = store.appendConversationUserMessage({
+      id: randomUUID(),
+      conversationId: root.id,
+      content: 'Branch source',
+      source: 'typed'
+    })
+
+    let parentConversationId = root.id
+    let sourceMessageId = rootUser!.id
+    for (let depth = 1; depth <= CONVERSATION_LIMITS.maxBranchDepth; depth += 1) {
+      const branch = store.createConversationBranch({
+        parentConversationId,
+        sourceMessageId,
+        kind: 'edit'
+      })
+      expect(
+        store
+          .listConversationBranches(branch.conversation.id)
+          .find(({ conversation }) => conversation.id === branch.conversation.id)?.depth
+      ).toBe(depth)
+      const user = store.appendConversationUserMessage({
+        id: randomUUID(),
+        conversationId: branch.conversation.id,
+        content: `Branch depth ${depth}`,
+        source: 'typed'
+      })
+      parentConversationId = branch.conversation.id
+      sourceMessageId = user!.id
+    }
+    expect(() =>
+      store.createConversationBranch({
+        parentConversationId,
+        sourceMessageId,
+        kind: 'edit'
+      })
+    ).toThrow(/maximum conversation branch depth/)
+    store.close()
+
+    const countStore = new LocalStore(join(directory, 'branch-cap.sqlite'))
+    const countRoot = countStore.createConversation(randomUUID())
+    const countAnchor = countStore.appendConversationUserMessage({
+      id: randomUUID(),
+      conversationId: countRoot.id,
+      content: 'Shared branch anchor',
+      source: 'typed'
+    })
+    for (let index = 0; index < CONVERSATION_LIMITS.maxBranchesPerConversation; index += 1) {
+      countStore.createConversationBranch({
+        parentConversationId: countRoot.id,
+        sourceMessageId: countAnchor!.id,
+        kind: 'edit'
+      })
+    }
+    expect(() =>
+      countStore.createConversationBranch({
+        parentConversationId: countRoot.id,
+        sourceMessageId: countAnchor!.id,
+        kind: 'edit'
+      })
+    ).toThrow(/maximum number of branches/)
+    countStore.close()
+  })
+
+  it('deletes anchored branch trees with their source message or source conversation', () => {
+    const store = new LocalStore(databasePath)
+    const root = store.createConversation(randomUUID())
+    const rootUser = store.appendConversationUserMessage({
+      id: randomUUID(),
+      conversationId: root.id,
+      content: 'Root message',
+      source: 'typed'
+    })
+    const firstBranch = store.createConversationBranch({
+      parentConversationId: root.id,
+      sourceMessageId: rootUser!.id,
+      kind: 'edit'
+    })
+    const branchUser = store.appendConversationUserMessage({
+      id: randomUUID(),
+      conversationId: firstBranch.conversation.id,
+      content: 'Branch message',
+      source: 'typed'
+    })
+    const secondBranch = store.createConversationBranch({
+      parentConversationId: firstBranch.conversation.id,
+      sourceMessageId: branchUser!.id,
+      kind: 'edit'
+    })
+
+    store.deleteConversationMessage(root.id, rootUser!.id)
+    expect(store.getConversation(root.id)).toBeDefined()
+    expect(store.getConversation(firstBranch.conversation.id)).toBeUndefined()
+    expect(store.getConversation(secondBranch.conversation.id)).toBeUndefined()
+
+    const survivingSource = store.appendConversationUserMessage({
+      id: randomUUID(),
+      conversationId: root.id,
+      content: 'Conversation deletion source',
+      source: 'typed'
+    })
+    const thirdBranch = store.createConversationBranch({
+      parentConversationId: root.id,
+      sourceMessageId: survivingSource!.id,
+      kind: 'edit'
+    })
+    store.deleteConversation(root.id)
+    expect(store.getConversation(root.id)).toBeUndefined()
+    expect(store.getConversation(thirdBranch.conversation.id)).toBeUndefined()
+    store.close()
   })
 
   it('renames conversations while keeping the audit entry free of title text', () => {

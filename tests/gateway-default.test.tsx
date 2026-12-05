@@ -43,7 +43,17 @@ describe('Chat provider default', () => {
           onStateChanged: vi.fn(() => () => undefined)
         },
         conversations: {
-          loadMessages: vi.fn(async () => [])
+          loadMessages: vi.fn(async () => []),
+          listBranches: vi.fn(async () => [
+            {
+              conversation,
+              rootConversationId: conversation.id,
+              parentConversationId: null,
+              anchorMessageId: null,
+              kind: null,
+              depth: 0
+            }
+          ])
         },
         chat: {
           sendMessage: vi.fn(async () => undefined),

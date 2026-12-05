@@ -3,6 +3,8 @@ import type { ClipboardEvent, FormEvent, KeyboardEvent } from 'react'
 import { CONVERSATION_LIMITS } from '../../../shared/conversation'
 import type {
   ConversationChatRequest,
+  ConversationBranch,
+  ConversationBranchOperation,
   ConversationMessage,
   ConversationSummary
 } from '../../../shared/conversation'
@@ -31,6 +33,7 @@ interface ActiveRequest {
   provider: GatewayModel['provider']
   providerName: string
   terminal: boolean
+  branchConversationId?: string
 }
 
 function providerLabel(model: GatewayModel): string {
@@ -67,12 +70,16 @@ function ConversationMessageView({
   message,
   onCopy,
   onCopyCode,
-  onOpenLink
+  onOpenLink,
+  onEditAndResend,
+  onRegenerate
 }: {
   message: ConversationMessage
   onCopy: (message: ConversationMessage) => void
   onCopyCode: (code: string) => void
   onOpenLink: (url: string, linkText: string) => void
+  onEditAndResend: (message: ConversationMessage) => void
+  onRegenerate: (message: ConversationMessage) => void
 }): React.JSX.Element {
   const [expanded, setExpanded] = useState(false)
   const isLong = message.content.length > MESSAGE_COLLAPSE_THRESHOLD
@@ -102,6 +109,26 @@ function ConversationMessageView({
           >
             Copy
           </button>
+          {message.role === 'user' && message.completion === 'complete' && (
+            <button
+              type="button"
+              className="chat-edit-resend-button"
+              aria-label="Edit and resend message"
+              onClick={() => onEditAndResend(message)}
+            >
+              Edit &amp; resend
+            </button>
+          )}
+          {message.role === 'assistant' && message.completion === 'complete' && (
+            <button
+              type="button"
+              className="chat-regenerate-button"
+              aria-label="Regenerate response"
+              onClick={() => onRegenerate(message)}
+            >
+              Regenerate
+            </button>
+          )}
         </div>
       </header>
       <div
@@ -141,6 +168,12 @@ function ChatView({
   onScreenChange
 }: ChatViewProps): React.JSX.Element {
   const [messages, setMessages] = useState<ConversationMessage[]>([])
+  const [branches, setBranches] = useState<ConversationBranch[]>([])
+  const [branchOperation, setBranchOperation] = useState<ConversationBranchOperation | null>(null)
+  const [branchOperationConversationId, setBranchOperationConversationId] = useState<string | null>(
+    null
+  )
+  const [branchError, setBranchError] = useState('')
   const [draft, setDraft] = useState('')
   const [models, setModels] = useState<GatewayModel[]>([])
   const [compatibleEndpoint, setCompatibleEndpoint] = useState<OpenAICompatibleEndpointView | null>(
@@ -189,6 +222,26 @@ function ChatView({
   }, [])
   useEffect(() => {
     conversationIdRef.current = conversationId
+  }, [conversationId])
+
+  useEffect(() => {
+    if (!conversationId) {
+      return
+    }
+    let isMounted = true
+    window.orbit.conversations
+      .listBranches(conversationId)
+      .then((items) => {
+        if (isMounted && conversationIdRef.current === conversationId) setBranches(items)
+      })
+      .catch((loadError: unknown) => {
+        if (isMounted && conversationIdRef.current === conversationId) {
+          setBranchError(errorMessage(loadError))
+        }
+      })
+    return () => {
+      isMounted = false
+    }
   }, [conversationId])
 
   const selectedModel = models.find(({ id }) => id === selectedModelId) ?? null
@@ -378,6 +431,33 @@ function ChatView({
     }
   }
 
+  const prepareEditBranch = (message: ConversationMessage): void => {
+    if (!conversationId || isSending) return
+    setBranchOperation({ kind: 'edit', sourceMessageId: message.id })
+    setBranchOperationConversationId(conversationId)
+    setDraft(message.content)
+    setError('')
+    composerRef.current?.focus()
+  }
+
+  const prepareRegenerateBranch = (message: ConversationMessage): void => {
+    if (!conversationId || isSending) return
+    const messageIndex = messages.findIndex(({ id }) => id === message.id)
+    const sourceUserMessage = messages
+      .slice(0, messageIndex)
+      .reverse()
+      .find(({ role }) => role === 'user')
+    if (!sourceUserMessage) {
+      setError('Load the earlier user message before regenerating this response.')
+      return
+    }
+    setBranchOperation({ kind: 'regenerate', sourceMessageId: message.id })
+    setBranchOperationConversationId(conversationId)
+    setDraft(sourceUserMessage.content)
+    setError('')
+    composerRef.current?.focus()
+  }
+
   const handleStreamEvent = (
     activeRequest: ActiveRequest,
     event: Parameters<Parameters<typeof window.orbit.chat.sendMessage>[1]>[0]
@@ -386,6 +466,10 @@ function ChatView({
       event.requestId !== activeRequest.requestId ||
       conversationIdRef.current !== activeRequest.conversationId
     ) {
+      return
+    }
+    if (event.type === 'branch-created') {
+      activeRequest.branchConversationId = event.conversationId
       return
     }
     if (event.type === 'delta') {
@@ -444,6 +528,8 @@ function ChatView({
         ? (compatibleEndpoint?.host ?? 'Loading endpoint')
         : 'generativelanguage.googleapis.com'
     const compatibleDestination = ` at ${normalizeProviderText(host, 255)} (model ${normalizeProviderText(selectedModel.model, 128)})`
+    const activeBranchOperation =
+      branchOperationConversationId === conversationId ? branchOperation : null
     const activeRequest: ActiveRequest = {
       requestId: crypto.randomUUID(),
       messageId: crypto.randomUUID(),
@@ -491,7 +577,8 @@ function ChatView({
         requestId: activeRequest.requestId,
         taskId,
         userMessage,
-        untrustedSources
+        untrustedSources,
+        ...(activeBranchOperation ? { branch: activeBranchOperation } : {})
       }
       const request: ConversationChatRequest =
         selectedModel.provider === 'gemini'
@@ -509,7 +596,19 @@ function ChatView({
       await window.orbit.chat.sendMessage(request, (streamEvent) =>
         handleStreamEvent(activeRequest, streamEvent)
       )
-      await refreshSelectedConversation()
+      if (activeRequest.branchConversationId) {
+        const updatedBranches = await window.orbit.conversations.listBranches(conversationId)
+        setBranches(updatedBranches)
+        setBranchError('')
+        const createdBranch = updatedBranches.find(
+          ({ conversation: branchConversation }) =>
+            branchConversation.id === activeRequest.branchConversationId
+        )
+        if (createdBranch) onConversationSelect(createdBranch.conversation)
+        onConversationListChanged()
+      } else {
+        await refreshSelectedConversation()
+      }
     } catch (sendError: unknown) {
       setError(errorMessage(sendError))
       if (!activeRequest.terminal && conversationIdRef.current === conversationId) {
@@ -523,7 +622,7 @@ function ChatView({
       }
     } finally {
       if (activeRequestRef.current === activeRequest) activeRequestRef.current = null
-      if (mountedRef.current && conversationIdRef.current === conversationId) {
+      if (mountedRef.current) {
         setIsSending(false)
         setIsStopping(false)
         composerRef.current?.focus()
@@ -772,6 +871,51 @@ function ChatView({
         </div>
       </header>
 
+      {conversationId && branches.length > 0 && (
+        <div className="chat-branch-control">
+          <label htmlFor="conversation-branch">Conversation branch</label>
+          <select
+            id="conversation-branch"
+            value={
+              branches.some(({ conversation: item }) => item.id === conversationId)
+                ? conversationId
+                : ''
+            }
+            onChange={(event) => {
+              const selected = branches.find(
+                ({ conversation: item }) => item.id === event.currentTarget.value
+              )
+              if (selected) onConversationSelect(selected.conversation)
+            }}
+          >
+            {branches.map((branch, index) => {
+              const label =
+                branch.kind === null
+                  ? `Original conversation: ${branch.conversation.title}`
+                  : `Branch ${index}: ${branch.kind === 'edit' ? 'edited' : 'regenerated'} response`
+              return (
+                <option key={branch.conversation.id} value={branch.conversation.id}>
+                  {label}
+                </option>
+              )
+            })}
+          </select>
+          {branchOperation && branchOperationConversationId === conversationId && (
+            <p className="chat-branch-notice" role="status">
+              {branchOperation.kind === 'edit'
+                ? 'Editing a new branch. The original conversation will remain unchanged.'
+                : 'A new response branch will be created. The original conversation will remain unchanged.'}
+            </p>
+          )}
+        </div>
+      )}
+
+      {branchError && (
+        <p className="error-message" role="alert">
+          {branchError}
+        </p>
+      )}
+
       {archivedConversationId && (
         <div className="chat-undo-banner">
           <span>Conversation archived.</span>
@@ -861,6 +1005,8 @@ function ChatView({
                 onCopy={copyMessage}
                 onCopyCode={copyCodeBlock}
                 onOpenLink={openExternalLink}
+                onEditAndResend={prepareEditBranch}
+                onRegenerate={prepareRegenerateBranch}
               />
             ))}
             {isSending && <p className="chat-stream-status">Generating response...</p>}
@@ -983,6 +1129,20 @@ function ChatView({
                   </span>
                 </p>
                 <div className="chat-composer-actions">
+                  {branchOperation && branchOperationConversationId === conversationId && (
+                    <button
+                      className="secondary-button"
+                      type="button"
+                      disabled={isSending}
+                      onClick={() => {
+                        setBranchOperation(null)
+                        setBranchOperationConversationId(null)
+                        setDraft('')
+                      }}
+                    >
+                      Cancel branch edit
+                    </button>
+                  )}
                   <button
                     className="chat-attach-button"
                     type="button"
@@ -1015,7 +1175,11 @@ function ChatView({
                         busyAction !== ''
                       }
                     >
-                      Send
+                      {branchOperation && branchOperationConversationId === conversationId
+                        ? branchOperation.kind === 'edit'
+                          ? 'Create edited branch'
+                          : 'Regenerate in branch'
+                        : 'Send'}
                     </button>
                   )}
                 </div>

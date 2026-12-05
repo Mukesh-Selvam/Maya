@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import ChatView from '../src/renderer/src/components/ChatView'
 import type {
   ChatApi,
+  ConversationBranch,
   ConversationApi,
   ConversationMessage,
   ConversationStreamEvent,
@@ -107,6 +108,16 @@ function renderChat({
   models = [compatibleModel],
   messages = [],
   summaries = [conversation],
+  branches = [
+    {
+      conversation,
+      rootConversationId: conversation.id,
+      parentConversationId: null,
+      anchorMessageId: null,
+      kind: null,
+      depth: 0
+    }
+  ],
   endpoint = compatibleEndpoint,
   policyState = emptyPolicy,
   sendMessageImpl
@@ -114,6 +125,7 @@ function renderChat({
   models?: GatewayModel[]
   messages?: ConversationMessage[]
   summaries?: ConversationSummary[]
+  branches?: ConversationBranch[]
   endpoint?: typeof compatibleEndpoint | null
   policyState?: PolicyState
   sendMessageImpl?: ChatApi['sendMessage']
@@ -123,6 +135,7 @@ function renderChat({
   cancel: ReturnType<typeof vi.fn<ChatApi['cancel']>>
   rename: ReturnType<typeof vi.fn<ConversationApi['rename']>>
   list: ReturnType<typeof vi.fn<ConversationApi['list']>>
+  listBranches: ReturnType<typeof vi.fn<ConversationApi['listBranches']>>
   archive: ReturnType<typeof vi.fn<ConversationApi['archive']>>
   restore: ReturnType<typeof vi.fn<ConversationApi['restore']>>
   deleteConversation: ReturnType<typeof vi.fn<ConversationApi['delete']>>
@@ -157,6 +170,7 @@ function renderChat({
     if (includeArchived) return summaries
     return archived ? summaries.filter(({ id }) => id !== conversation.id) : summaries
   })
+  const listBranches = vi.fn<ConversationApi['listBranches']>(async () => branches)
   const archive = vi.fn<ConversationApi['archive']>(async (id) => {
     if (id === conversation.id) archived = true
   })
@@ -169,6 +183,7 @@ function renderChat({
 
   const conversations: Partial<ConversationApi> = {
     list,
+    listBranches,
     search: vi.fn(async () => summaries),
     create: vi.fn(async () => conversation),
     rename,
@@ -219,6 +234,7 @@ function renderChat({
     cancel,
     rename,
     list,
+    listBranches,
     archive,
     restore,
     deleteConversation,
@@ -294,6 +310,130 @@ describe('ChatView', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Open Gateway' }))
     expect(onScreenChange).toHaveBeenCalledWith('gateway')
     expect(sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('creates an edited branch only when the user explicitly sends the edited prompt', async () => {
+    const userMessage = makeMessage('Original prompt', {
+      id: 'a2c15a86-e0d1-4f89-9d3e-131d36a63978',
+      role: 'user'
+    })
+    const assistantMessage = makeMessage('Original response')
+    const branchConversation: ConversationSummary = {
+      ...conversation,
+      id: 'a2c15a86-e0d1-4f89-9d3e-131d36a63979',
+      title: 'A conversation branch'
+    }
+    const branches: ConversationBranch[] = [
+      {
+        conversation,
+        rootConversationId: conversation.id,
+        parentConversationId: null,
+        anchorMessageId: null,
+        kind: null,
+        depth: 0
+      },
+      {
+        conversation: branchConversation,
+        rootConversationId: conversation.id,
+        parentConversationId: conversation.id,
+        anchorMessageId: userMessage.id,
+        kind: 'edit',
+        depth: 1
+      }
+    ]
+    const { sendMessage, onConversationSelect } = renderChat({
+      messages: [userMessage, assistantMessage],
+      branches,
+      sendMessageImpl: async (request, onEvent) => {
+        onEvent({
+          requestId: request.requestId,
+          type: 'branch-created',
+          conversationId: branchConversation.id
+        })
+        onEvent({ requestId: request.requestId, type: 'delta', text: 'Branch answer' })
+        onEvent({ requestId: request.requestId, type: 'done' })
+      }
+    })
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit and resend message' }))
+    const composer = screen.getByRole('textbox', { name: 'Message' }) as HTMLTextAreaElement
+    expect(composer.value).toBe('Original prompt')
+    fireEvent.change(composer, { target: { value: 'Edited prompt' } })
+    expect(sendMessage).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Create edited branch' }))
+
+    await waitFor(() => expect(sendMessage).toHaveBeenCalledOnce())
+    expect(sendMessage.mock.calls[0]?.[0]).toMatchObject({
+      conversationId: conversation.id,
+      userMessage: 'Edited prompt',
+      branch: { kind: 'edit', sourceMessageId: userMessage.id }
+    })
+    await waitFor(() => expect(onConversationSelect).toHaveBeenCalledWith(branchConversation))
+  })
+
+  it('regenerates in a visible branch and lets the user switch conversation branches', async () => {
+    const userMessage = makeMessage('Retry this prompt', {
+      id: 'a2c15a86-e0d1-4f89-9d3e-131d36a63978',
+      role: 'user'
+    })
+    const assistantMessage = makeMessage('Original response', {
+      id: 'a2c15a86-e0d1-4f89-9d3e-131d36a63977'
+    })
+    const branchConversation: ConversationSummary = {
+      ...conversation,
+      id: 'a2c15a86-e0d1-4f89-9d3e-131d36a63979',
+      title: 'A conversation branch'
+    }
+    const branches: ConversationBranch[] = [
+      {
+        conversation,
+        rootConversationId: conversation.id,
+        parentConversationId: null,
+        anchorMessageId: null,
+        kind: null,
+        depth: 0
+      },
+      {
+        conversation: branchConversation,
+        rootConversationId: conversation.id,
+        parentConversationId: conversation.id,
+        anchorMessageId: assistantMessage.id,
+        kind: 'regenerate',
+        depth: 1
+      }
+    ]
+    const { sendMessage, onConversationSelect } = renderChat({
+      messages: [userMessage, assistantMessage],
+      branches,
+      sendMessageImpl: async (request, onEvent) => {
+        onEvent({
+          requestId: request.requestId,
+          type: 'branch-created',
+          conversationId: branchConversation.id
+        })
+        onEvent({ requestId: request.requestId, type: 'done' })
+      }
+    })
+
+    expect((await screen.findByRole('combobox', { name: 'Conversation branch' })).value).toBe(
+      conversation.id
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Regenerate response' }))
+    expect((screen.getByRole('textbox', { name: 'Message' }) as HTMLTextAreaElement).value).toBe(
+      'Retry this prompt'
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Regenerate in branch' }))
+    await waitFor(() => expect(sendMessage).toHaveBeenCalledOnce())
+    expect(sendMessage.mock.calls[0]?.[0]).toMatchObject({
+      userMessage: 'Retry this prompt',
+      branch: { kind: 'regenerate', sourceMessageId: assistantMessage.id }
+    })
+    await waitFor(() => expect(onConversationSelect).toHaveBeenCalledWith(branchConversation))
+
+    fireEvent.change(screen.getByRole('combobox', { name: 'Conversation branch' }), {
+      target: { value: conversation.id }
+    })
+    expect(onConversationSelect).toHaveBeenLastCalledWith(conversation)
   })
 
   it('calls the real cancel bridge and marks the persisted partial response stopped', async () => {

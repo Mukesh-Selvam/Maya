@@ -44,6 +44,7 @@ import {
 import {
   ChatCancelRequestSchema,
   ChatCancelResultSchema,
+  ConversationBranchSchema,
   ConversationChatRequestSchema,
   ConversationIdSchema,
   ConversationListQuerySchema,
@@ -330,6 +331,11 @@ const orbitApi: OrbitApi = {
       const input = ConversationSearchSchema.parse({ query })
       const result: unknown = await ipcRenderer.invoke('conversations:search', input)
       return z.array(ConversationSummarySchema).parse(result)
+    },
+    listBranches: async (conversationId) => {
+      const input = ConversationIdSchema.parse({ conversationId })
+      const result: unknown = await ipcRenderer.invoke('conversations:list-branches', input)
+      return z.array(ConversationBranchSchema).parse(result)
     },
     create: async () => {
       const result: unknown = await ipcRenderer.invoke('conversations:create')

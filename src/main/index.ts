@@ -56,6 +56,7 @@ import {
 import {
   ChatCancelRequestSchema,
   ChatCancelResultSchema,
+  ConversationBranchSchema,
   ConversationChatRequestSchema,
   ConversationClearParamsSchema,
   ConversationIdSchema,
@@ -1428,6 +1429,14 @@ const registerConversationIpc = (): void => {
     requireTrustedMainWindow(event)
     const [{ query }] = conversationSearchArgumentsSchema.parse(args)
     return z.array(ConversationSummarySchema).parse(requireStore().searchConversations(query))
+  })
+
+  ipcMain.handle('conversations:list-branches', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    const [{ conversationId }] = conversationIdArgumentsSchema.parse(args)
+    return z
+      .array(ConversationBranchSchema)
+      .parse(requireStore().listConversationBranches(conversationId))
   })
 
   ipcMain.handle('conversations:create', (event: IpcMainInvokeEvent, ...args: unknown[]) => {

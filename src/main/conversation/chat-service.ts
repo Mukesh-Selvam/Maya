@@ -44,16 +44,48 @@ export class ConversationChatService {
       throw new Error('The active conversation was not found.')
     }
 
-    const history = this.store.getConversationContext(request.conversationId)
-    const prompt = this.formatPrompt(history, conversation.messageCount, request.userMessage)
+    let targetConversationId = request.conversationId
+    let currentMessage = request.userMessage
+    let untrustedSources = request.untrustedSources
+    if (request.branch) {
+      const branch = this.store.createConversationBranch({
+        parentConversationId: request.conversationId,
+        sourceMessageId: request.branch.sourceMessageId,
+        kind: request.branch.kind
+      })
+      targetConversationId = branch.conversation.id
+      if (request.branch.kind === 'regenerate') currentMessage = branch.userMessage
+      untrustedSources = [...new Set([...untrustedSources, ...branch.untrustedSources])]
+      emit({
+        requestId: request.requestId,
+        type: 'branch-created',
+        conversationId: targetConversationId
+      })
+    }
+
+    const targetConversation = this.store.getConversation(targetConversationId)
+    if (!targetConversation || targetConversation.archivedAt !== null) {
+      throw new Error('The active conversation branch could not be loaded.')
+    }
+    const history = this.store.getConversationContext(targetConversationId)
+    const prompt = this.formatPrompt(history, targetConversation.messageCount, currentMessage)
     const userMessage = this.store.appendConversationUserMessage({
       id: this.createId(),
-      conversationId: request.conversationId,
-      content: request.userMessage,
-      source: trustedSource
+      conversationId: targetConversationId,
+      content: currentMessage,
+      source: trustedSource,
+      untrustedSources
     })
     const shouldPersist = userMessage !== null
     let assistantMessageId: string | null = null
+    if (request.branch && shouldPersist) {
+      assistantMessageId =
+        this.store.startConversationAssistantMessage({
+          id: this.createId(),
+          conversationId: targetConversationId,
+          source: trustedSource
+        })?.id ?? null
+    }
     let responseCharacters = 0
     const localFailure: { value: { code: string; message: string } | null } = { value: null }
     let gatewayFailure: Extract<GatewayStreamEvent, { type: 'error' }> | null = null
@@ -88,7 +120,7 @@ export class ConversationChatService {
               if (assistantMessageId && boundedText) {
                 this.store.appendConversationAssistantText(
                   assistantMessageId,
-                  request.conversationId,
+                  targetConversationId,
                   boundedText
                 )
                 responseCharacters += boundedText.length
@@ -105,7 +137,7 @@ export class ConversationChatService {
               try {
                 this.store.appendConversationAssistantText(
                   assistantMessageId,
-                  request.conversationId,
+                  targetConversationId,
                   event.text
                 )
               } catch (error) {
@@ -128,10 +160,7 @@ export class ConversationChatService {
           if (event.type === 'reset') {
             if (assistantMessageId) {
               try {
-                this.store.resetConversationAssistantText(
-                  assistantMessageId,
-                  request.conversationId
-                )
+                this.store.resetConversationAssistantText(assistantMessageId, targetConversationId)
               } catch (error) {
                 localFailure.value = {
                   code: 'history_storage_error',
@@ -156,15 +185,15 @@ export class ConversationChatService {
           allowTools: false,
           signal: controller.signal,
           source: trustedSource,
-          ...(request.untrustedSources.length
-            ? { contentApproval: { sourceTypes: request.untrustedSources } }
+          ...(untrustedSources.length
+            ? { contentApproval: { sourceTypes: untrustedSources } }
             : {}),
           onStart: () => {
-            if (!shouldPersist) return
+            if (!shouldPersist || assistantMessageId) return
             assistantMessageId =
               this.store.startConversationAssistantMessage({
                 id: this.createId(),
-                conversationId: request.conversationId,
+                conversationId: targetConversationId,
                 source: trustedSource
               })?.id ?? null
           }
@@ -184,13 +213,13 @@ export class ConversationChatService {
 
     const finish = finishRequest()
     if (finish === 'cancelled' || finish === 'missing' || finish === 'not-owner') {
-      this.finishAssistantIfPresent(assistantMessageId, request.conversationId, 'stopped')
+      this.finishAssistantIfPresent(assistantMessageId, targetConversationId, 'stopped')
       emit({ requestId: request.requestId, type: 'stopped' })
       return
     }
 
     if (localFailure.value) {
-      this.finishAssistantIfPresent(assistantMessageId, request.conversationId, 'incomplete')
+      this.finishAssistantIfPresent(assistantMessageId, targetConversationId, 'incomplete')
       emit({
         requestId: request.requestId,
         type: 'error',
@@ -201,12 +230,12 @@ export class ConversationChatService {
     }
 
     if (gatewayFailure) {
-      this.finishAssistantIfPresent(assistantMessageId, request.conversationId, 'incomplete')
+      this.finishAssistantIfPresent(assistantMessageId, targetConversationId, 'incomplete')
       emit(gatewayFailure)
       return
     }
 
-    this.finishAssistantIfPresent(assistantMessageId, request.conversationId, 'complete')
+    this.finishAssistantIfPresent(assistantMessageId, targetConversationId, 'complete')
     emit({ requestId: request.requestId, type: 'done' })
   }
 

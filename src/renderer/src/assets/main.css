@@ -2108,6 +2108,7 @@ textarea:focus-visible {
 .chat-page-header,
 .chat-title-area,
 .chat-conversation-actions,
+.chat-branch-control,
 .chat-provider-row,
 .chat-composer-footer,
 .chat-composer-actions,
@@ -2144,6 +2145,35 @@ textarea:focus-visible {
 .chat-conversation-actions {
   flex-wrap: wrap;
   justify-content: flex-end;
+}
+
+.chat-branch-control {
+  display: grid;
+  justify-items: start;
+  gap: 5px;
+  margin: 0 0 14px;
+}
+
+.chat-branch-control label {
+  color: var(--orbit-text-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.chat-branch-control select {
+  width: min(100%, 440px);
+  min-height: 36px;
+  padding: 5px 9px;
+  border: 1px solid var(--orbit-border);
+  border-radius: 7px;
+  background: var(--orbit-surface);
+  color: var(--orbit-text);
+  font: inherit;
+}
+
+.chat-branch-notice {
+  color: var(--orbit-slate-ink);
+  font-size: 12px;
 }
 
 .chat-thread {

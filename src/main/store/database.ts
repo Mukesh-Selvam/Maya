@@ -1,4 +1,6 @@
-import { createHash } from 'node:crypto'
+import { constants, copyFileSync, existsSync } from 'node:fs'
+import { randomUUID, createHash } from 'node:crypto'
+import { resolve } from 'node:path'
 import Database from 'better-sqlite3'
 import {
   AuditVerificationSchema,
@@ -15,15 +17,23 @@ import {
 import { redactCodeAgentSecrets, sanitizeCodeAgentText } from '../../shared/code-agent-output'
 import {
   CONVERSATION_LIMITS,
+  ConversationBranchSchema,
   ConversationCompletionSchema,
+  ConversationBranchKindSchema,
   ConversationMessageSchema,
   ConversationSourceSchema,
   ConversationSummarySchema,
   type ConversationCompletion,
+  type ConversationBranch,
+  type ConversationBranchKind,
   type ConversationMessage,
   type ConversationSource,
   type ConversationSummary
 } from '../../shared/conversation'
+import {
+  UntrustedContentSourceSchema,
+  type UntrustedContentSource
+} from '../../shared/untrusted-content'
 import {
   OpenAICompatibleProviderConfigSchema,
   type OpenAICompatibleProviderConfig
@@ -563,6 +573,58 @@ const migrations = [
       CREATE INDEX IF NOT EXISTS conversation_pins_pinned_at
         ON conversation_pins(pinned_at DESC);
     `
+  },
+  {
+    version: 17,
+    sql: `
+      CREATE TABLE IF NOT EXISTS conversation_message_provenance (
+        message_id TEXT PRIMARY KEY NOT NULL
+          REFERENCES messages(id) ON DELETE CASCADE,
+        known INTEGER NOT NULL CHECK (known IN (0, 1)),
+        source_types_json TEXT NOT NULL
+      );
+
+      INSERT OR IGNORE INTO conversation_message_provenance
+        (message_id, known, source_types_json)
+      SELECT id, 0, '[]' FROM messages WHERE role = 'user';
+
+      CREATE TABLE IF NOT EXISTS conversation_branches (
+        conversation_id TEXT PRIMARY KEY NOT NULL
+          REFERENCES conversations(id) ON DELETE CASCADE,
+        root_conversation_id TEXT NOT NULL
+          REFERENCES conversations(id) ON DELETE CASCADE,
+        parent_conversation_id TEXT NOT NULL
+          REFERENCES conversations(id) ON DELETE CASCADE,
+        anchor_message_id TEXT NOT NULL
+          REFERENCES messages(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('edit', 'regenerate')),
+        depth INTEGER NOT NULL CHECK (depth BETWEEN 1 AND 5),
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS conversation_branches_root
+        ON conversation_branches(root_conversation_id, created_at, conversation_id);
+
+      CREATE TRIGGER IF NOT EXISTS delete_conversation_branches_on_parent_delete
+        BEFORE DELETE ON conversations
+        BEGIN
+          DELETE FROM conversations
+          WHERE id IN (
+            SELECT conversation_id FROM conversation_branches
+            WHERE parent_conversation_id = OLD.id
+          );
+        END;
+
+      CREATE TRIGGER IF NOT EXISTS delete_conversation_branches_on_anchor_delete
+        BEFORE DELETE ON messages
+        BEGIN
+          DELETE FROM conversations
+          WHERE id IN (
+            SELECT conversation_id FROM conversation_branches
+            WHERE anchor_message_id = OLD.id
+          );
+        END;
+    `
   }
 ] as const
 
@@ -800,6 +862,27 @@ interface ConversationMessageRow {
   created_at: string
 }
 
+interface ConversationBranchRow {
+  conversation_id: string
+  root_conversation_id: string
+  parent_conversation_id: string
+  anchor_message_id: string
+  kind: ConversationBranchKind
+  depth: number
+  created_at: string
+}
+
+interface ConversationMessageProvenance {
+  known: boolean
+  sourceTypes: UntrustedContentSource[]
+}
+
+export interface CreatedConversationBranch {
+  conversation: ConversationSummary
+  untrustedSources: UntrustedContentSource[]
+  userMessage: string
+}
+
 export interface GatewayCostGroups {
   byProvider: Array<{
     id: string
@@ -874,7 +957,26 @@ function appendAuditEntry(
     .run({ ...entry, entry_hash: hashEntry(entry) })
 }
 
-function runMigrations(database: Database.Database): void {
+function backupBeforeBranchMigration(database: Database.Database, databasePath: string): void {
+  if (databasePath === ':memory:' || databasePath.startsWith('file:')) {
+    throw new Error(
+      'A file-backed database is required before applying conversation branch migration.'
+    )
+  }
+  const sourcePath = resolve(databasePath)
+  if (!existsSync(sourcePath)) {
+    throw new Error('The conversation database could not be backed up before migration.')
+  }
+  const checkpoint = database.pragma('wal_checkpoint(TRUNCATE)') as
+    Array<{ busy: number }> | undefined
+  if (!checkpoint || checkpoint.some(({ busy }) => busy !== 0)) {
+    throw new Error('SQLite could not checkpoint the conversation database before migration.')
+  }
+  const backupPath = `${sourcePath}.pre-v17-${Date.now()}-${randomUUID()}.bak`
+  copyFileSync(sourcePath, backupPath, constants.COPYFILE_EXCL)
+}
+
+function runMigrations(database: Database.Database, databasePath: string): void {
   database.exec(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       version INTEGER PRIMARY KEY NOT NULL,
@@ -888,6 +990,8 @@ function runMigrations(database: Database.Database): void {
       .get(migration.version)
 
     if (applied) continue
+
+    if (migration.version === 17) backupBeforeBranchMigration(database, databasePath)
 
     database.transaction(() => {
       database.exec(migration.sql)
@@ -905,9 +1009,10 @@ export class LocalStore {
     const database = new Database(databasePath)
     try {
       database.pragma('foreign_keys = ON')
+      database.pragma('recursive_triggers = ON')
       database.pragma('journal_mode = WAL')
       database.pragma('secure_delete = ON')
-      runMigrations(database)
+      runMigrations(database, databasePath)
     } catch (error) {
       database.close()
       throw error
@@ -1289,6 +1394,241 @@ export class LocalStore {
     return rows.map((row) => this.toConversationSummary(row))
   }
 
+  listConversationBranches(conversationId: string): ConversationBranch[] {
+    const id = z.string().uuid().parse(conversationId)
+    if (!this.getConversation(id)) throw new Error('The conversation was not found.')
+    const requestedBranch = this.database
+      .prepare('SELECT root_conversation_id FROM conversation_branches WHERE conversation_id = ?')
+      .get(id) as { root_conversation_id: string } | undefined
+    const rootConversationId = requestedBranch?.root_conversation_id ?? id
+    const branchRows = this.database
+      .prepare(
+        `SELECT conversation_id, root_conversation_id, parent_conversation_id,
+                anchor_message_id, kind, depth, created_at
+         FROM conversation_branches
+         WHERE root_conversation_id = ?
+         ORDER BY created_at, conversation_id`
+      )
+      .all(rootConversationId) as ConversationBranchRow[]
+    const rootConversation = this.getConversation(rootConversationId)
+    if (!rootConversation) throw new Error('The root conversation was not found.')
+    return [
+      ConversationBranchSchema.parse({
+        conversation: rootConversation,
+        rootConversationId,
+        parentConversationId: null,
+        anchorMessageId: null,
+        kind: null,
+        depth: 0
+      }),
+      ...branchRows.map((branch) => {
+        const conversation = this.getConversation(branch.conversation_id)
+        if (!conversation) throw new Error('A conversation branch could not be loaded.')
+        return ConversationBranchSchema.parse({
+          conversation,
+          rootConversationId: branch.root_conversation_id,
+          parentConversationId: branch.parent_conversation_id,
+          anchorMessageId: branch.anchor_message_id,
+          kind: branch.kind,
+          depth: branch.depth
+        })
+      })
+    ]
+  }
+
+  createConversationBranch(input: {
+    parentConversationId: string
+    sourceMessageId: string
+    kind: ConversationBranchKind
+  }): CreatedConversationBranch {
+    const parentConversationId = z.string().uuid().parse(input.parentConversationId)
+    const sourceMessageId = z.string().uuid().parse(input.sourceMessageId)
+    const kind = ConversationBranchKindSchema.parse(input.kind)
+    const branchId = randomUUID()
+    let untrustedSources: UntrustedContentSource[] = []
+    let userMessage = ''
+
+    this.database.transaction(() => {
+      const parent = this.getConversation(parentConversationId)
+      if (!parent || parent.archivedAt !== null) {
+        throw new Error('The active conversation was not found.')
+      }
+      const source = this.database
+        .prepare(
+          `SELECT id, conversation_id, role, content, created_at
+           FROM messages WHERE id = ? AND conversation_id = ?`
+        )
+        .get(sourceMessageId, parentConversationId) as
+        | Pick<ConversationMessageRow, 'id' | 'conversation_id' | 'role' | 'content' | 'created_at'>
+        | undefined
+      if (
+        !source ||
+        (kind === 'edit' && source.role !== 'user') ||
+        (kind === 'regenerate' && source.role !== 'assistant')
+      ) {
+        throw new Error('The selected source message cannot be branched with this action.')
+      }
+
+      const sourceUserMessage =
+        kind === 'edit'
+          ? source
+          : (this.database
+              .prepare(
+                `SELECT id, conversation_id, role, content, created_at
+                 FROM messages
+                 WHERE conversation_id = ? AND role = 'user'
+                   AND (created_at < ? OR (created_at = ? AND id < ?))
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT 1`
+              )
+              .get(parentConversationId, source.created_at, source.created_at, source.id) as
+              typeof source | undefined)
+      if (!sourceUserMessage) {
+        throw new Error('The selected assistant response has no user message to regenerate.')
+      }
+
+      const provenance = this.getConversationMessageProvenance(sourceUserMessage.id)
+      userMessage = sourceUserMessage.content
+      untrustedSources = provenance.known
+        ? provenance.sourceTypes
+        : UntrustedContentSourceSchema.options
+
+      const parentBranch = this.database
+        .prepare(
+          `SELECT root_conversation_id, depth FROM conversation_branches
+           WHERE conversation_id = ?`
+        )
+        .get(parentConversationId) as { root_conversation_id: string; depth: number } | undefined
+      const rootConversationId = parentBranch?.root_conversation_id ?? parentConversationId
+      const depth = (parentBranch?.depth ?? 0) + 1
+      if (depth > CONVERSATION_LIMITS.maxBranchDepth) {
+        throw new Error('The maximum conversation branch depth has been reached.')
+      }
+      const branchCount = this.database
+        .prepare(
+          'SELECT count(*) AS count FROM conversation_branches WHERE root_conversation_id = ?'
+        )
+        .get(rootConversationId) as { count: number }
+      if (branchCount.count >= CONVERSATION_LIMITS.maxBranchesPerConversation) {
+        throw new Error('The maximum number of branches for this conversation has been reached.')
+      }
+
+      const sourceTurnUser = this.database
+        .prepare(
+          `SELECT id, created_at FROM messages
+           WHERE conversation_id = ? AND id = ? AND role = 'user'`
+        )
+        .get(parentConversationId, sourceUserMessage.id) as
+        { id: string; created_at: string } | undefined
+      if (!sourceTurnUser) throw new Error('The source message could not be loaded.')
+
+      const priorMessages = this.database
+        .prepare(
+          `SELECT id, conversation_id, role, content, source, completion_state, created_at
+           FROM messages
+           WHERE conversation_id = ? AND role IN ('user', 'assistant')
+             AND completion_state != 'streaming'
+             AND (created_at < ? OR (created_at = ? AND id < ?))
+           ORDER BY created_at DESC, id DESC
+           LIMIT ?`
+        )
+        .all(
+          parentConversationId,
+          sourceTurnUser.created_at,
+          sourceTurnUser.created_at,
+          sourceTurnUser.id,
+          CONVERSATION_LIMITS.maxContextMessages
+        ) as ConversationMessageRow[]
+
+      const copiedMessages = priorMessages.reverse()
+      const copyTurn = new Map<string, boolean>()
+      for (const message of copiedMessages) {
+        if (message.role === 'user') {
+          const previousProvenance = this.getConversationMessageProvenance(message.id)
+          copyTurn.set(
+            message.id,
+            previousProvenance.known && previousProvenance.sourceTypes.length === 0
+          )
+        }
+      }
+
+      const now = new Date().toISOString()
+      this.database
+        .prepare(
+          `INSERT INTO conversations (id, title, created_at, updated_at, archived_at)
+           VALUES (?, ?, ?, ?, NULL)`
+        )
+        .run(branchId, this.normalizeConversationTitle(parent.title), now, now)
+      this.database
+        .prepare(
+          `INSERT INTO conversation_branches
+            (conversation_id, root_conversation_id, parent_conversation_id,
+             anchor_message_id, kind, depth, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(branchId, rootConversationId, parentConversationId, sourceMessageId, kind, depth, now)
+
+      let copyCurrentTurn = false
+      for (const message of copiedMessages) {
+        if (message.role === 'user') copyCurrentTurn = copyTurn.get(message.id) ?? false
+        if (!copyCurrentTurn) continue
+        const copiedMessageId = randomUUID()
+        this.database
+          .prepare(
+            `INSERT INTO messages
+              (id, conversation_id, role, content, created_at, source, completion_state)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            copiedMessageId,
+            branchId,
+            message.role,
+            message.content,
+            message.created_at,
+            message.source,
+            message.completion_state
+          )
+        if (message.role === 'user') {
+          this.database
+            .prepare(
+              `INSERT INTO conversation_message_provenance (message_id, known, source_types_json)
+               VALUES (?, 1, '[]')`
+            )
+            .run(copiedMessageId)
+        }
+      }
+      appendAuditEntry(this.database, 'conversation.branch_created', {
+        conversationId: branchId,
+        parentConversationId,
+        sourceMessageId,
+        kind,
+        depth
+      })
+    })()
+
+    const conversation = this.getConversation(branchId)
+    if (!conversation) throw new Error('The conversation branch could not be loaded.')
+    return { conversation, untrustedSources, userMessage }
+  }
+
+  getConversationMessageProvenance(messageId: string): ConversationMessageProvenance {
+    const id = z.string().uuid().parse(messageId)
+    const row = this.database
+      .prepare(
+        `SELECT known, source_types_json
+         FROM conversation_message_provenance WHERE message_id = ?`
+      )
+      .get(id) as { known: number; source_types_json: string } | undefined
+    if (!row) return { known: false, sourceTypes: [] }
+    return {
+      known: row.known === 1,
+      sourceTypes: z
+        .array(UntrustedContentSourceSchema)
+        .max(8)
+        .parse(JSON.parse(row.source_types_json))
+    }
+  }
+
   listConversationMessages(
     conversationId: string,
     beforeMessageId?: string,
@@ -1361,6 +1701,7 @@ export class LocalStore {
     conversationId: string
     content: string
     source: ConversationSource
+    untrustedSources?: UntrustedContentSource[]
   }): ConversationMessage | null {
     const id = z.string().uuid().parse(input.id)
     const conversationId = z.string().uuid().parse(input.conversationId)
@@ -1371,9 +1712,13 @@ export class LocalStore {
       .max(CONVERSATION_LIMITS.messageChars)
       .parse(input.content)
     const source = ConversationSourceSchema.parse(input.source)
+    const untrustedSources = z
+      .array(UntrustedContentSourceSchema)
+      .max(8)
+      .parse(input.untrustedSources ?? [])
     if (source === 'voice' && !this.getSettings().rememberVoiceChatInMemory) return null
 
-    const now = new Date().toISOString()
+    const now = this.nextConversationMessageTimestamp(conversationId)
     this.database.transaction(() => {
       const conversation = this.getConversation(conversationId)
       if (!conversation || conversation.archivedAt !== null) {
@@ -1392,6 +1737,12 @@ export class LocalStore {
            VALUES (?, ?, 'user', ?, ?, ?, 'complete')`
         )
         .run(id, conversationId, content, now, source)
+      this.database
+        .prepare(
+          `INSERT INTO conversation_message_provenance (message_id, known, source_types_json)
+           VALUES (?, 1, ?)`
+        )
+        .run(id, JSON.stringify(untrustedSources))
       const title =
         previousUserMessages.count === 0
           ? this.normalizeConversationTitle(content)
@@ -1419,7 +1770,7 @@ export class LocalStore {
     const conversationId = z.string().uuid().parse(input.conversationId)
     const source = ConversationSourceSchema.parse(input.source)
     if (source === 'voice' && !this.getSettings().rememberVoiceChatInMemory) return null
-    const now = new Date().toISOString()
+    const now = this.nextConversationMessageTimestamp(conversationId)
     const conversation = this.getConversation(conversationId)
     if (!conversation || conversation.archivedAt !== null) {
       throw new Error('The conversation is missing or archived.')
@@ -1571,6 +1922,22 @@ export class LocalStore {
     const result = this.database.prepare('DELETE FROM conversations WHERE id = ?').run(id)
     if (result.changes === 0) throw new Error('The conversation was not found.')
     appendAuditEntry(this.database, 'conversation.deleted', { conversationId: id })
+    this.securelyPurgeDeletedRows()
+  }
+
+  deleteConversationMessage(conversationId: string, messageId: string): void {
+    const id = z.string().uuid().parse(conversationId)
+    const message = z.string().uuid().parse(messageId)
+    const result = this.database
+      .prepare(
+        `DELETE FROM messages WHERE id = ? AND conversation_id = ? AND role IN ('user', 'assistant')`
+      )
+      .run(message, id)
+    if (result.changes === 0) throw new Error('The conversation message was not found.')
+    appendAuditEntry(this.database, 'conversation.message_deleted', {
+      conversationId: id,
+      messageId: message
+    })
     this.securelyPurgeDeletedRows()
   }
 
@@ -2241,6 +2608,23 @@ export class LocalStore {
 
   close(): void {
     this.database.close()
+  }
+
+  private nextConversationMessageTimestamp(conversationId: string): string {
+    const lastMessage = this.database
+      .prepare(
+        `SELECT created_at FROM messages
+         WHERE conversation_id = ? AND role IN ('user', 'assistant')
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1`
+      )
+      .get(conversationId) as { created_at: string } | undefined
+    const previousTimestamp = lastMessage ? Date.parse(lastMessage.created_at) : Number.NaN
+    const timestamp = Math.max(
+      Date.now(),
+      Number.isFinite(previousTimestamp) ? previousTimestamp + 1 : 0
+    )
+    return new Date(timestamp).toISOString()
   }
 
   private securelyPurgeDeletedRows(): void {
