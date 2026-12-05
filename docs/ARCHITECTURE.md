@@ -22,8 +22,7 @@ Electron main process (trusted TypeScript core)
   +-- voice capture manager
   +-- SQLite local store
        |
-       +-- Ollama on loopback (local chat/embeddings)
-       +-- Gemini (optional cloud provider)
+       +-- explicitly configured free / not billed compatible provider
        +-- pinned native Windows helpers
 ```
 
@@ -67,30 +66,34 @@ The router is deterministic-first. The model-routed held-out results and
 limitations are recorded in [`eval-results.md`](./eval-results.md); no route
 score is a safety guarantee.
 
-## Gateway and local AI
+## Gateway and inference
 
-The gateway contract is in `src/main/gateway/provider.ts`. Current adapters are
-`src/main/gateway/adapters/ollama.ts` and
-`src/main/gateway/adapters/gemini.ts`. The service/pipeline layer handles
-provider selection, key readiness, budget reservation, caching, rate limits,
-retries/fallback, cancellation and request metering. Ollama is the default.
-Gemini is optional cloud: keys are encrypted with Electron `safeStorage` in the
-main process and the renderer receives masked metadata only. Cloud prompts
-require the applicable user approval; see [`LOCAL_AI.md`](./LOCAL_AI.md).
+The gateway contract is in `src/main/gateway/provider.ts`. The active runtime
+exposes Gemini and the user-configured OpenAI-compatible provider. Both require
+an enabled, healthy key and an applicable budget; the compatible provider may
+be priced or explicitly marked free / not billed. Ollama inference and its
+embedding adapter have been removed. The Brain's provider-neutral
+`StructuredTextModel` interface is implemented by the gateway, and structured
+requests go through provider consent, source approval and kill-switch checks.
+No inference model is run on-device.
 
-Local Ollama supplies `llama3.2` chat and `nomic-embed-text` memory embeddings.
-Embeddings and local memories are stored in SQLite. The main process exposes a
-configured-model catalog for available Ollama and enabled, healthy Gemini
-configurations; it does not dynamically discover model variants or download
-models.
+Provider keys are encrypted with Electron `safeStorage` in the main process,
+and the renderer receives masked metadata only. Compatible remote requests are
+restricted to public HTTPS hosts. Provider consent is bound to origin and
+model, expires after 30 days, and is revocable. Requests require on-screen
+approval with exact outbound text and never fail over to another cloud
+provider. Free-tier availability and provider terms are not verified by ORBIT;
+see [`LOCAL_AI.md`](./LOCAL_AI.md).
 
 Conversation IPC uses UUID request IDs and binds cancellation to the trusted
 Electron sender. The chat service loads only the selected conversation's
-bounded recent history and explicitly disables tools. Gemini's existing
-approval receives the exact outbound conversation text; memories, files and
-other conversations are not added. The backend persists partial responses and
-marks them stopped on cancellation or incomplete after a crash. Voice source
-is assigned by the trusted main-process call path, not by renderer input.
+bounded recent history and explicitly disables tools. The approval receives
+the exact outbound conversation text; memories, files and other conversations
+are not added to ChatView requests. Brain requests may include quarantined
+external data and show the complete outbound text for approval. The backend
+persists partial responses and marks them stopped on cancellation or
+incomplete after a crash. Voice source is assigned by the trusted main-process
+call path, and voice-originated Brain requests cannot use the online provider.
 
 ## Tools and Code Agent
 

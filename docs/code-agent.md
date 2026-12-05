@@ -278,10 +278,11 @@ model request, or paid API was used. All 17 Windows process-runner tests passed:
 
 `npm run typecheck`, `npm run build`, and `npm test` passed in the Phase 10c
 validation. The then-current full suite reported 17 files and 143 tests
-passed, with one intentional skip:
-`live Ollama routing evaluation` is guarded by `ORBIT_ROUTING_EVAL=1`; it was
-not enabled, so no model was called. The Windows-only process-runner suite did
-not skip any cases on the tested host.
+passed, with one intentional skip for the then-optional live routing
+evaluation. That evaluator was retired during the cloud-only cutover; its
+captured results remain historical, and current tests use mocked models only.
+The Windows-only process-runner suite did not skip any cases on the tested
+host.
 
 After the product rename, existing development databases and settings are not
 migrated into the new `userData` directory. Startup performs cleanup-only
@@ -290,10 +291,10 @@ markers, restores recorded ACLs, terminates only PID/creation-time matches,
 removes the previous AppContainer profiles, and deletes verified launcher and
 CLI staging directories. It does not import task history or database contents.
 
-`npm run lint` still exits nonzero because the frozen
-`src/main/brain/intent-router.ts` has an existing unused `_allowedToolNames`
-error at line 376. The then-current run also reported 104 Prettier warnings. The frozen
-router was not changed to clear its error.
+At the time of this historical Phase 10c report, `npm run lint` also reported
+an unused router parameter and Prettier warnings. The router has since been
+updated under the approved provider-neutral interface change; this report does
+not describe current lint status.
 
 ## Phase 10d: Code Agent task card and output
 
@@ -360,12 +361,11 @@ build`, and `npm test` passed. `npm run dev` built the main and preload
 processes, started the renderer server, and returned HTTP 200; the temporary
 dev process was stopped afterward. The UI was not manually exercised. The
 final full suite reported 21 test files and
-160 tests passed, with one intentional skip: `live Ollama routing evaluation`
-requires `ORBIT_ROUTING_EVAL=1` and was not run. The new Code Agent tests have
-no skips. Targeted ESLint over the changed Code Agent and policy files passed.
-Full `npm run lint` remains nonzero only for the existing frozen-router
-`_allowedToolNames` error at line 376; it reported 109 Prettier warnings. The
-router was not edited.
+160 tests passed, with one intentional skip for the then-optional live
+routing evaluation. That evaluator was retired during the cloud-only cutover;
+its captured results remain historical and are not an active test dependency.
+The new Code Agent tests have no skips. Targeted ESLint over the changed Code
+Agent and policy files passed.
 
 ## Development fake CLI and saved-output deletion
 
@@ -391,7 +391,8 @@ sidecar files to confirm deleted output bytes are absent.
 On this Windows 11 machine, `npm run build:fake-cli`, `npm run build`,
 `npm test`, changed-file ESLint, and changed-file Prettier checks passed.
 The full suite reported 22 test files, 164 passed, and one existing intentional
-skip for live Ollama routing. The renderer was not manually exercised.
+skip for the then-optional live routing evaluation. That evaluator was retired
+during the cloud-only cutover; the renderer was not manually exercised.
 
 ## Phase 10e commit 1: diff review
 

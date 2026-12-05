@@ -2,7 +2,7 @@
 
 **One Core. Infinite Intelligence.**
 
-ORBIT is a local-first AI desktop application for Windows, built with Electron, React and TypeScript.
+ORBIT is a Windows AI desktop application built with Electron, React and TypeScript. Typed inference uses configured online providers; voice capture remains on-device.
 
 ## Recommended IDE Setup
 
@@ -22,13 +22,13 @@ Tool tiers are defined only by main-process manifests registered during startup.
 
 ## Gateway
 
-The Gateway dashboard manages Gemini API keys, local Ollama availability, budgets, chat, and request costs. Keys are encrypted with Electron `safeStorage` in the main process; the UI only receives masked key metadata. New keys are disabled with a $0 monthly budget until validated and explicitly configured. Revoking clears ORBIT's encrypted copy; invalidate the provider credential separately in Google Cloud.
+Inference uses the active Gemini and OpenAI-compatible routes. The compatible endpoint, model, key and pricing are user-configured; Gemini and compatible requests require an enabled, healthy key and an applicable budget. The application cannot verify provider pricing, privacy practices or terms, and free tiers may log or train on prompts. Compatible endpoints must use a public HTTPS host; local and private-network inference is disabled. Keys are encrypted with Electron `safeStorage` on this device, decrypted only in the main process, and shown as masked metadata in the renderer.
 
-Gemini requests require an on-screen approval that displays the prompt before it is sent. If Gemini fails after the configured retries, ORBIT attempts the same prompt with local Ollama. Costs are estimates using the model pricing constants in `src/main/gateway/pipeline.ts`; review those when provider pricing changes.
+Provider consent is scoped to the origin and model, expires after 30 days, and can be revoked. Each Send is a user click. Approval is separate for content from files, clipboard, screenshots, web pages and CLI/tool output; it shows the source type, provider, host, model and exact outbound text. There is no automatic cloud failover. Read provider terms before sending private content.
 
 ## Tools
 
-The Tools screen lets you grant and remove folder access, review or cancel tool jobs, and manage reminders. Built-in tools are registered by main-process startup code; the model cannot add tools or change their permissions. File search, read, and summary actions are limited to granted folders, and their arguments are strictly validated. File results are available only to local providers, not Gemini. Process information is read-only. Scheduled reminders are local and can be cancelled.
+The Tools screen lets you grant and remove folder access, review or cancel tool jobs, and manage reminders. Built-in tools are registered by main-process startup code; the model cannot add tools or change their permissions. File search, read, and summary actions are limited to granted folders, and their arguments are strictly validated. Brain may send quarantined summaries of tool output to the configured provider only after approval. Process information is read-only. Scheduled reminders are local and can be cancelled.
 
 ### Tools smoke test
 
@@ -57,7 +57,7 @@ System actions are registered in the main process and use strict inputs. App lau
 
 Tier 2 approvals are per action. Close operations use graceful `CloseMainWindow()` requests only; they never force-terminate processes. App undo verifies the launch process identity and reports why it skipped a close when identity no longer matches. Close-all skips ORBIT's process IDs, protected Windows process names, and processes not owned by the signed-in user. Undo callbacks are held in memory for the current session; the append-only audit history persists across restarts.
 
-Screenshot captures are kept in memory for the current session and can be viewed in Timeline; image data is not sent to the model. Clipboard history uses the Windows API when permitted by Windows; clipboard text is available only to local providers, not Gemini, and no clipboard action audit entries are written. Unsupported or restricted access is shown as unavailable. Windows APIs can vary by device, so brightness may not be supported on external displays.
+Screenshot captures are kept in memory for the current session and can be viewed in Timeline; image data is not sent to the model. Clipboard history uses the Windows API when permitted by Windows; clipboard content is not sent automatically. If Brain uses external or tool output as context, it is quarantined and the complete outbound request requires on-screen approval. No clipboard action audit entries are written. Unsupported or restricted access is shown as unavailable. Windows APIs can vary by device, so brightness may not be supported on external displays.
 
 ### System smoke test
 
@@ -72,33 +72,28 @@ Screenshot captures are kept in memory for the current session and can be viewed
 
 ### Gateway smoke test
 
-1. Run `npm run dev`, open **Gateway**, and confirm Ollama availability is shown.
-2. Add a Gemini key; confirm only a mask appears, validate it, set a budget, then enable it.
-3. Send a Gemini prompt and verify its exact text appears on the approval card before approving.
-4. Send an Ollama prompt and verify streamed output and a request-log entry.
-5. Lower a Gemini key's remaining budget below the request estimate and verify the request is blocked.
+1. Run `npm run dev`, open **Gateway**, and configure an endpoint and model you have verified are free / not billed under your account.
+2. Read the provider's terms, enter a key, and confirm only a mask appears.
+3. Send a chat prompt and verify the provider, host, model ID and exact text appear on the approval card before approving.
+4. Stop a streaming request and verify it stops and remains marked as stopped in conversation history.
+5. Confirm the empty chat state says “Add a model provider to start” and opens Gateway. Offline means there is no network or no reachable configured provider.
 
 ## Brain and memory
 
-The Brain screen uses local Ollama (`llama3.2`) for intent routing, plan generation, and chat. Memory embeddings use the local `nomic-embed-text` model and are stored as vectors in ORBIT's SQLite database. Install the models in Ollama before using these features:
-
-```powershell
-ollama pull llama3.2
-ollama pull nomic-embed-text
-```
+The Brain screen uses configured Gemini or OpenAI-compatible routes for typed intent routing and plan generation. Both routes enforce budgets. Voice-originated requests are hard-denied for every cloud provider. Cloud voice is deferred until a reviewed-send flow exists; audio capture stays on the device and is never sent. Existing memory records remain in SQLite; semantic memory is disabled and new searches use local keyword matching only.
 
 ORBIT treats model output as untrusted: plan steps are resolved against startup-registered manifests, their parameters are validated against the manifest schemas, and execution always goes through the policy engine. A plan preview must be explicitly run; Tier 2 and Tier 3 actions still require individual on-screen approval. Cancelling stops future steps and cancels the active job or plan approval, but does not roll back steps already completed.
 
-Short-term conversation context is bounded to the current app session. Completed plans are saved as episodic memories; in Memory, you can review entries, promote a conversation or result to long-term memory, or delete it. Memory search uses local cosine similarity over Ollama embeddings. Memory content and vectors are not sent to cloud providers.
+Short-term conversation context is bounded to the current app session. Completed plans are saved as episodic memories; in Memory, you can review entries, promote a conversation or result to long-term memory, or delete it. Memory search does not call an embedding model. When Brain uses external content or tool output, it is treated as data and any approved provider request displays its exact outbound text.
 
 ### Brain and memory smoke test
 
-1. Start Ollama with both models above installed, run `npm run dev`, and open **Brain**. Ask a general question and verify the reply streams.
+1. Configure an active provider and its scoped consent, run `npm run dev`, and open **Brain**. Ask a typed general question and verify the provider and exact outbound text are shown before sending.
 2. Ask ORBIT to perform a safe tool action. Verify the plan preview shows the action, its tier, purpose, and parameters, and that no action runs until you click **Run plan**.
 3. Ask for a three-step goal using available tools. Verify progress appears for each step, completed results are saved to **Memory** as episodic entries, and a Tier 2/3 step still shows an approval card.
 4. While a plan is running or waiting for approval, click **Cancel**. Verify later steps do not run; already completed steps are not undone.
 5. In **Memory**, filter by short-term, episodic, and long-term; promote an entry with **Keep long-term**, then delete an entry and refresh to confirm it stays deleted.
-6. Stop Ollama or omit `nomic-embed-text` and verify ORBIT reports an explicit local-model error instead of silently claiming it saved or searched memory.
+6. Disable or remove configured providers and verify the app reports offline when none are reachable; Memory search should continue with local keyword matching and no inference request.
 
 ### Development
 

@@ -5,6 +5,12 @@ uses a trusted TypeScript Electron main process, a narrow preload bridge, and
 an untrusted renderer. Existing five-tier policy and approval rules take
 precedence over product breadth.
 
+Inference is cloud-only through Gemini and the user-configured
+OpenAI-compatible route. Sending a prompt discloses it to the selected
+provider. Free tiers may log prompts or use them for training; ORBIT cannot
+verify provider retention or training practices. Users must review the
+provider's current terms before sending private content.
+
 ## Assets and trust boundaries
 
 **Assets:** provider credentials, local files and memories, voice input,
@@ -54,7 +60,20 @@ network-isolation guarantee. The executable is unsigned.
 ## Data handling
 
 - Provider credentials never enter renderer state as plaintext and are not
-  logged.
+  logged. Keys are encrypted with Electron `safeStorage` per machine and must
+  be re-entered on each machine; settings export/import never contains keys.
+- Provider consent is bound to the provider origin and model, can be revoked,
+  and expires after 30 days. Each Send requires a user click. Files, clipboard,
+  screenshots, web text and CLI/tool output require separate per-task
+  approval that identifies the source type, provider, host, model and exact
+  outbound text. There is no blanket content-source grant.
+- Voice capture/audio remains on-device and is never sent to an online
+  provider. Cloud voice is deferred; voice-originated requests remain
+  hard-denied for every cloud provider, with no toggle or preference.
+  Reconsider cloud voice only after on-device speech-to-text, an on-screen
+  transcript, the provider/host/model destination shown, a separate expiring
+  opt-in, and a user click for every send are implemented. Voice alone can
+  never send a request.
 - Conversation and memory data are stored locally in SQLite; conversation
   history is unencrypted at rest. The current composer and stored-message cap
   is 100,000 characters, conversation titles are capped at 120 characters,
@@ -64,9 +83,11 @@ network-isolation guarantee. The executable is unsigned.
   renderer output must remain text, never interpreted as HTML.
 - Voice transcripts are not saved to chat history unless “remember voice chat”
   is enabled. The source is selected by the trusted main-process call path.
-- Gemini sends only the selected conversation's prompt text after on-screen
-  approval; the approval details are the exact text sent. Other conversations,
-  memories and files are not implicitly included.
+- Gemini and the OpenAI-compatible provider send only the selected
+  conversation's prompt text after the provider consent and required
+  per-send/source approval. Approval details include the destination and exact
+  text sent. Other conversations, memories and files are not implicitly
+  included.
 - Conversation delete/clear uses SQLite `secure_delete`, WAL checkpointing and
   `VACUUM`. This removes ordinary database copies where SQLite can control
   them, but cannot guarantee forensic erasure from SSD wear-leveling,

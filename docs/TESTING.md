@@ -18,16 +18,47 @@ npm run build:unpack
 TypeScript targets and builds Electron. `npm run build:unpack` additionally
 creates an unpacked Windows package.
 
-For the local routing evaluation:
+For the provider-neutral routing harness (the mocked model runs by default and
+does not make network requests):
 
 ```powershell
-ollama pull llama3.2
+npm run test:routing-fixtures
+```
+
+To run a live evaluation, opt in explicitly by setting
+`ORBIT_ROUTING_EVAL=1`, `ORBIT_ROUTING_EVAL_PROVIDER` (`gemini` or
+`openai-compatible`), `ORBIT_ROUTING_EVAL_API_KEY`,
+`ORBIT_ROUTING_EVAL_MODEL_ID`, and `ORBIT_ROUTING_EVAL_MAX_COST_NANO_USD`.
+The compatible route additionally requires
+`ORBIT_ROUTING_EVAL_ENDPOINT_URL`; private LAN endpoints require
+`ORBIT_ROUTING_EVAL_PRIVATE_ADDRESS_CONFIRMATION`. Provide both
+`ORBIT_ROUTING_EVAL_INPUT_PRICE_NANO_USD_PER_MILLION` and
+`ORBIT_ROUTING_EVAL_OUTPUT_PRICE_NANO_USD_PER_MILLION`, or explicitly select
+`ORBIT_ROUTING_EVAL_FREE_NOT_BILLED=1`. For Gemini, the model ID must match
+the adapter's configured model.
+
+Then run:
+
+```powershell
 npm run eval:routing
 ```
 
-This evaluation uses the explicitly enabled `ORBIT_ROUTING_EVAL` path and local
-Ollama. It is not a CI test against a live provider. Results and known weak
-held-out metrics are recorded in [`eval-results.md`](./eval-results.md).
+The test prints provider, host, model, fixture count and the local estimate cap
+before making provider requests. It sends frozen fixture prompts, including
+injection text, to that provider. Review the provider's terms first; free tiers
+may log or train on prompts. The cap conservatively reserves input tokens using
+the outbound UTF-8 byte length and the provider's maximum output-token limit,
+then reconciles successful calls to provider-reported usage using the entered
+prices.
+It is a local estimate, not a guarantee of the provider's final bill. No test
+or tool handlers execute system actions. The live result, per-case captures and
+stage traces are written to ignored `eval-results/`; review before sharing,
+because it includes fixture text and provider output. API keys are never
+written to the result file.
+
+Historical v1-v4 model results are labelled local-model history in
+[`eval-results.md`](./eval-results.md); those records do not represent cloud
+provider results.
 
 For isolated coverage, use the relevant selectors:
 
@@ -48,6 +79,10 @@ manual live-UI checks were not run. The previously recorded baseline was
 `npm run typecheck`, `npm test` (30 files, 198 passed, 1 skipped),
 `npm run build`, `npm run build:unpack`, plus `npm run eval:routing`; these
 historical results are not a substitute for validation of later code changes.
+Earlier validation of the live evaluator was against the removed Ollama
+adapter; current live runs use the provider-neutral structured-model interface
+and require the explicit environment opt-in above. The default routing test
+uses a mocked provider-neutral model.
 
 ## Manual checks
 
@@ -58,16 +93,14 @@ microphone or real CLI manual check is claimed as confirmed by this document.
    in the tray; choose Quit and confirm full shutdown; launch twice and confirm
    the second launch focuses the existing instance. Test Windows startup only
    after explicitly enabling the setting.
-2. **Gateway:** confirm Ollama is the default provider on a fresh profile;
-   stream a local request and inspect the request log. If testing Gemini, use a
-   disposable key, check masked display, request approval/destination, then
-   revoke it and separately invalidate it at the provider.
-   The current Gateway page is still a provider test surface; a complete
-   conversation-history shell has not been manually verified.
-3. **Brain and memory:** with Ollama models available, test a plain question,
+2. **Gateway:** configure Gemini or an OpenAI-compatible endpoint, enter a
+   disposable key, grant consent for its origin/model, and inspect masked
+   display and budgets. Send only non-private test text and review the exact
+   provider/host/model/text approval. Free tiers may log or train on prompts.
+3. **Brain and memory:** with an active provider configured, test a plain question,
    a safe permissioned action, cancellation, and memory review/promotion/delete.
-   Remove a required local model and check for an explicit failure, not a
-   success-shaped fallback.
+   Verify memory search remains keyword-only and no provider is contacted for
+   memory embedding.
 4. **Windows tools and audit:** exercise only allowlisted apps and reversible
    controls; inspect Tier 2/3 approval cards, undo where supported, and verify
    the audit chain. Do not use unsaved-work or destructive real-world targets.

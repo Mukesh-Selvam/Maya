@@ -13,10 +13,10 @@ and voice trust boundary. Wider product scope never weakens these controls.
    and tasks. Inline plan, approval and task cards are later work.
 2. **Orbital status view** — Lightweight status driven only by real backend
    events; accessible text status, reduced motion and no simulated activity.
-3. **Providers and gateway** — Ollama, Gemini and one configurable
-   OpenAI-compatible adapter behind the current gateway; Ollama stays the
-   fresh-install default. Cloud is opt-in with a visible destination and
-   appropriate per-request content preview/approval.
+3. **Providers and gateway** — Gemini and one configurable OpenAI-compatible
+   provider behind the gateway. Both are active cloud routes with budgets,
+   origin/model-scoped consent, and per-send interaction. Free-tier terms and
+   availability are provider-controlled.
 4. **Brain and policy** — Deterministic-first routing, validated plans, the
    existing five-tier policy, single-use hash-bound approvals, quarantine,
    cancellation and kill-switch enforcement.
@@ -29,9 +29,8 @@ and voice trust boundary. Wider product scope never weakens these controls.
    approval requests; show exact action details and preserve explicit Tier 3
    on-screen approval.
 8. **Read-only diagnostics** — Show a hardware profile containing CPU,
-   logical-core count, RAM, GPU, free disk and Ollama availability, alongside
-   control availability. Collection must not change system state or read
-   clipboard contents.
+   logical-core count, RAM, GPU and free disk, alongside control availability.
+   Collection must not change system state or read clipboard contents.
 9. **Code Agent (Phase 10e)** — Offline-only restricted execution; exact-diff
    approval bound to the diff hash; plain-text diff review; controlled
    copy-out excluding `.git`, hooks and config; flags for package scripts, CI
@@ -67,11 +66,11 @@ scope named above; these later milestones complete or extend those foundations.
 2. **E — Permissions/registry** — Complete the registry contract (section 5),
    broader scopes, temporary grants/revocation and the user-facing decision
    journal/provenance model (4.3, 4.5). Maintain the five-tier policy.
-3. **F — Local AI/retrieval** — Add repeatable task-specific model evaluations
-   and transparent policy-aware routing (4.2), then document ingestion and
-   context with citations (4.7). Expand approved knowledge and memory
-   lifecycle/provenance (4.9, 4.14). Document context with citations is v1.1;
-   no dependency requires moving it earlier.
+3. **F — Model evaluation and retrieval** — Add repeatable task-specific
+   evaluations for active online providers and transparent policy-aware
+   routing (4.2), then document ingestion and context with citations (4.7).
+   Source-specific approval remains required before external text is sent.
+   Expand approved knowledge and memory lifecycle/provenance (4.9, 4.14).
 4. **G — Agent orchestration** — Add bounded specialist collaboration,
    independent verification and a mock-tool evaluation lab with versioned
    suites (4.11, 4.13). Preserve budgets, policy checks, traceable actions and

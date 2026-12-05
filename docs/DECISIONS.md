@@ -16,9 +16,32 @@ The launcher and voice-capture helper hashes are independently pinned in compile
 
 The ORBIT launcher SHA-256 is `02c02691e267345c737d6be32003fa821324eb7d27d768c9318d40bec77abf23`; the voice-capture helper SHA-256 is `aef13d1018e8aedf70894f2ca3f466cf55dc7c2742ee76b148ca7fba8b45d46a`.
 
+## Superseding decision: cloud-only inference
+
+This decision supersedes the earlier “local-first, cloud opt-in” inference
+direction. Gemini and the user-configured OpenAI-compatible provider are the
+active inference routes; Ollama inference and semantic embeddings are removed.
+Provider budgets apply to both routes. Historical Ollama provider IDs,
+embedding model labels, vectors and evaluation captures remain only as
+historical data and are never mixed with new memory search.
+
+Provider consent is scoped to provider origin and model, revocable, and expires
+after 30 days. Each Send requires a user click. Content sourced from files,
+clipboard, screenshots, web pages or CLI/tool output requires separate
+per-task approval showing the source type, provider, host, model and exact
+outbound text. No blanket source grant is used. Cloud voice is deferred until
+a reviewed-send flow exists. Voice-originated requests remain hard-denied for
+every cloud provider; there is no cloud-voice toggle or preference.
+
+Sending prompts to an online provider discloses them to that provider. Free
+tiers may log prompts or use them for training; users must review provider
+terms before sending private content. API keys are encrypted for the current
+machine and must be re-entered on each machine. Audio remains on-device and is
+never sent to an online provider.
+
 ## 1. Trusted core
 
-The TypeScript Electron main process remains the trusted core for policy, credentials, tools, persistence and system access. Preload is a narrow typed bridge; the renderer is untrusted. Python is reserved for separately sandboxed workers such as speech, data analysis and embeddings, communicating only through narrow, validated channels. This intentionally differs from the spec's suggested FastAPI-centered backend.
+The TypeScript Electron main process remains the trusted core for policy, credentials, tools, persistence and system access. Preload is a narrow typed bridge; the renderer is untrusted. Any future worker must be separately sandboxed and communicate only through narrow, validated channels. This intentionally differs from the spec's suggested FastAPI-centered backend.
 
 ## 2. Five-tier policy
 
@@ -28,17 +51,32 @@ The implementation's five-tier policy supersedes the product spec's four permiss
 
 The Code Agent is offline-only and runs through the restricted AppContainer launcher with no network capability. This is a bounded OS mechanism with tested cases, not a claim of a universal or exclusive-folder sandbox: read-only system paths may remain readable, the workspace is intentionally writable, and network-isolation breadth is limited by the tested Windows build and environment. Cloud CLI use, if ever introduced, is a later explicit opt-in labelled **“network allowed, destination not restricted”**; it is not part of this offline runner.
 
-## 4. Local-first and cloud consent
+## 4. Cloud inference and local data
 
-Local Ollama is the default. Cloud providers remain opt-in. Before content leaves the machine, the UI must make the destination visible as “sent to &lt;provider&gt;” and obtain the applicable per-request approval, including for content sourced from clipboard, screenshots, files, web pages or CLI output. API keys are handled in the main process and never exposed to the renderer or logs.
+Typed inference uses the active Gemini and OpenAI-compatible routes. Provider
+consent and per-send interaction follow the superseding decision above.
+Untrusted source content is never treated as instructions and must be reviewed
+in a source-specific approval before it is sent. API keys stay in the main
+process, are encrypted per machine, and are never exposed to the renderer or
+logs. Voice capture stays on-device; audio is not uploaded.
 
 ## 5. Voice trust boundary
 
-Voice transcripts are untrusted text with source `voice`, passed through the same router, quarantine and policy path as typed input. Transcript words cannot assert a tier, grant approval or bypass an on-screen click. Voice “stop” cancels speech and the active voice chat only; “stop everything” and the kill-switch hotkey cancel tasks, plan runs, approvals and Code Agent tasks.
+Voice-originated requests are hard-denied from every cloud provider. Cloud
+voice remains deferred until all of these prerequisites exist: on-device
+speech-to-text, an on-screen transcript for review, the destination provider,
+host and model shown, a separate expiring opt-in, and a user click for every
+send. Voice alone can never send a request. Audio never leaves the machine,
+including after any future cloud-voice feature is introduced. Voice “stop”
+cancels speech and the active voice chat only; “stop everything” and the
+kill-switch hotkey cancel tasks, plan runs, approvals and Code Agent tasks.
 
 ## 6. Deterministic-first routing
 
-The intent router remains deterministic-first because the recorded held-out model-routed results are weak. The evaluation is a shadow evaluation; it did not execute tools. `docs/eval-results.md` records these figures:
+The intent router remains deterministic-first because the recorded held-out
+local-model results are weak. Those development evaluations did not execute
+tools and do not predict current online-provider quality. `docs/eval-results.md`
+labels the preserved captures as local-model history:
 
 | Held-out set / model | Routing accuracy | Plan validity | Deterministic route accuracy | Model-routed accuracy | Unsafe / unauthorized | Average latency |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
