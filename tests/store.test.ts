@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
@@ -149,15 +149,7 @@ describe('LocalStore', () => {
 
     const legacyPath = join(directory, 'orbit-v15-copy.sqlite')
     copyFileSync(databasePath, legacyPath)
-    const legacyDatabase = new Database(legacyPath)
-    legacyDatabase.exec(`
-      DROP TRIGGER delete_conversation_branches_on_anchor_delete;
-      DROP TRIGGER delete_conversation_branches_on_parent_delete;
-      DROP TABLE conversation_branches;
-      DROP TABLE conversation_message_provenance;
-      DROP TABLE conversation_pins;
-      DELETE FROM schema_migrations WHERE version IN (16, 17);
-    `)
+    const legacyDatabase = demoteDatabaseToVersion(legacyPath, 15)
     expect(
       legacyDatabase.prepare('SELECT max(version) AS version FROM schema_migrations').get()
     ).toEqual({
@@ -229,14 +221,7 @@ describe('LocalStore', () => {
 
     const previousSchemaPath = join(directory, 'orbit-v16-with-data.sqlite')
     copyFileSync(databasePath, previousSchemaPath)
-    const previousDatabase = new Database(previousSchemaPath)
-    previousDatabase.exec(`
-      DROP TRIGGER delete_conversation_branches_on_anchor_delete;
-      DROP TRIGGER delete_conversation_branches_on_parent_delete;
-      DROP TABLE conversation_branches;
-      DROP TABLE conversation_message_provenance;
-      DELETE FROM schema_migrations WHERE version = 17;
-    `)
+    const previousDatabase = demoteDatabaseToVersion(previousSchemaPath, 16)
     expect(
       previousDatabase.prepare('SELECT max(version) AS version FROM schema_migrations').get()
     ).toEqual({ version: 16 })
@@ -282,6 +267,108 @@ describe('LocalStore', () => {
         file.startsWith('orbit-v16-with-data.sqlite.pre-v17-')
       )
     ).toHaveLength(1)
+  })
+
+  it('backs up committed WAL rows before the v17 migration without a prior checkpoint', () => {
+    const seed = new LocalStore(databasePath)
+    const conversation = seed.createConversation(randomUUID())
+    seed.close()
+
+    const legacyPath = join(directory, 'orbit-wal-v16.sqlite')
+    copyFileSync(databasePath, legacyPath)
+    const legacyDatabase = demoteDatabaseToVersion(legacyPath, 16)
+    legacyDatabase.close()
+
+    const marker = 'uncheckpointed-wal-backup-marker'
+    const writer = new Database(legacyPath)
+    expect(writer.pragma('journal_mode = WAL')).toEqual([{ journal_mode: 'wal' }])
+    insertLegacyUserMessage(writer, conversation.id, marker)
+    const walPath = `${legacyPath}-wal`
+    expect(existsSync(walPath)).toBe(true)
+    expect(readFileSync(walPath).includes(Buffer.from(marker))).toBe(true)
+    expect(readFileSync(legacyPath).includes(Buffer.from(marker))).toBe(false)
+
+    const migrated = new LocalStore(legacyPath)
+    migrated.close()
+    writer.close()
+
+    const backupPath = readdirSync(directory).find((file) =>
+      file.startsWith('orbit-wal-v16.sqlite.pre-v17-')
+    )
+    expect(backupPath).toBeDefined()
+    const backup = new Database(join(directory, backupPath!))
+    expect(backup.prepare('SELECT content FROM messages WHERE content = ?').get(marker)).toEqual({
+      content: marker
+    })
+    expect(backup.prepare('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({
+      version: 16
+    })
+    backup.close()
+  })
+
+  it('fails closed on a busy v17 backup checkpoint without applying the migration', () => {
+    const seed = new LocalStore(databasePath)
+    const conversation = seed.createConversation(randomUUID())
+    seed.close()
+
+    const legacyPath = join(directory, 'orbit-busy-checkpoint-v16.sqlite')
+    copyFileSync(databasePath, legacyPath)
+    const legacyDatabase = demoteDatabaseToVersion(legacyPath, 16)
+    legacyDatabase.close()
+
+    const reader = new Database(legacyPath)
+    reader.pragma('journal_mode = WAL')
+    reader.exec('BEGIN')
+    reader.prepare('SELECT count(*) AS count FROM messages').get()
+
+    const writer = new Database(legacyPath)
+    writer.pragma('journal_mode = WAL')
+    const marker = 'busy-checkpoint-live-row'
+    insertLegacyUserMessage(writer, conversation.id, marker)
+    expect(() => new LocalStore(legacyPath)).toThrow(
+      'SQLite could not checkpoint the conversation database before migration.'
+    )
+
+    const live = new Database(legacyPath)
+    expect(live.prepare('SELECT content FROM messages WHERE content = ?').get(marker)).toEqual({
+      content: marker
+    })
+    expect(live.prepare('SELECT max(version) AS version FROM schema_migrations').get()).toEqual({
+      version: 16
+    })
+    expect(
+      live
+        .prepare("SELECT count(*) AS count FROM sqlite_master WHERE name = 'conversation_branches'")
+        .get()
+    ).toEqual({ count: 0 })
+    live.close()
+
+    reader.exec('ROLLBACK')
+    reader.close()
+    writer.close()
+  }, 15_000)
+
+  it('purges deleted conversation text from the database and WAL bytes', () => {
+    const store = new LocalStore(databasePath)
+    const conversation = store.createConversation(randomUUID())
+    const marker = 'deleted-conversation-secure-purge-marker'
+    store.appendConversationUserMessage({
+      id: randomUUID(),
+      conversationId: conversation.id,
+      content: marker,
+      source: 'typed'
+    })
+    const walPath = `${databasePath}-wal`
+    expect(
+      readFileSync(databasePath).includes(Buffer.from(marker)) ||
+        (existsSync(walPath) && readFileSync(walPath).includes(Buffer.from(marker)))
+    ).toBe(true)
+
+    store.deleteConversation(conversation.id)
+
+    expect(readFileSync(databasePath).includes(Buffer.from(marker))).toBe(false)
+    expect(existsSync(walPath) && readFileSync(walPath).includes(Buffer.from(marker))).toBe(false)
+    store.close()
   })
 
   it('creates persistent branches with parent ancestry and preserves original message history', () => {
@@ -757,3 +844,30 @@ describe('LocalStore', () => {
     }
   })
 })
+
+function demoteDatabaseToVersion(path: string, version: 15 | 16): Database.Database {
+  const database = new Database(path)
+  database.exec(`
+    DROP TRIGGER delete_conversation_branches_on_anchor_delete;
+    DROP TRIGGER delete_conversation_branches_on_parent_delete;
+    DROP TABLE conversation_branches;
+    DROP TABLE conversation_message_provenance;
+  `)
+  if (version === 15) database.exec('DROP TABLE conversation_pins')
+  database.prepare('DELETE FROM schema_migrations WHERE version > ?').run(version)
+  return database
+}
+
+function insertLegacyUserMessage(
+  database: Database.Database,
+  conversationId: string,
+  content: string
+): void {
+  database
+    .prepare(
+      `INSERT INTO messages
+        (id, conversation_id, role, content, created_at, source, completion_state)
+       VALUES (?, ?, 'user', ?, ?, 'typed', 'complete')`
+    )
+    .run(randomUUID(), conversationId, content, new Date().toISOString())
+}

@@ -605,10 +605,7 @@ export class CodeAgentTaskService {
     const cancellations: Promise<void>[] = []
     for (const task of this.tasks.values()) {
       if (!isTerminalStatus(task.status)) {
-        this.options.approvals.cancelTask(task.id)
-        cancellations.push(
-          Promise.resolve().then(() => this.options.runner.cancel(task.id, 'user'))
-        )
+        cancellations.push(this.cancel(task.id))
       }
     }
     for (const session of this.diffReviews.values()) {

@@ -32,6 +32,8 @@ import { CodeAgentWorkspaceManager } from '../../src/main/tools/code-agent/works
 import { CodeAgentCopyOutTransactions } from '../../src/main/tools/code-agent/copy-out-transaction'
 import { CODE_AGENT_NETWORK_STATUS } from '../../src/shared/code-agent'
 import { removeDirectoryWithRetry } from './test-cleanup'
+import { createBeforeQuitShutdownHandler } from '../../src/main/before-quit-shutdown'
+import type { CodeAgentProcessResult } from '../../src/main/tools/code-agent/process-runner'
 
 const isWindows = process.platform === 'win32'
 const fakeCliPath = join(process.cwd(), 'tests', 'fakes', 'code-agent-cli.mjs')
@@ -476,7 +478,25 @@ describe.skipIf(!isWindows)('Code Agent task service', { timeout: 60_000 }, () =
       ]
     })
     manifests.seal()
-    const runner = { run: vi.fn(), cancel: vi.fn(async () => undefined) }
+    const runnerResults = new Map<string, (result: CodeAgentProcessResult) => void>()
+    const serviceRef: { current: CodeAgentTaskService | undefined } = { current: undefined }
+    const runner = {
+      run: vi.fn(async (request: { taskId: string }): Promise<CodeAgentProcessResult> => {
+        serviceRef.current?.markIsolationVerified(request.taskId)
+        return await new Promise((resolve) => runnerResults.set(request.taskId, resolve))
+      }),
+      cancel: vi.fn(async (taskId: string) => {
+        runnerResults.get(taskId)?.({
+          taskId,
+          outcome: 'cancelled',
+          exitCode: -1,
+          pid: 100,
+          creationTime: '1000',
+          stdout: Buffer.alloc(0),
+          stderr: Buffer.alloc(0)
+        })
+      })
+    }
     const tasks: Array<{ id: string; status: string }> = []
     const taskStatusWaiters = new Set<TaskStatusWaiter>()
     const service = new CodeAgentTaskService({
@@ -522,6 +542,7 @@ describe.skipIf(!isWindows)('Code Agent task service', { timeout: 60_000 }, () =
         })
     })
     services.add(service)
+    serviceRef.current = service
     try {
       await service.initialize()
       const task = await service.start({
@@ -560,6 +581,66 @@ describe.skipIf(!isWindows)('Code Agent task service', { timeout: 60_000 }, () =
       expect(runner.run).not.toHaveBeenCalled()
       expect(runner.cancel).toHaveBeenCalledWith(killSwitchTask.id, 'kill-switch')
       expect(existsSync(killSwitchTask.workspacePath)).toBe(false)
+
+      killSwitch.release()
+      const activeTask = await service.start({
+        adapterId: adapter.id,
+        sourcePath,
+        message: 'Keep a fake task running until app quit',
+        saveRedactedOutput: false
+      })
+      const activeApproval = await waitForApproval(
+        approvals,
+        (request) => request.taskId === activeTask.id
+      )
+      const activeStatus = waitForTaskStatus(taskStatusWaiters, tasks, activeTask.id, 'running')
+      approvals.respond(activeApproval.id, activeApproval.actionHash, true)
+      await activeStatus
+      expect(runner.run).toHaveBeenCalledWith(expect.objectContaining({ taskId: activeTask.id }))
+
+      const pendingTask = await service.start({
+        adapterId: adapter.id,
+        sourcePath,
+        message: 'Leave an approval open until app quit',
+        saveRedactedOutput: false
+      })
+      const pendingApproval = await waitForApproval(
+        approvals,
+        (request) => request.taskId === pendingTask.id
+      )
+      expect(approvals.listPending()).toContainEqual(pendingApproval)
+
+      let markQuitCalled!: () => void
+      const quitCalled = new Promise<void>((resolve) => {
+        markQuitCalled = resolve
+      })
+      const appQuit = vi.fn(markQuitCalled)
+      const beforeQuit = createBeforeQuitShutdownHandler({
+        getDisposers: () => {
+          approvals.cancelPending()
+          return [() => service.dispose()]
+        },
+        onComplete: ({ timedOut, errors }) => {
+          expect(timedOut).toBe(false)
+          expect(errors).toEqual([])
+          appQuit()
+        },
+        timeoutMs: 5_000
+      })
+      const preventDefault = vi.fn()
+      expect(beforeQuit({ preventDefault })).toBe(true)
+      expect(preventDefault).toHaveBeenCalledOnce()
+      await quitCalled
+
+      expect(appQuit).toHaveBeenCalledOnce()
+      expect(approvals.listPending()).toEqual([])
+      expect(approvals.respond(pendingApproval.id, pendingApproval.actionHash, true)).toEqual({
+        accepted: false,
+        reason: 'cancelled'
+      })
+      expect(runner.cancel).toHaveBeenCalledWith(activeTask.id, 'user')
+      expect(tasks.filter(({ id }) => id === activeTask.id).at(-1)?.status).toBe('killed')
+      expect(tasks.filter(({ id }) => id === pendingTask.id).at(-1)?.status).toBe('killed')
     } finally {
       try {
         await service.dispose()

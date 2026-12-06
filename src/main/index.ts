@@ -165,6 +165,7 @@ import {
 import { isDevFakeCliEnabled } from './tools/code-agent/dev-fake-cli'
 import { VoiceCaptureManager } from './voice/voice-capture'
 import { OrbitalStatusService } from './orbital/orbital-status-service'
+import { createBeforeQuitShutdownHandler } from './before-quit-shutdown'
 import { OrbitalStatusSnapshotSchema } from '../shared/orbital-status'
 import {
   VoiceCaptionSchema,
@@ -194,7 +195,6 @@ let contentQuarantine: ContentQuarantine | null = null
 let voiceCaptureManager: VoiceCaptureManager | null = null
 let trustedAppUrl: string | null = null
 let isQuitting = false
-let serviceShutdownPending = false
 let registeredHotkeys: Pick<Settings, 'killSwitchHotkey' | 'muteHotkey'> | null = null
 let unsubscribeOrbitalStatus: (() => void) | null = null
 
@@ -2194,29 +2194,31 @@ app.on('window-all-closed', () => {
   // Keep the process alive while the app is in the system tray.
 })
 
+const handleBeforeQuitShutdown = createBeforeQuitShutdownHandler({
+  getDisposers: () => [
+    ...(codeAgentTaskService ? [() => codeAgentTaskService!.dispose()] : []),
+    ...(codeAgentProcessRunner ? [() => codeAgentProcessRunner!.dispose()] : []),
+    ...(voiceCaptureManager ? [() => voiceCaptureManager!.dispose()] : [])
+  ],
+  onComplete: ({ timedOut, errors }) => {
+    codeAgentTaskService = null
+    codeAgentProcessRunner = null
+    voiceCaptureManager = null
+    if (timedOut) {
+      reportSafetyError(
+        'ORBIT shutdown cleanup timed out',
+        new Error('Shutdown exceeded 15 seconds.')
+      )
+    }
+    for (const error of errors) reportSafetyError('ORBIT shutdown cleanup failed', error)
+    isQuitting = true
+    app.quit()
+  }
+})
+
 app.on('before-quit', (event) => {
-  if (serviceShutdownPending) {
-    event.preventDefault()
-    return
-  }
-  if (codeAgentProcessRunner || voiceCaptureManager) {
-    event.preventDefault()
-    serviceShutdownPending = true
-    void Promise.all([codeAgentProcessRunner?.dispose(), voiceCaptureManager?.dispose()])
-      .then(() => {
-        codeAgentProcessRunner = null
-        voiceCaptureManager = null
-        serviceShutdownPending = false
-        isQuitting = true
-        app.quit()
-      })
-      .catch((error: unknown) => {
-        serviceShutdownPending = false
-        isQuitting = false
-        reportSafetyError('ORBIT shutdown cleanup failed', error)
-      })
-    return
-  }
+  approvalCoordinator.cancelPending()
+  if (handleBeforeQuitShutdown(event)) return
   brainService?.cancelAllPlans()
   brainService = null
   unsubscribeOrbitalStatus?.()
