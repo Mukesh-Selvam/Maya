@@ -19,6 +19,7 @@ interface RequestEntry extends ActiveGatewayRequest {
 
 export class GatewayRequestRegistry {
   private readonly requests = new Map<string, RequestEntry>()
+  private readonly idleWaiters = new Set<() => void>()
 
   register(input: GatewayRequestRegistration): ActiveGatewayRequest {
     const requestId = z.string().uuid().parse(input.requestId)
@@ -59,12 +60,35 @@ export class GatewayRequestRegistry {
     return this.cancelMatching(() => true)
   }
 
+  async waitForIdle(timeoutMs: number): Promise<void> {
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
+      throw new Error('Gateway request idle timeout must be a positive integer.')
+    }
+    if (this.requests.size === 0) return
+
+    await new Promise<void>((resolve, reject) => {
+      const finish = (): void => {
+        clearTimeout(timeout)
+        this.idleWaiters.delete(finish)
+        resolve()
+      }
+      const timeout = setTimeout(() => {
+        this.idleWaiters.delete(finish)
+        reject(new Error('Active gateway requests did not stop in time.'))
+      }, timeoutMs)
+      this.idleWaiters.add(finish)
+    })
+  }
+
   finish(requestId: string, ownerId: number): GatewayRequestFinishResult {
     const id = z.string().uuid().parse(requestId)
     const entry = this.requests.get(id)
     if (!entry) return 'missing'
     if (entry.ownerId !== ownerId) return 'not-owner'
     this.requests.delete(id)
+    if (this.requests.size === 0) {
+      for (const resolveIdle of this.idleWaiters) resolveIdle()
+    }
     return entry.state === 'cancelled' ? 'cancelled' : 'completed'
   }
 

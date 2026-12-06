@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest'
 import {
   PortableSettingsSchema,
   SettingsExportSchema,
-  SettingsSchema
+  SettingsSchema,
+  toPortableSettings
 } from '../../src/shared/settings'
 
 describe('voice settings safety', () => {
@@ -33,7 +34,6 @@ describe('voice settings safety', () => {
 
   it('exports portable preferences without keys or machine-specific microphone selection', () => {
     const portableSettings = {
-      startWithWindows: false,
       killSwitchHotkey: 'Alt+M',
       muteHotkey: 'Alt+Shift+M',
       rememberVoiceChatInMemory: false
@@ -54,7 +54,43 @@ describe('voice settings safety', () => {
     expect(() =>
       PortableSettingsSchema.parse({
         ...portableSettings,
+        startWithWindows: false
+      })
+    ).toThrow()
+    expect(() =>
+      PortableSettingsSchema.parse({
+        ...portableSettings,
         microphoneDeviceId: 'machine-specific-device'
+      })
+    ).toThrow()
+  })
+
+  it('projects only portable preferences and rejects key-shaped export values', () => {
+    const portable = toPortableSettings(
+      SettingsSchema.parse({
+        startWithWindows: true,
+        microphoneDeviceId: 'machine-local-device',
+        killSwitchHotkey: 'Alt+M',
+        muteHotkey: 'Alt+Shift+M',
+        rememberVoiceChatInMemory: true
+      })
+    )
+    const serialized = JSON.stringify(
+      SettingsExportSchema.parse({
+        format: 'orbit-settings',
+        version: 1,
+        settings: portable
+      })
+    )
+
+    expect(serialized).not.toContain('machine-local-device')
+    expect(serialized).not.toContain('startWithWindows')
+    expect(serialized).not.toMatch(/api.?key|token|secret/i)
+    expect(() =>
+      SettingsExportSchema.parse({
+        format: 'orbit-settings',
+        version: 1,
+        settings: { ...portable, apiToken: 'must-not-export' }
       })
     ).toThrow()
   })

@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import type { PolicyState } from '../../../shared/policy'
 import { HOTKEY_ACCELERATORS, type Settings as SettingsData } from '../../../shared/settings'
 import type { SystemDiagnostics } from '../../../shared/system'
 import type { VoiceState } from '../../../shared/voice'
+import type { DatabaseBackupEntry, DatabaseBackupInfo } from '../../../shared/database-backups'
 import ApprovalCard from './ApprovalCard'
 
 function errorMessage(error: unknown): string {
@@ -20,6 +21,12 @@ function Settings(): React.JSX.Element {
   const [isRunningDiagnostics, setIsRunningDiagnostics] = useState(false)
   const [isTransferringSettings, setIsTransferringSettings] = useState(false)
   const [settingsTransferMessage, setSettingsTransferMessage] = useState('')
+  const [backupInfo, setBackupInfo] = useState<DatabaseBackupInfo | null>(null)
+  const [backups, setBackups] = useState<DatabaseBackupEntry[]>([])
+  const [backupMessage, setBackupMessage] = useState('')
+  const [backupError, setBackupError] = useState<string | null>(null)
+  const [isLoadingBackups, setIsLoadingBackups] = useState(true)
+  const [isManagingBackups, setIsManagingBackups] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [auditMessage, setAuditMessage] = useState('Log has not been verified yet.')
   const [diagnostics, setDiagnostics] = useState<SystemDiagnostics | null>(null)
@@ -46,6 +53,91 @@ function Settings(): React.JSX.Element {
       isMounted = false
     }
   }, [])
+
+  const refreshBackups = useCallback(async (): Promise<void> => {
+    try {
+      const [info, entries] = await Promise.all([
+        window.orbit.databaseBackups.getInfo(),
+        window.orbit.databaseBackups.list(30)
+      ])
+      setBackupInfo(info)
+      setBackups(entries)
+    } catch {
+      setBackupError('Backup information could not be loaded.')
+    } finally {
+      setIsLoadingBackups(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    let isMounted = true
+    Promise.all([window.orbit.databaseBackups.getInfo(), window.orbit.databaseBackups.list(30)])
+      .then(([info, entries]) => {
+        if (!isMounted) return
+        setBackupInfo(info)
+        setBackups(entries)
+      })
+      .catch(() => {
+        if (isMounted) setBackupError('Backup information could not be loaded.')
+      })
+      .finally(() => {
+        if (isMounted) setIsLoadingBackups(false)
+      })
+
+    return () => {
+      isMounted = false
+    }
+  }, [])
+
+  const createBackup = async (): Promise<void> => {
+    setIsManagingBackups(true)
+    setBackupMessage('')
+    setBackupError(null)
+    try {
+      const created = await window.orbit.databaseBackups.create()
+      setBackupMessage(`Backup created: ${created.name}`)
+      await refreshBackups()
+    } catch {
+      setBackupError('Backup could not be created. Check available disk space and try again.')
+    } finally {
+      setIsManagingBackups(false)
+    }
+  }
+
+  const deleteBackup = async (backup: DatabaseBackupEntry): Promise<void> => {
+    setIsManagingBackups(true)
+    setBackupMessage('')
+    setBackupError(null)
+    try {
+      const deleted = await window.orbit.databaseBackups.delete(backup.name)
+      setBackupMessage(deleted ? `Backup deleted: ${backup.name}` : 'Backup deletion canceled.')
+      if (deleted) await refreshBackups()
+    } catch {
+      setBackupError(`Backup "${backup.name}" could not be deleted.`)
+    } finally {
+      setIsManagingBackups(false)
+    }
+  }
+
+  const restoreBackup = async (backup: DatabaseBackupEntry): Promise<void> => {
+    setIsManagingBackups(true)
+    setBackupMessage('')
+    setBackupError(null)
+    try {
+      const restored = await window.orbit.databaseBackups.restore(backup.name)
+      setBackupMessage(
+        restored ? `Restored "${restored.name}". ORBIT will restart.` : 'Restore canceled.'
+      )
+    } catch (restoreError: unknown) {
+      setBackupError(
+        restoreError instanceof Error
+          ? restoreError.message
+          : 'Restore failed. ORBIT could not confirm the previous database state.'
+      )
+    } finally {
+      setIsManagingBackups(false)
+    }
+  }
 
   useEffect(() => {
     let isMounted = true
@@ -307,6 +399,27 @@ function Settings(): React.JSX.Element {
           Export or import preferences without API keys or machine-specific microphone selection.
           Keys are encrypted for this device and must be entered again on each machine.
         </p>
+        <div className="backup-export-preview" aria-label="Settings export preview">
+          <h3>Export preview</h3>
+          <dl>
+            <div>
+              <dt>Kill-switch hotkey</dt>
+              <dd>{settings?.killSwitchHotkey ?? 'Loading'}</dd>
+            </div>
+            <div>
+              <dt>Mute hotkey</dt>
+              <dd>{settings?.muteHotkey ?? 'Loading'}</dd>
+            </div>
+            <div>
+              <dt>Remember voice chat in memory</dt>
+              <dd>{settings ? (settings.rememberVoiceChatInMemory ? 'Yes' : 'No') : 'Loading'}</dd>
+            </div>
+            <div>
+              <dt>API keys and machine-specific settings</dt>
+              <dd>Not included</dd>
+            </div>
+          </dl>
+        </div>
         <div className="key-actions">
           <button
             className="secondary-button"
@@ -328,6 +441,91 @@ function Settings(): React.JSX.Element {
         {settingsTransferMessage && (
           <p className="setting-description" role="status">
             {settingsTransferMessage}
+          </p>
+        )}
+      </section>
+
+      <section className="settings-section" aria-labelledby="backups-heading">
+        <div className="section-heading">
+          <div>
+            <p className="eyebrow">LOCAL DATA</p>
+            <h2 id="backups-heading">Backups</h2>
+          </div>
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={isManagingBackups || isLoadingBackups}
+            onClick={() => void createBackup()}
+          >
+            Create backup
+          </button>
+        </div>
+        <p className="setting-description">
+          Backups contain conversations and are not encrypted. Retention highlights backups older
+          than 30 days but never deletes them automatically.
+        </p>
+        <p className="setting-description">
+          Restoring requires confirmation, creates a pre-restore backup, and restarts ORBIT after
+          success.
+        </p>
+        {backupInfo && (
+          <>
+            <p className="setting-description">
+              Backup folder: <code>{backupInfo.directoryPath}</code>
+            </p>
+            {backupInfo.isSyncedFolder && (
+              <p className="setting-warning" role="alert">
+                This folder appears to be inside a synced folder. Unencrypted conversations may be
+                copied to that service.
+              </p>
+            )}
+          </>
+        )}
+        {isLoadingBackups ? (
+          <p role="status">Loading backups…</p>
+        ) : backups.length === 0 ? (
+          <p className="setting-description">No backups yet. Create one when you need it.</p>
+        ) : (
+          <ul className="backup-list" aria-label="Database backups">
+            {backups.map((backup) => (
+              <li key={backup.name}>
+                <div>
+                  <strong>{backup.name}</strong>
+                  <span>
+                    {new Date(backup.modifiedAt).toLocaleString()} ·{' '}
+                    {(backup.sizeBytes / (1024 * 1024)).toFixed(2)} MB · Schema{' '}
+                    {backup.schemaVersion ?? 'unknown'}
+                  </span>
+                  {backup.retentionEligible && <span>Older than 30 days. Review retention.</span>}
+                </div>
+                <div className="backup-actions">
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    aria-label={`Restore backup ${backup.name}`}
+                    disabled={isManagingBackups}
+                    onClick={() => void restoreBackup(backup)}
+                  >
+                    Restore
+                  </button>
+                  <button
+                    type="button"
+                    className="danger-button"
+                    aria-label={`Delete backup ${backup.name}`}
+                    disabled={isManagingBackups}
+                    onClick={() => void deleteBackup(backup)}
+                  >
+                    Delete backup
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+        {backupMessage && <p role="status">{backupMessage}</p>}
+        {backupError && (
+          <p className="setting-warning" role="alert">
+            {backupError}
           </p>
         )}
       </section>

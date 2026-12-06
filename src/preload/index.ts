@@ -95,6 +95,15 @@ import {
 } from '../shared/voice'
 import { OrbitalStatusSnapshotSchema } from '../shared/orbital-status'
 import { ExternalLinkRequestSchema, ExternalLinkResultSchema } from '../shared/external-link'
+import {
+  BackupNameSchema,
+  DatabaseBackupDeleteRequestSchema,
+  DatabaseBackupEntrySchema,
+  DatabaseBackupInfoSchema,
+  DatabaseBackupRestoreOutcomeSchema,
+  DatabaseBackupRestoreRequestSchema,
+  DatabaseBackupRetentionSchema
+} from '../shared/database-backups'
 
 function streamBrain(
   channel: 'brain:chat' | 'brain:run-plan',
@@ -157,6 +166,35 @@ const orbitApi: OrbitApi = {
     importPortable: async () => {
       const result: unknown = await ipcRenderer.invoke('settings:import-portable')
       return SettingsSchema.nullable().parse(result)
+    }
+  },
+  databaseBackups: {
+    getInfo: async () => {
+      const result: unknown = await ipcRenderer.invoke('database-backups:get-info')
+      return DatabaseBackupInfoSchema.parse(result)
+    },
+    list: async (retentionDays) => {
+      const validatedRetention = DatabaseBackupRetentionSchema.parse(retentionDays)
+      const result: unknown = await ipcRenderer.invoke('database-backups:list', validatedRetention)
+      return z.array(DatabaseBackupEntrySchema).parse(result)
+    },
+    create: async () => {
+      const result: unknown = await ipcRenderer.invoke('database-backups:create')
+      return DatabaseBackupEntrySchema.parse(result)
+    },
+    delete: async (name) => {
+      const request = DatabaseBackupDeleteRequestSchema.parse({
+        name: BackupNameSchema.parse(name)
+      })
+      const result: unknown = await ipcRenderer.invoke('database-backups:delete', request)
+      return z.boolean().parse(result)
+    },
+    restore: async (name) => {
+      const request = DatabaseBackupRestoreRequestSchema.parse({
+        name: BackupNameSchema.parse(name)
+      })
+      const result: unknown = await ipcRenderer.invoke('database-backups:restore', request)
+      return DatabaseBackupRestoreOutcomeSchema.parse(result)
     }
   },
   audit: {

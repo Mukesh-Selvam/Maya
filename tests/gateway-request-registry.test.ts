@@ -54,4 +54,26 @@ describe('GatewayRequestRegistry', () => {
     expect(second.controller.signal.aborted).toBe(true)
     expect(registry.cancelAll()).toHaveLength(0)
   })
+
+  it('waits for active requests to finish and rejects when the idle deadline expires', async () => {
+    const registry = new GatewayRequestRegistry()
+    const requestId = randomUUID()
+    registry.register({
+      requestId,
+      taskId: randomUUID(),
+      ownerId: 1,
+      conversationId: null
+    })
+    const idle = registry.waitForIdle(100)
+    registry.finish(requestId, 1)
+    await expect(idle).resolves.toBeUndefined()
+
+    registry.register({
+      requestId: randomUUID(),
+      taskId: randomUUID(),
+      ownerId: 1,
+      conversationId: null
+    })
+    await expect(registry.waitForIdle(5)).rejects.toThrow('did not stop in time')
+  })
 })

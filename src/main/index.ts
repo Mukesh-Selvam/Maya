@@ -97,11 +97,21 @@ import {
 import type { BrainProgressEvent } from '../shared/brain'
 import {
   AuditVerificationSchema,
-  PortableSettingsSchema,
   SettingsExportSchema,
   SettingsSchema,
-  type Settings
+  type Settings,
+  toPortableSettings
 } from '../shared/settings'
+import {
+  BackupNameSchema,
+  DatabaseBackupDeleteRequestSchema,
+  DatabaseBackupEntrySchema,
+  DatabaseBackupInfoSchema,
+  DatabaseBackupRestoreRequestSchema,
+  DatabaseBackupRestoreOutcomeSchema,
+  DatabaseBackupRetentionSchema,
+  isSyncedFolderPath
+} from '../shared/database-backups'
 import { GeminiAdapter } from './gateway/adapters/gemini'
 import { OpenAICompatibleAdapter } from './gateway/adapters/openai-compatible'
 import { GatewayKeyVault } from './gateway/key-vault'
@@ -121,6 +131,7 @@ import { isTrustedMainFrame } from './policy/trusted-sender'
 import { InMemoryUndoJournal } from './policy/undo-journal'
 import { LocalStore } from './store/database'
 import type { AuditPayload } from './store/database'
+import { DatabaseBackupService } from './store/database-backup-service'
 import { PersistentJobQueue } from './jobs/job-queue'
 import { createBuiltinTools } from './tools/builtins'
 import { ApprovedFolderAccess } from './tools/folder-access'
@@ -178,6 +189,8 @@ import {
 let mainWindow: BrowserWindow | null = null
 let tray: Tray | null = null
 let localStore: LocalStore | null = null
+let databaseBackupService: DatabaseBackupService | null = null
+let isDatabaseRestoreInProgress = false
 let policyEngine: PolicyEngine | null = null
 let gatewayService: GatewayService | null = null
 let conversationChatService: ConversationChatService | null = null
@@ -232,6 +245,9 @@ const codeAgentDiffPageViewedArgumentsSchema = z.tuple([CodeAgentDiffPageViewedS
 const codeAgentDiffApprovalArgumentsSchema = z.tuple([CodeAgentDiffApprovalRequestSchema])
 const codeAgentRevertArgumentsSchema = z.tuple([CodeAgentRevertRequestSchema])
 const codeAgentRevertCancelArgumentsSchema = z.tuple([CodeAgentRevertCancelSchema])
+const databaseBackupListArgumentsSchema = z.tuple([DatabaseBackupRetentionSchema])
+const databaseBackupDeleteArgumentsSchema = z.tuple([DatabaseBackupDeleteRequestSchema])
+const databaseBackupRestoreArgumentsSchema = z.tuple([DatabaseBackupRestoreRequestSchema])
 const voiceMutedArgumentsSchema = z.tuple([z.boolean()])
 const killSwitch = new KillSwitch()
 const approvalCoordinator = new ApprovalCoordinator(randomUUID)
@@ -301,8 +317,70 @@ approvalCoordinator.subscribe(() => {
 killSwitch.subscribe((enabled) => orbitalStatusService.setKillSwitchEnabled(enabled))
 
 const requireStore = (): LocalStore => {
+  if (isDatabaseRestoreInProgress) throw new Error('The local database is being restored.')
   if (!localStore) throw new Error('Local storage is not initialized.')
   return localStore
+}
+
+const requireDatabaseBackupService = (): DatabaseBackupService => {
+  if (!databaseBackupService) {
+    databaseBackupService = new DatabaseBackupService({
+      databasePath: join(app.getPath('userData'), 'orbit.sqlite'),
+      backupDirectory: join(app.getPath('userData'), 'backups'),
+      confirmRestore: async (backupName) => {
+        if (!mainWindow || mainWindow.isDestroyed()) {
+          throw new Error('ORBIT window is unavailable.')
+        }
+        const { response } = await dialog.showMessageBox(mainWindow, {
+          type: 'warning',
+          title: 'Restore database backup',
+          message: `Restore "${backupName}"?`,
+          detail: 'A pre-restore backup will be created first. ORBIT must restart after restoring.',
+          buttons: ['Cancel', 'Restore backup'],
+          cancelId: 0,
+          defaultId: 0,
+          noLink: true
+        })
+        return response === 1
+      },
+      quiesceAndClose: async () => {
+        isDatabaseRestoreInProgress = true
+        try {
+          approvalCoordinator.cancelPending()
+          brainService?.cancelAllPlans()
+          activeGatewayRequests.cancelAll()
+          await activeGatewayRequests.waitForIdle(15_000)
+
+          const taskService = codeAgentTaskService
+          const processRunner = codeAgentProcessRunner
+          const voiceManager = voiceCaptureManager
+          if (taskService) await taskService.dispose()
+          if (processRunner) await processRunner.dispose()
+          if (voiceManager) await voiceManager.dispose()
+          codeAgentTaskService = null
+          codeAgentProcessRunner = null
+          voiceCaptureManager = null
+          if (!localStore) throw new Error('Local storage is unavailable during restore.')
+          localStore.close()
+        } catch (error) {
+          if (localStore?.isOpen) isDatabaseRestoreInProgress = false
+          throw error
+        }
+      },
+      reopenAndResume: async () => {
+        if (!localStore) throw new Error('Local storage is unavailable after restore.')
+        localStore.reopen()
+        isDatabaseRestoreInProgress = false
+      }
+    })
+  }
+  return databaseBackupService
+}
+
+const assertDatabaseNotRestoring = (): void => {
+  if (isDatabaseRestoreInProgress) {
+    throw new Error('Database backup operations are unavailable during a restore.')
+  }
 }
 
 const requirePolicyEngine = (): PolicyEngine => {
@@ -928,7 +1006,7 @@ const registerStorageIpc = (): void => {
       const transfer = SettingsExportSchema.parse({
         format: 'orbit-settings',
         version: 1,
-        settings: PortableSettingsSchema.parse(requireStore().getSettings())
+        settings: toPortableSettings(requireStore().getSettings())
       })
       await writeFile(result.filePath, JSON.stringify(transfer, null, 2), {
         encoding: 'utf8',
@@ -959,6 +1037,130 @@ const registerStorageIpc = (): void => {
       return SettingsSchema.parse(
         await saveSettings(SettingsSchema.parse({ ...current, ...transfer.settings }))
       )
+    }
+  )
+
+  ipcMain.handle('database-backups:get-info', (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    noArgumentsSchema.parse(args)
+    assertDatabaseNotRestoring()
+    const directoryPath = join(app.getPath('userData'), 'backups')
+    return DatabaseBackupInfoSchema.parse({
+      directoryPath,
+      isSyncedFolder: isSyncedFolderPath(directoryPath)
+    })
+  })
+
+  ipcMain.handle('database-backups:list', async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    requireTrustedMainWindow(event)
+    assertDatabaseNotRestoring()
+    const [retentionDays] = databaseBackupListArgumentsSchema.parse(args)
+    return z
+      .array(DatabaseBackupEntrySchema)
+      .parse(await requireDatabaseBackupService().listBackups(retentionDays))
+  })
+
+  ipcMain.handle(
+    'database-backups:create',
+    async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+      requireTrustedMainWindow(event)
+      assertDatabaseNotRestoring()
+      noArgumentsSchema.parse(args)
+      const backup = DatabaseBackupEntrySchema.parse(
+        await requireDatabaseBackupService().createBackup()
+      )
+      requireStore().appendAuditEntry('database_backup.created', {
+        backupName: backup.name,
+        sizeBytes: backup.sizeBytes,
+        schemaVersion: backup.schemaVersion
+      })
+      return backup
+    }
+  )
+
+  ipcMain.handle(
+    'database-backups:delete',
+    async (event: IpcMainInvokeEvent, ...args: unknown[]): Promise<boolean> => {
+      requireTrustedMainWindow(event)
+      assertDatabaseNotRestoring()
+      const [{ name }] = databaseBackupDeleteArgumentsSchema.parse(args)
+      if (!mainWindow || mainWindow.isDestroyed()) throw new Error('ORBIT window is unavailable.')
+      const { response } = await dialog.showMessageBox(mainWindow, {
+        type: 'warning',
+        title: 'Delete database backup',
+        message: `Delete "${name}"?`,
+        detail: 'This backup will be permanently removed. This action cannot be undone.',
+        buttons: ['Cancel', 'Delete backup'],
+        cancelId: 0,
+        defaultId: 0,
+        noLink: true
+      })
+      if (response !== 1) return false
+      await requireDatabaseBackupService().deleteBackup(BackupNameSchema.parse(name))
+      requireStore().appendAuditEntry('database_backup.deleted', { backupName: name })
+      return true
+    }
+  )
+
+  ipcMain.handle(
+    'database-backups:restore',
+    async (
+      event: IpcMainInvokeEvent,
+      ...args: unknown[]
+    ): Promise<ReturnType<typeof DatabaseBackupRestoreOutcomeSchema.parse>> => {
+      requireTrustedMainWindow(event)
+      assertDatabaseNotRestoring()
+      const [{ name }] = databaseBackupRestoreArgumentsSchema.parse(args)
+      try {
+        const restored = await requireDatabaseBackupService().restoreBackup(
+          BackupNameSchema.parse(name)
+        )
+        requireStore().appendAuditEntry('database_backup.restored', {
+          backupName: restored.backupName,
+          preRestoreBackupName: restored.preRestoreBackupName
+        })
+        if (!mainWindow || mainWindow.isDestroyed()) throw new Error('ORBIT window is unavailable.')
+        await dialog.showMessageBox(mainWindow, {
+          type: 'info',
+          title: 'Backup restored',
+          message: `"${name}" was restored.`,
+          detail: 'ORBIT will restart now.',
+          buttons: ['Restart ORBIT'],
+          noLink: true
+        })
+        setTimeout(() => {
+          app.relaunch()
+          app.quit()
+        }, 250)
+        return DatabaseBackupRestoreOutcomeSchema.parse({
+          name: restored.backupName,
+          restartRequired: true
+        })
+      } catch (error) {
+        if (error instanceof Error && error.message === 'Database restore was not confirmed.') {
+          return null
+        }
+        const rollbackIncomplete = error instanceof AggregateError
+        const message = rollbackIncomplete
+          ? 'The restore failed and ORBIT could not confirm that the previous database was restored. Recovery files were retained. Keep this window open and contact support.'
+          : `The restore of "${name}" failed. ORBIT will restart using the previous database.`
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          await dialog.showMessageBox(mainWindow, {
+            type: 'error',
+            title: 'Restore failed',
+            message,
+            buttons: ['Close'],
+            noLink: true
+          })
+        }
+        if (!rollbackIncomplete) {
+          setTimeout(() => {
+            app.relaunch()
+            app.quit()
+          }, 250)
+        }
+        throw new Error(message, { cause: error })
+      }
     }
   )
 

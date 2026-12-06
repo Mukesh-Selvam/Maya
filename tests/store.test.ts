@@ -46,6 +46,18 @@ describe('LocalStore', () => {
     reopenedStore.close()
   })
 
+  it('reopens the same store instance after its database connection is closed', () => {
+    const store = new LocalStore(databasePath)
+    store.initializeSettings({ startWithWindows: false })
+    store.close()
+    expect(store.isOpen).toBe(false)
+
+    store.reopen()
+    expect(store.isOpen).toBe(true)
+    expect(store.getSettings().startWithWindows).toBe(false)
+    store.close()
+  })
+
   it('reports the first modified audit entry as invalid', () => {
     const store = new LocalStore(databasePath)
     store.initializeSettings({ startWithWindows: false })

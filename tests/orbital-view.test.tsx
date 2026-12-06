@@ -284,9 +284,10 @@ describe('Orbital Canvas view', () => {
     expect(screen.queryByRole('button', { name: /Research|Scheduler|API Studio/ })).toBeNull()
     expect(document.querySelector('canvas')?.getAttribute('aria-hidden')).toBe('true')
 
-    fireEvent.click(screen.getByRole('button', { name: 'Gateway' }))
-    expect(onScreenChange).toHaveBeenCalledExactlyOnceWith('gateway')
-    expect(onScreenChange).toHaveBeenCalledTimes(1)
+    for (const node of ORBITAL_CAPABILITY_NODES) {
+      fireEvent.click(screen.getByRole('button', { name: node.label }))
+    }
+    expect(onScreenChange.mock.calls).toEqual(ORBITAL_CAPABILITY_NODES.map(({ id }) => [id]))
   })
 
   it('marks the canvas decorative and leaves text status available', () => {

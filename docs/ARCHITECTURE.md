@@ -124,7 +124,15 @@ word, VAD, STT and TTS are not. See [`voice-capture.md`](./voice-capture.md).
 settings, conversations/messages, jobs, memories, gateway records, audit
 entries and Code Agent task metadata. Code Agent output is not persisted unless
 the user opts in; stored output is redacted. This is local app storage, not an
-encrypted database or a user-facing backup/restore feature.
+encrypted database. The main-process `DatabaseBackupService` uses SQLite's
+backup API, validates integrity and foreign keys, and removes encrypted
+`gateway_keys.encrypted_secret` values before publishing a backup. Restored
+key records are disabled, and API keys must be entered again on this machine.
+The service provides protected backup storage, retention-candidate listing,
+and staged restore with a pre-restore backup and rollback. Settings exposes
+user-initiated create, list, restore and delete actions; restore and deletion
+require native confirmation. Backup metadata is audited without database
+contents, and a successful restore restarts the app.
 
 `src/main/index.ts` initializes the store and services, registers IPC, tray and
 hotkeys, and creates the window. Closing the window keeps the app resident in
@@ -143,8 +151,8 @@ chat shell is still planned.
 
 - No application-wide versioned event envelope/global event bus.
 - No product-wide task ledger or centralized capability-management screen.
-- No user-facing backup/restore, full hardware-profile diagnostics or update
-  rollback.
+- No full hardware-profile diagnostics or update rollback. Backup UI is
+  implemented but still requires manual verification on Windows.
 - No full conversation-history shell, orbital status visualization or global
   command palette.
 - No general document ingestion/citations, speech recognition/synthesis,

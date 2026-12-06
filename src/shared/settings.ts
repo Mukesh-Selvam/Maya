@@ -9,6 +9,7 @@ import type { VoiceApi } from './voice'
 import type { ChatApi, ConversationApi } from './conversation'
 import type { OrbitalStatusApi } from './orbital-status'
 import type { ExternalLinkResult } from './external-link'
+import type { DatabaseBackupApi } from './database-backups'
 
 export const HOTKEY_ACCELERATORS = [
   'Alt+M',
@@ -35,20 +36,22 @@ const SettingsBaseSchema = z
   })
   .strict()
 
-export const SettingsSchema = SettingsBaseSchema
-  .superRefine((settings, context) => {
-    if (settings.killSwitchHotkey === settings.muteHotkey) {
-      context.addIssue({
-        code: 'custom',
-        path: ['muteHotkey'],
-        message: 'Mute and kill-switch hotkeys must be different.'
-      })
-    }
-  })
+export const SettingsSchema = SettingsBaseSchema.superRefine((settings, context) => {
+  if (settings.killSwitchHotkey === settings.muteHotkey) {
+    context.addIssue({
+      code: 'custom',
+      path: ['muteHotkey'],
+      message: 'Mute and kill-switch hotkeys must be different.'
+    })
+  }
+})
 
 export type Settings = z.infer<typeof SettingsSchema>
 
-export const PortableSettingsSchema = SettingsBaseSchema.omit({ microphoneDeviceId: true })
+export const PortableSettingsSchema = SettingsBaseSchema.omit({
+  microphoneDeviceId: true,
+  startWithWindows: true
+})
   .strict()
   .superRefine((settings, context) => {
     if (settings.killSwitchHotkey === settings.muteHotkey) {
@@ -60,6 +63,14 @@ export const PortableSettingsSchema = SettingsBaseSchema.omit({ microphoneDevice
     }
   })
 export type PortableSettings = z.infer<typeof PortableSettingsSchema>
+
+export function toPortableSettings(settings: Settings): PortableSettings {
+  return PortableSettingsSchema.parse({
+    killSwitchHotkey: settings.killSwitchHotkey,
+    muteHotkey: settings.muteHotkey,
+    rememberVoiceChatInMemory: settings.rememberVoiceChatInMemory
+  })
+}
 
 export const SettingsExportSchema = z
   .object({
@@ -87,6 +98,7 @@ export interface OrbitApi {
     exportPortable(): Promise<boolean>
     importPortable(): Promise<Settings | null>
   }
+  databaseBackups: DatabaseBackupApi
   audit: {
     verify(): Promise<AuditVerification>
   }

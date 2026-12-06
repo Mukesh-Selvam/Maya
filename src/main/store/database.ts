@@ -628,6 +628,8 @@ const migrations = [
   }
 ] as const
 
+export const CURRENT_SCHEMA_VERSION = migrations.at(-1)?.version ?? 0
+
 interface SettingRow {
   value_json: string
 }
@@ -1002,24 +1004,53 @@ function runMigrations(database: Database.Database, databasePath: string): void 
   }
 }
 
+export function migrateDatabaseFile(databasePath: string): void {
+  const database = new Database(databasePath)
+  try {
+    database.pragma('foreign_keys = ON')
+    database.pragma('recursive_triggers = ON')
+    database.pragma('journal_mode = WAL')
+    database.pragma('secure_delete = ON')
+    runMigrations(database, databasePath)
+  } finally {
+    database.close()
+  }
+}
+
 export class LocalStore {
-  private readonly database: Database.Database
+  private database: Database.Database
+  private readonly databasePath: string
 
   constructor(databasePath: string) {
-    const database = new Database(databasePath)
+    this.databasePath = databasePath
+    this.database = this.openDatabase()
+    this.markInterruptedConversationResponses()
+  }
+
+  reopen(): void {
+    if (this.database.open) throw new Error('The local database is already open.')
+    this.database = this.openDatabase()
+    this.markInterruptedConversationResponses()
+  }
+
+  get isOpen(): boolean {
+    return this.database.open
+  }
+
+  private openDatabase(): Database.Database {
+    const database = new Database(this.databasePath)
     try {
       database.pragma('foreign_keys = ON')
       database.pragma('recursive_triggers = ON')
       database.pragma('journal_mode = WAL')
       database.pragma('secure_delete = ON')
-      runMigrations(database, databasePath)
+      runMigrations(database, this.databasePath)
     } catch (error) {
       database.close()
       throw error
     }
 
-    this.database = database
-    this.markInterruptedConversationResponses()
+    return database
   }
 
   initializeSettings(
@@ -2607,7 +2638,7 @@ export class LocalStore {
   }
 
   close(): void {
-    this.database.close()
+    if (this.database.open) this.database.close()
   }
 
   private nextConversationMessageTimestamp(conversationId: string): string {
