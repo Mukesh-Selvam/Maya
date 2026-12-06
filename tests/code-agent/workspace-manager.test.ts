@@ -1,8 +1,9 @@
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { link, realpath, rename, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { drainTestOperations, removeDirectoryWithRetry, trackAsyncMethods } from './test-cleanup'
 import {
   containsSecretPattern,
   CodeAgentWorkspaceError,
@@ -12,13 +13,30 @@ import {
 
 const temporaryDirectories: string[] = []
 
-afterEach(() => {
+afterEach(async () => {
+  let drainError: unknown
+  try {
+    await drainTestOperations()
+  } catch (error) {
+    drainError = error
+  }
+  const cleanupErrors: unknown[] = []
   for (const directory of temporaryDirectories.splice(0)) {
-    rmSync(directory, { recursive: true, force: true })
+    try {
+      await removeDirectoryWithRetry(directory)
+    } catch (error) {
+      cleanupErrors.push(error)
+    }
+  }
+  if (drainError || cleanupErrors.length > 0) {
+    throw new AggregateError(
+      [drainError, ...cleanupErrors].filter((error) => error !== undefined),
+      'Workspace integration test cleanup failed.'
+    )
   }
 })
 
-describe('Code Agent workspace manager', () => {
+describe('Code Agent workspace manager', { timeout: 60_000 }, () => {
   it('copies allowlisted, gitignore-aware source and reports secret exclusions', async () => {
     const root = await createRoots()
     const source = join(root, 'source')
@@ -280,10 +298,20 @@ function createManager(
     now?: () => Date
   } = {}
 ): CodeAgentWorkspaceManager {
-  return new CodeAgentWorkspaceManager({
-    rootPath: join(root, 'tasks'),
-    applicationRoot: join(root, 'app'),
-    protectedRoots: [],
-    ...options
-  })
+  return trackAsyncMethods(
+    new CodeAgentWorkspaceManager({
+      rootPath: join(root, 'tasks'),
+      applicationRoot: join(root, 'app'),
+      protectedRoots: [],
+      ...options
+    }),
+    [
+      'initialize',
+      'createWorkspace',
+      'releaseTask',
+      'cleanupOrphanedWorkspaces',
+      'cleanupExpiredWorkspaces',
+      'assertWorkspaceWithinLimits'
+    ]
+  )
 }

@@ -144,6 +144,10 @@ export class CodeAgentTaskService {
   >()
   private diffApprovalInFlight = false
   private readonly revertAttempts = new Map<string, { cancelled: boolean }>()
+  private readonly taskOperations = new Map<string, Promise<void>>()
+  private readonly pendingOperations = new Set<Promise<unknown>>()
+  private disposePromise: Promise<void> | undefined
+  private disposing = false
   private readonly adapters: readonly CodeCliAdapter[]
   private readonly now: () => Date
   private readonly detectClis: () => Promise<DetectedCodeCli[]>
@@ -202,6 +206,7 @@ export class CodeAgentTaskService {
   }
 
   async start(input: CodeAgentStartInput): Promise<CodeAgentTask> {
+    this.assertNotDisposing()
     const request = CodeAgentStartInputSchema.parse(input)
     if (this.options.killSwitch.isEnabled) {
       throw new Error('Code Agent tasks are blocked by the kill switch.')
@@ -221,6 +226,7 @@ export class CodeAgentTaskService {
   }
 
   async runFake(mode: unknown): Promise<CodeAgentTask> {
+    this.assertNotDisposing()
     const validatedMode = CodeAgentFakeModeSchema.parse(mode)
     const devFakeCli = this.options.devFakeCli
     if (!devFakeCli) {
@@ -339,13 +345,18 @@ export class CodeAgentTaskService {
       taskText: request.message
     })
 
-    void this.authorizeAndRun(
+    const operation = this.authorizeAndRun(
       task,
       request.sourcePath,
       cli,
       invocation,
       approvalDetails,
       parameters
+    )
+    this.taskOperations.set(id, operation)
+    void operation.then(
+      () => this.taskOperations.delete(id),
+      () => this.taskOperations.delete(id)
     )
     return task
   }
@@ -365,6 +376,10 @@ export class CodeAgentTaskService {
   }
 
   async prepareDiffReview(taskId: string): Promise<CodeAgentDiffReview> {
+    return this.trackOperation(this.prepareDiffReviewInternal(taskId))
+  }
+
+  private async prepareDiffReviewInternal(taskId: string): Promise<CodeAgentDiffReview> {
     const task = this.requireTask(taskId)
     if (isActiveStatus(task.status)) {
       throw new Error('A task diff cannot be reviewed while the CLI is active.')
@@ -404,6 +419,10 @@ export class CodeAgentTaskService {
   }
 
   async approveDiffReview(reviewId: string, diffHash: string): Promise<void> {
+    return this.trackOperation(this.approveDiffReviewInternal(reviewId, diffHash))
+  }
+
+  private async approveDiffReviewInternal(reviewId: string, diffHash: string): Promise<void> {
     const session = this.requireDiffReview(reviewId)
     if (session.cancelled) throw new Error('The diff review was cancelled.')
     if (session.review.diffHash !== diffHash) {
@@ -497,6 +516,13 @@ export class CodeAgentTaskService {
   }
 
   async revertTransaction(transactionId: string, currentHashSetHash: string): Promise<void> {
+    return this.trackOperation(this.revertTransactionInternal(transactionId, currentHashSetHash))
+  }
+
+  private async revertTransactionInternal(
+    transactionId: string,
+    currentHashSetHash: string
+  ): Promise<void> {
     const request = CodeAgentRevertRequestSchema.parse({ transactionId, currentHashSetHash })
     if (this.revertAttempts.has(request.transactionId)) {
       throw new Error('A revert approval is already pending for this transaction.')
@@ -569,13 +595,49 @@ export class CodeAgentTaskService {
     this.saveTask({ ...task, isolationVerified: true })
   }
 
-  dispose(): void {
+  dispose(): Promise<void> {
+    if (this.disposePromise) return this.disposePromise
+    this.disposing = true
     this.unsubscribeKillSwitch()
     for (const state of this.outputs.values()) {
       if (state.timer) clearTimeout(state.timer)
     }
+    const cancellations: Promise<void>[] = []
+    for (const task of this.tasks.values()) {
+      if (!isTerminalStatus(task.status)) {
+        this.options.approvals.cancelTask(task.id)
+        cancellations.push(
+          Promise.resolve().then(() => this.options.runner.cancel(task.id, 'user'))
+        )
+      }
+    }
+    for (const session of this.diffReviews.values()) {
+      session.cancelled = true
+      this.options.approvals.cancelTask(session.review.taskId)
+    }
+    for (const [transactionId, attempt] of this.revertAttempts) {
+      attempt.cancelled = true
+      this.options.approvals.cancelTask(transactionId)
+    }
     this.diffReviews.clear()
     this.diffSnapshots.clear()
+    this.disposePromise = (async () => {
+      const results = await Promise.allSettled([
+        ...cancellations,
+        ...this.taskOperations.values(),
+        ...this.pendingOperations
+      ])
+      const errors = results.flatMap((result) =>
+        result.status === 'rejected' ? [result.reason] : []
+      )
+      if (errors.length > 0) {
+        throw new AggregateError(
+          errors,
+          'Code Agent task service shutdown did not complete cleanly.'
+        )
+      }
+    })()
+    return this.disposePromise
   }
 
   private async authorizeAndRun(
@@ -735,6 +797,20 @@ export class CodeAgentTaskService {
     this.tasks.set(validated.id, validated)
     this.options.store.recordCodeAgentTask(validated)
     this.options.onTaskChanged(validated)
+  }
+
+  private trackOperation<T>(operation: Promise<T>): Promise<T> {
+    this.pendingOperations.add(operation)
+    void operation.then(
+      () => this.pendingOperations.delete(operation),
+      () => this.pendingOperations.delete(operation)
+    )
+    void operation.catch(() => undefined)
+    return operation
+  }
+
+  private assertNotDisposing(): void {
+    if (this.disposing) throw new Error('Code Agent task service is shutting down.')
   }
 
   private requireTask(taskId: string): CodeAgentTask {

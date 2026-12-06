@@ -7,7 +7,6 @@ import {
   mkdtempSync,
   readFileSync,
   renameSync,
-  rmSync,
   statSync,
   writeFileSync
 } from 'node:fs'
@@ -17,6 +16,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { createServer } from 'node:net'
 import { createSocket } from 'node:dgram'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { removeDirectoryWithRetry } from './test-cleanup'
 import type {
   CodeCliInvocation,
   DetectedCodeCli
@@ -75,10 +75,10 @@ afterAll(async () => {
   for (const profile of createdProfiles) {
     execFileSync(profileHelper, ['delete', profile], { stdio: 'ignore', windowsHide: true })
   }
-  if (root && existsSync(root)) rmSync(root, { recursive: true, force: true })
+  if (root && existsSync(root)) await removeDirectoryWithRetry(root)
 })
 
-describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 30_000 }, () => {
+describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 60_000 }, () => {
   it('denies outside writes, profile reads, and writes to the read-only CLI bundle', async () => {
     const task = await createTask()
     const workspaceAclBefore = readDirectorySddl(task.workspace)
@@ -96,7 +96,7 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
       const read = await task.runner.run(makeRequest(task, ['read-file', profileFile]))
       expect(read.stdout.toString()).toBe('read-denied')
     } finally {
-      rmSync(profileFolder, { recursive: true, force: true })
+      await removeDirectoryWithRetry(profileFolder)
     }
 
     const cliTaskId = randomUUID()
@@ -172,12 +172,17 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
     )
     const pidFile = `${laterMarker}.pid`
     await waitForFile(pidFile)
+    const grandchildPid = Number(readFileSync(pidFile, 'utf8'))
     const sid = await waitForProfileSid(taskId)
     await task.runner.cancel(taskId)
     const result = await running
     expect(result.outcome).toBe('cancelled')
     expectNoTaskResidue(task, taskId, result.pid, sid, workspaceAclBefore)
-    await delay(3200)
+    await waitForCondition(
+      () => !isWindowsProcessRunning(grandchildPid),
+      10_000,
+      'detached grandchild process to exit'
+    )
     expect(existsSync(laterMarker)).toBe(false)
   })
 
@@ -194,7 +199,7 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
     const result = await running
     expect(result.outcome).toBe('cancelled')
     const stoppedAt = statSync(writePath).size
-    await delay(150)
+    await waitForStableFileSize(writePath, 300, 10_000)
     expect(statSync(writePath).size).toBe(stoppedAt)
   })
 
@@ -221,17 +226,28 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
     const taskId = randomUUID()
     const cliRoot = join(task.managedRoot, 'adapters', task.adapterId, taskId)
     const workspaceAclBefore = readDirectorySddl(task.workspace)
-    const running = task.runner.run(makeRequest(task, ['modify-self'], { taskId }))
-    const sid = await waitForProfileSid(taskId)
-    await waitForSidAce(cliRoot, sid)
-    const permissions = readSidPermissions(cliRoot, sid)
-    expect(permissions).toContain('Allow:ReadAndExecute')
-    expect(permissions).not.toMatch(
-      /WriteData|WriteAttributes|Delete|ChangePermissions|TakeOwnership/
+    const readyPath = join(task.workspace, 'self-write-attempted.txt')
+    const releasePath = join(task.workspace, 'release-self-write-check.txt')
+    const running = task.runner.run(
+      makeRequest(task, ['modify-self-hold', readyPath, releasePath], { taskId })
     )
-    const result = await running
-    expect(result.stdout.toString()).toBe('self-write-denied')
-    expectNoTaskResidue(task, taskId, result.pid, sid, workspaceAclBefore)
+    try {
+      const sid = await waitForProfileSid(taskId)
+      await waitForFile(readyPath)
+      await waitForSidAce(cliRoot, sid)
+      const permissions = readSidPermissions(cliRoot, sid)
+      expect(permissions).toContain('Allow:ReadAndExecute')
+      expect(permissions).not.toMatch(
+        /WriteData|WriteAttributes|Delete|ChangePermissions|TakeOwnership/
+      )
+      writeFileSync(releasePath, 'release')
+      const result = await running
+      expect(result.stdout.toString()).toBe('self-write-denied')
+      expectNoTaskResidue(task, taskId, result.pid, sid, workspaceAclBefore)
+    } finally {
+      writeFileSync(releasePath, 'release')
+      await running.catch(() => undefined)
+    }
   })
 
   it('rejects a staged CLI binary modified before its next pre-launch hash check', async () => {
@@ -268,7 +284,7 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
       expect(stagingSwapBlocked).toBe(true)
     } finally {
       writeFileSync(sourcePath, originalBytes)
-      rmSync(sourcePath, { force: true })
+      await removeDirectoryWithRetry(sourcePath)
     }
   })
 
@@ -534,12 +550,7 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
     })
     child.stdin.write(`${JSON.stringify(request)}\n`)
     try {
-      await Promise.race([
-        started,
-        delay(7000).then(() => {
-          throw new Error('Launcher did not start the fake CLI.')
-        })
-      ])
+      await waitForPromise(started, 60_000, 'Launcher did not start the fake CLI.')
       await waitForFile(`${laterMarker}.pid`)
       const grandchildPid = Number(readFileSync(`${laterMarker}.pid`, 'utf8'))
       const profile = `Orbit-Code-Agent-${taskId}`
@@ -558,7 +569,11 @@ describe.skipIf(!isWindows)('restricted Code Agent process runner', { timeout: 3
       expectProfileAbsent(profile)
       expect(isWindowsProcessRunning(grandchildPid)).toBe(false)
       expect(isWindowsProcessRunning(markerData.pid)).toBe(false)
-      await delay(3200)
+      await waitForCondition(
+        () => !isWindowsProcessRunning(grandchildPid),
+        10_000,
+        'detached grandchild process to exit'
+      )
       expect(existsSync(laterMarker)).toBe(false)
     } finally {
       if (!child.killed) child.kill()
@@ -652,11 +667,7 @@ function makeRequest(
 }
 
 async function waitForFile(path: string): Promise<void> {
-  for (let attempt = 0; attempt < 200; attempt += 1) {
-    if (existsSync(path)) return
-    await delay(10)
-  }
-  throw new Error(`Timed out waiting for ${path}`)
+  await waitForCondition(() => existsSync(path), 30_000, `file ${path}`)
 }
 
 function readDirectorySddl(path: string): string {
@@ -679,22 +690,80 @@ function formerProductName(): string {
 
 async function waitForProfileSid(taskId: string): Promise<string> {
   const profile = `Orbit-Code-Agent-${taskId}`
-  for (let attempt = 0; attempt < 200; attempt += 1) {
-    try {
-      return readProfileSid(profile)
-    } catch {
-      await delay(10)
-    }
-  }
-  throw new Error(`Timed out waiting for AppContainer profile ${profile}`)
+  let sid = ''
+  await waitForCondition(
+    () => {
+      try {
+        sid = readProfileSid(profile)
+        return sid.length > 0
+      } catch {
+        return false
+      }
+    },
+    30_000,
+    `AppContainer profile ${profile}`
+  )
+  return sid
 }
 
 async function waitForSidAce(path: string, sid: string): Promise<void> {
-  for (let attempt = 0; attempt < 200; attempt += 1) {
-    if (existsSync(path) && hasSidAce(path, sid)) return
-    await delay(10)
+  await waitForCondition(
+    () => existsSync(path) && hasSidAce(path, sid),
+    30_000,
+    `container SID ACL on ${path}`
+  )
+}
+
+async function waitForCondition(
+  condition: () => boolean,
+  timeoutMs: number,
+  description: string
+): Promise<void> {
+  const deadline = performance.now() + timeoutMs
+  while (performance.now() < deadline) {
+    if (condition()) return
+    await delay(25)
   }
-  throw new Error(`Timed out waiting for container SID ACL on ${path}`)
+  throw new Error(`Timed out waiting for ${description}.`)
+}
+
+async function waitForStableFileSize(
+  path: string,
+  stableForMs: number,
+  timeoutMs: number
+): Promise<void> {
+  const deadline = performance.now() + timeoutMs
+  let previousSize = statSync(path).size
+  let stableSince = performance.now()
+  while (performance.now() < deadline) {
+    await delay(25)
+    const currentSize = statSync(path).size
+    if (currentSize !== previousSize) {
+      previousSize = currentSize
+      stableSince = performance.now()
+    } else if (performance.now() - stableSince >= stableForMs) {
+      return
+    }
+  }
+  throw new Error(`File size did not remain stable for ${stableForMs} ms: ${path}`)
+}
+
+async function waitForPromise(
+  promise: Promise<void>,
+  timeoutMs: number,
+  message: string
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), timeoutMs)
+      })
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
 }
 
 function hasSidAce(path: string, sid: string): boolean {

@@ -42,6 +42,25 @@ internal static class LauncherFakeCli
                     }
                     catch (UnauthorizedAccessException) { Console.Write("self-write-denied"); return 0; }
                     catch (IOException) { Console.Write("self-write-denied"); return 0; }
+                case "modify-self-hold":
+                    string stagedExecutable = Process.GetCurrentProcess().MainModule.FileName;
+                    string result;
+                    try
+                    {
+                        using (FileStream stream = new FileStream(stagedExecutable, FileMode.Open,
+                            FileAccess.Write, FileShare.Read))
+                            stream.WriteByte(0);
+                        result = "self-write-allowed";
+                    }
+                    catch (UnauthorizedAccessException) { result = "self-write-denied"; }
+                    catch (IOException) { result = "self-write-denied"; }
+                    File.WriteAllText(args[1], result);
+                    DateTime holdDeadline = DateTime.UtcNow.AddSeconds(30);
+                    while (!File.Exists(args[2]) && DateTime.UtcNow < holdDeadline)
+                        Thread.Sleep(10);
+                    if (!File.Exists(args[2])) return 67;
+                    Console.Write(result);
+                    return 0;
                 case "write-outside":
                     try
                     {

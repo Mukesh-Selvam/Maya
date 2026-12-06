@@ -8,13 +8,13 @@ import {
   readFileSync,
   rename as renameAsync,
   renameSync,
-  rmSync,
   symlinkSync,
   writeFileSync
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { drainTestOperations, removeDirectoryWithRetry, trackAsyncMethods } from './test-cleanup'
 import {
   createCodeAgentCopyOutPlan,
   createCodeAgentDiffReview,
@@ -32,11 +32,30 @@ const isWindows = process.platform === 'win32'
 const fakeCliPath = join(process.cwd(), 'tests', 'fakes', 'code-agent-cli.mjs')
 const temporaryRoots: string[] = []
 
-afterEach(() => {
-  for (const root of temporaryRoots.splice(0)) rmSync(root, { recursive: true, force: true })
+afterEach(async () => {
+  let drainError: unknown
+  try {
+    await drainTestOperations()
+  } catch (error) {
+    drainError = error
+  }
+  const cleanupErrors: unknown[] = []
+  for (const root of temporaryRoots.splice(0)) {
+    try {
+      await removeDirectoryWithRetry(root)
+    } catch (error) {
+      cleanupErrors.push(error)
+    }
+  }
+  if (drainError || cleanupErrors.length > 0) {
+    throw new AggregateError(
+      [drainError, ...cleanupErrors].filter((error) => error !== undefined),
+      'Copy-out integration test cleanup failed.'
+    )
+  }
 })
 
-describe.skipIf(!isWindows)('Code Agent copy-out transaction journal', () => {
+describe.skipIf(!isWindows)('Code Agent copy-out transaction journal', { timeout: 60_000 }, () => {
   it('flushes the applying journal and preimage before the first target mutation', async () => {
     const fixture = await createFixture()
     writeFixtureChange(fixture, 'write', 'readme.txt', 'approved update')
@@ -152,7 +171,9 @@ describe.skipIf(!isWindows)('Code Agent copy-out transaction journal', () => {
       )
     ).toBe('original\n')
 
-    for (const recycledFile of recycledFiles) rmSync(join(recycleBin, recycledFile))
+    for (const recycledFile of recycledFiles) {
+      await removeDirectoryWithRetry(join(recycleBin, recycledFile))
+    }
     const status = await manager.getRevertStatus(transactionId)
     expect(status.state).toBe('available')
     await manager.revert({
@@ -217,16 +238,12 @@ describe.skipIf(!isWindows)('Code Agent copy-out transaction journal', () => {
       writeFixtureChange(fixture, 'write', `file-${index}.txt`, `after-${index}\n`)
     }
     const plan = await preparePlan(fixture)
-    const manager = createManager(
-      fixture.root,
-      {
-        faultInjector: (point, fileIndex) => {
-          if (point === 'after-file-applied' && fileIndex === 7)
-            throw new Error('injected file 7 failure')
-        }
-      },
-      30_000
-    )
+    const manager = createManager(fixture.root, {
+      faultInjector: (point, fileIndex) => {
+        if (point === 'after-file-applied' && fileIndex === 7)
+          throw new Error('injected file 7 failure')
+      }
+    })
 
     await expect(apply(manager, fixture, plan)).rejects.toThrow('injected file 7 failure')
     for (let index = 0; index < 12; index += 1) {
@@ -302,7 +319,7 @@ describe.skipIf(!isWindows)('Code Agent copy-out transaction journal', () => {
       await expect(apply(manager, fixture, plan)).rejects.toThrow()
       expect(() => readFileSync(join(outside, 'readme.txt'))).toThrow()
     } finally {
-      rmSync(sourceNested, { force: true })
+      await removeDirectoryWithRetry(sourceNested)
       renameSync(heldDirectory, sourceNested)
     }
     expect(readFileSync(join(sourceNested, 'readme.txt'), 'utf8')).toBe('original\n')
@@ -578,11 +595,14 @@ async function createFixture(
     mkdirSync(dirname(filePath), { recursive: true })
     writeFileSync(filePath, content)
   }
-  const workspaceManager = new CodeAgentWorkspaceManager({
-    rootPath: join(root, 'managed', 'tasks'),
-    applicationRoot: join(root, 'app'),
-    protectedRoots: [join(root, 'app')]
-  })
+  const workspaceManager = trackAsyncMethods(
+    new CodeAgentWorkspaceManager({
+      rootPath: join(root, 'managed', 'tasks'),
+      applicationRoot: join(root, 'app'),
+      protectedRoots: [join(root, 'app')]
+    }),
+    ['createWorkspace', 'releaseTask', 'initialize']
+  )
   const workspace = await workspaceManager.createWorkspace(sourcePath, randomUUID())
   return {
     root,
@@ -622,13 +642,16 @@ function createManager(
     audit?: CodeAgentCopyOutTransactionOptions['audit']
   } = {}
 ): CodeAgentCopyOutTransactions {
-  return new CodeAgentCopyOutTransactions({
-    rootPath: join(root, 'managed', 'transactions'),
-    audit: options.audit ?? vi.fn(),
-    recycleFile: async (path) => fakeRecycle(root, path),
-    secureDirectory: async () => undefined,
-    ...options
-  })
+  return trackAsyncMethods(
+    new CodeAgentCopyOutTransactions({
+      rootPath: join(root, 'managed', 'transactions'),
+      audit: options.audit ?? vi.fn(),
+      recycleFile: async (path) => fakeRecycle(root, path),
+      secureDirectory: async () => undefined,
+      ...options
+    }),
+    ['initialize', 'apply', 'revert', 'listRevertStatuses', 'getRevertStatus']
+  )
 }
 
 async function fakeRecycle(root: string, path: string): Promise<void> {

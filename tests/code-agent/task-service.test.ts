@@ -2,7 +2,6 @@ import { execFileSync } from 'node:child_process'
 import {
   mkdtempSync,
   mkdirSync,
-  rmSync,
   writeFileSync,
   existsSync,
   readFileSync,
@@ -32,16 +31,36 @@ import type { ApprovalRequest } from '../../src/shared/policy'
 import { CodeAgentWorkspaceManager } from '../../src/main/tools/code-agent/workspace-manager'
 import { CodeAgentCopyOutTransactions } from '../../src/main/tools/code-agent/copy-out-transaction'
 import { CODE_AGENT_NETWORK_STATUS } from '../../src/shared/code-agent'
+import { removeDirectoryWithRetry } from './test-cleanup'
 
 const isWindows = process.platform === 'win32'
 const fakeCliPath = join(process.cwd(), 'tests', 'fakes', 'code-agent-cli.mjs')
 const createdRoots: string[] = []
+const services = new Set<CodeAgentTaskService>()
 
-afterEach(() => {
-  for (const root of createdRoots.splice(0)) rmSync(root, { recursive: true, force: true })
+afterEach(async () => {
+  const cleanupErrors: unknown[] = []
+  for (const service of services) {
+    try {
+      await service.dispose()
+    } catch (error) {
+      cleanupErrors.push(error)
+    }
+  }
+  services.clear()
+  for (const root of createdRoots.splice(0)) {
+    try {
+      await removeDirectoryWithRetry(root)
+    } catch (error) {
+      cleanupErrors.push(error)
+    }
+  }
+  if (cleanupErrors.length > 0) {
+    throw new AggregateError(cleanupErrors, 'Task service integration test cleanup failed.')
+  }
 })
 
-describe.skipIf(!isWindows)('Code Agent task service', () => {
+describe.skipIf(!isWindows)('Code Agent task service', { timeout: 60_000 }, () => {
   it('requires Tier 3 approval and forwards only redacted output to the renderer', async () => {
     const root = createTaskTestRoot('orbit-code-agent-service-')
     createdRoots.push(root)
@@ -190,6 +209,7 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
       getQuarantine: () => quarantine
     })
     serviceRef.current = service
+    services.add(service)
 
     try {
       await service.initialize()
@@ -400,8 +420,11 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
         'external edit after approval request'
       )
     } finally {
-      service.dispose()
-      store.close()
+      try {
+        await service.dispose()
+      } finally {
+        store.close()
+      }
     }
   })
 
@@ -498,6 +521,7 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
           structuredChat: async () => JSON.stringify({ summaries: [{ summary: 'unused' }] })
         })
     })
+    services.add(service)
     try {
       await service.initialize()
       const task = await service.start({
@@ -537,8 +561,11 @@ describe.skipIf(!isWindows)('Code Agent task service', () => {
       expect(runner.cancel).toHaveBeenCalledWith(killSwitchTask.id, 'kill-switch')
       expect(existsSync(killSwitchTask.workspacePath)).toBe(false)
     } finally {
-      service.dispose()
-      store.close()
+      try {
+        await service.dispose()
+      } finally {
+        store.close()
+      }
     }
   })
 })
@@ -547,11 +574,15 @@ interface TaskStatusWaiter {
   id: string
   status: string
   resolve: () => void
+  reject: (error: Error) => void
+  timer: ReturnType<typeof setTimeout>
 }
 
 interface OutputWaiter {
   taskId: string
   resolve: () => void
+  reject: (error: Error) => void
+  timer: ReturnType<typeof setTimeout>
 }
 
 function waitForTaskStatus(
@@ -561,7 +592,22 @@ function waitForTaskStatus(
   status: string
 ): Promise<void> {
   if (tasks.some((task) => task.id === id && task.status === status)) return Promise.resolve()
-  return new Promise((resolve) => waiters.add({ id, status, resolve }))
+  return new Promise((resolve, reject) => {
+    const waiter: TaskStatusWaiter = {
+      id,
+      status,
+      resolve: () => {
+        clearTimeout(waiter.timer)
+        resolve()
+      },
+      reject,
+      timer: setTimeout(() => {
+        waiters.delete(waiter)
+        reject(new Error(`Timed out waiting for task ${id} to reach ${status}.`))
+      }, 50_000)
+    }
+    waiters.add(waiter)
+  })
 }
 
 function waitForApproval(
@@ -571,14 +617,19 @@ function waitForApproval(
   const findRequest = (): ApprovalRequest | undefined => approvals.listPending().find(predicate)
   const existing = findRequest()
   if (existing) return Promise.resolve(existing)
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const unsubscribe = approvals.subscribe(() => {
       const request = findRequest()
       if (request) {
+        clearTimeout(timer)
         unsubscribe()
         resolve(request)
       }
     })
+    const timer = setTimeout(() => {
+      unsubscribe()
+      reject(new Error('Timed out waiting for the expected approval request.'))
+    }, 50_000)
   })
 }
 
@@ -588,7 +639,21 @@ function waitForTaskOutput(
   taskId: string
 ): Promise<void> {
   if (batches.some((batch) => batch.taskId === taskId)) return Promise.resolve()
-  return new Promise((resolve) => waiters.add({ taskId, resolve }))
+  return new Promise((resolve, reject) => {
+    const waiter: OutputWaiter = {
+      taskId,
+      resolve: () => {
+        clearTimeout(waiter.timer)
+        resolve()
+      },
+      reject,
+      timer: setTimeout(() => {
+        waiters.delete(waiter)
+        reject(new Error(`Timed out waiting for task ${taskId} output.`))
+      }, 50_000)
+    }
+    waiters.add(waiter)
+  })
 }
 
 function createTaskTestRoot(prefix: string): string {
