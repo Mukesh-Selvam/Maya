@@ -4,3 +4,5 @@ pnpm-lock.yaml
 LICENSE.md
 tsconfig.json
 tsconfig.*.json
+docs/PRODUCT-SPEC.md
+docs/CONTINUATION-SPEC.md
